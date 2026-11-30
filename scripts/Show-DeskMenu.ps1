@@ -3206,15 +3206,29 @@ function Update-MonitorPrewarm {
     $job = $script:monitorPrewarmJob
     $gen = $script:monitorPrewarmJobGeneration
     $script:monitorPrewarmJob = $null
+    $failure = $null
     try {
         $result = @($script:monitorPrewarmWorker.EndInvoke($job))
-        if ($script:monitorPrewarmWorker.HadErrors) { return }
-        if ($gen -ne $script:monitorPrewarmGeneration -or $script:monitorSnapshot -or $script:monitorJob) { return }
-        if ($result.Count -ne 1 -or $result[0].ok -ne $true) { return }
-        Apply-DellMonitorSnapshot $result[0]
-        Set-MonitorEnabled
+        if ($script:monitorPrewarmWorker.HadErrors) {
+            $failure = ($script:monitorPrewarmWorker.Streams.Error | Out-String).Trim()
+        } elseif ($gen -ne $script:monitorPrewarmGeneration -or $script:monitorSnapshot -or $script:monitorJob) {
+            return
+        } elseif ($result.Count -ne 1 -or $result[0].ok -ne $true) {
+            $failure = "Invalid monitor snapshot."
+        } else {
+            Apply-DellMonitorSnapshot $result[0]
+            Set-MonitorEnabled
+            return
+        }
     } catch {
-        # Silent background pre-warm never pops tray balloons or disables Layouts/Samsung.
+        $failure = $_.Exception.GetBaseException().Message
+    }
+    # Silent background pre-warm never pops tray balloons or disables Layouts/Samsung,
+    # but if Dell controls is waiting on this pre-warm, clear the stuck "Reading..." text.
+    if ($failure -and $gen -eq $script:monitorPrewarmGeneration -and -not $script:monitorSnapshot -and
+            -not $script:monitorJob -and $script:monitorMessage.Text -like "Reading Dell S2522HG*") {
+        $script:monitorMessage.Text = "Monitor error: $failure"
+        Set-MonitorEnabled
     }
 }
 
@@ -3742,7 +3756,7 @@ public static class ShowcaseWindow {
                     $graphics.Clear($bg)
                     $graphics.DrawString('AirPlay on Windows', $titleFont, $brush, 24, 24)
                     $graphics.DrawString('Command Center receiver controls / ShairportQt transport', $bodyFont, $brush, 24, 76)
-                    $point = $pageStatus.PointToScreen([Drawing.Point]::new(0, 555))
+                    $point = $pageStatus.PointToScreen([Drawing.Point]::new(0, [Math]::Max(0, $rowAirPlay.Top - 5)))
                     $source = [Drawing.Rectangle]::new($point.X - $f.Left, $point.Y - $f.Top, $pageStatus.Width, 32)
                     $target = [Drawing.Rectangle]::new(20, 122, $pageStatus.Width, 32)
                     $graphics.DrawImage($bitmap, $target, $source, [Drawing.GraphicsUnit]::Pixel)

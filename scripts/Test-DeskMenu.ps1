@@ -1743,6 +1743,26 @@ if ($UiSmoke) {
         while (-not $script:monitorPrewarmJob.IsCompleted) { Start-Sleep -Milliseconds 10 }
         Update-MonitorPrewarm
         Assert-Equal $script:monitorSnapshot $null
+        # Failed pre-warm while Dell Monitor page is visible must clear "Reading..." instead of hanging silently.
+        $script:monitorPrewarmWorker.Dispose()
+        $script:monitorPrewarmWorker = [PowerShell]::Create()
+        $script:monitorPrewarmGeneration++
+        $script:monitorPrewarmJobGeneration = $script:monitorPrewarmGeneration
+        [void]$script:monitorPrewarmWorker.AddScript('throw "fixture prewarm disconnected"')
+        $script:monitorPrewarmJob = $script:monitorPrewarmWorker.BeginInvoke()
+        Show-Page "Monitor"
+        if ($script:monitorMessage.Text -notlike "*Reading Dell S2522HG*") {
+            throw "Visible Monitor page did not show pending pre-warm status."
+        }
+        while (-not $script:monitorPrewarmJob.IsCompleted) { Start-Sleep -Milliseconds 10 }
+        Update-MonitorPrewarm
+        if ($script:monitorMessage.Text -notlike "*Monitor error:*fixture prewarm disconnected*") {
+            throw "Failed pre-warm left visible Dell Monitor page stuck on Reading."
+        }
+        # AirPlay capture crop must track $rowAirPlay rather than hardcoded stale Y.
+        if ($ast.Extent.Text -notmatch 'PointToScreen\(\[Drawing\.Point\]::new\(0,\s*\[Math\]::Max\(0,\s*\$rowAirPlay\.Top\s*-\s*5\)\)\)') {
+            throw "AirPlay capture crop is not anchored to rowAirPlay."
+        }
         Assert-Equal $script:monitorControls.contrast.Minimum 25
         Assert-Equal $script:monitorControls.brightness.Minimum 0
         foreach ($value in @("0", "24", "101", "-1", "24.9", "25;exit", "4294967296")) {
