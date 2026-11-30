@@ -12,7 +12,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot "Show-DeskMenu.ps1"), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join "`n") }
 $script:fixtureRoot = $PSScriptRoot
-foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-WhisperLine", "Get-ModelPickFile", "Start-SelectedModel", "Stop-ActiveModel",
+foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-WhisperLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
     "Invoke-DeskTailscale", "Get-DeskServeMapping", "Read-DeskServeMapping", "Get-TailscaleServeLine", "Start-DeskPhoneServe",
     "Get-DeskJailRoots", "ConvertTo-DeskAskPath", "Test-DeskGrantedPath", "Test-DeskPathToken", "Read-DeskGrantedBytes", "Get-DeskImagePayload", "Wait-DeskImageResult", "Test-DeskWriteSlash", "Test-DeskVisionImage", "Test-DeskNeedsCompleteReview", "Invoke-DeskVisionAsk", "Invoke-DeskAsk", "Show-Page")) {
     $definition = $ast.Find({
@@ -106,7 +106,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 & {
-    foreach ($name in @("Show-MouthHoldInfo", "Stop-MouthHold", "Set-WatchTask")) {
+    foreach ($name in @("Show-MouthHoldInfo", "Invoke-StopMouthHoldCore", "Stop-MouthHold", "Invoke-WatchTaskCore", "Set-WatchTask")) {
         $definition = $ast.Find({ param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         }, $true)
@@ -122,7 +122,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     function Confirm-Stop { param($Message, $Title); return $true }
     function Set-DeskPause { param($Name); $script:controlCalls += "hold:on" }
     function Set-GodBrainMouthPaused { param($RepoRoot, $On); $script:controlCalls += "hold:on" }
-    function Enable-DeskAfterCs2 { return $true }
+    function Invoke-EnableDeskAfterCs2Core { return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = "CS2" } }
     function Invoke-WatchTaskControl { param($Action)
         $script:controlCalls += "task:$Action"
         if ($script:controlFailure -eq $Action) { throw "Access denied fixture" }
@@ -224,12 +224,14 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 & {
-    $definition = $ast.Find({ param($node)
-        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Stop-OwnedListener"
-    }, $true)
-    if (-not $definition) { throw "Missing listener stop guard." }
-    . ([scriptblock]::Create($definition.Extent.Text.Replace(
-        '[System.Windows.Forms.MessageBox]::Show', 'Show-ListenerFixtureMessage')))
+    foreach ($name in @("Invoke-StopOwnedListenerCore", "Stop-OwnedListener")) {
+        $definition = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+        if (-not $definition) { throw "Missing listener stop guard: $name" }
+        . ([scriptblock]::Create($definition.Extent.Text.Replace(
+            '[System.Windows.Forms.MessageBox]::Show', 'Show-ListenerFixtureMessage')))
+    }
     $Repo = "C:\fixture\GodBrain"
     $script:listenerActions = @()
     $script:listenerMessage = ""
@@ -297,10 +299,12 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
 }
 
 & {
-    $definition = $ast.Find({ param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Enable-DeskAfterCs2"
-    }, $true)
-    . ([scriptblock]::Create($definition.Extent.Text.Replace('[System.Windows.Forms.MessageBox]::Show', 'Write-Output')))
+    foreach ($name in @("Invoke-EnableDeskAfterCs2Core", "Enable-DeskAfterCs2")) {
+        $definition = $ast.Find({ param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text.Replace('[System.Windows.Forms.MessageBox]::Show', 'Write-Output')))
+    }
     $Repo = "fixture"
     $script:resumeCalls = @()
     $script:logonInstalled = $true
@@ -328,6 +332,55 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     $script:logonInstalled = $false
     if (-not (Enable-DeskAfterCs2)) { throw "Missing Logon task should still allow explicit CS2 resume." }
     Assert-Equal ($script:resumeCalls -join ",") "clear"
+}
+
+& {
+    foreach ($name in @(
+        "Invoke-EnableDeskAfterCs2Core", "Invoke-WatchTaskCore", "Invoke-TailscaleDeskStartCore",
+        "Invoke-HostServiceCore", "Invoke-StopOwnedListenerCore", "Invoke-StopMouthHoldCore",
+        "Invoke-StopModel8888Core", "Invoke-StopImage8871Core", "Invoke-StopGymCore",
+        "Invoke-DeskActionRequest"
+    )) {
+        $definition = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+        if (-not $definition) { throw "Missing shared desk action helper: $name" }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $Repo = "C:\fixture\GodBrain"
+    $script:deskReqCalls = @()
+    function Test-GenerateBusy { $script:deskReqCalls += "busy"; return $true }
+    function Stop-Cs2OwnedProcess { param($Process); $script:deskReqCalls += "owned:$($Process.ProcessId)" }
+    function Get-PortListener {
+        param($Port)
+        if ($Port -eq 8871) {
+            return [pscustomobject]@{
+                ProcessId = 88; ParentProcessId = 87
+                ExecutablePath = "C:\Python\python.exe"
+                CommandLine = "python.exe $Repo\scripts\qwen_image_server.py"
+            }
+        }
+        return $null
+    }
+    function Get-CimInstance {
+        param($ClassName, $Filter, $ErrorAction)
+        if ($Filter -eq "ProcessId = 87") {
+            return [pscustomobject]@{ ProcessId = 87; CommandLine = "pwsh.exe -File $Repo\scripts\Start-QwenImage.ps1" }
+        }
+        return @()
+    }
+    $busyCheck = Invoke-DeskActionRequest ([pscustomobject]@{ Kind = "check_stop_model_8888"; Title = "Model" })
+    Assert-Equal $busyCheck.PromptStopModel8888 $true
+    Assert-Equal $busyCheck.Busy $true
+    Assert-Equal ($script:deskReqCalls -join ",") "busy"
+    $script:deskReqCalls = @()
+    $imgRes = Invoke-DeskActionRequest ([pscustomobject]@{ Kind = "stop_image_8871"; Title = "Model" })
+    Assert-Equal $imgRes.Succeeded $true
+    Assert-Equal ($script:deskReqCalls -join ",") "owned:88,owned:87"
+    $gymRes = Invoke-DeskActionRequest ([pscustomobject]@{ Kind = "stop_gym"; Title = "Gym" })
+    Assert-Equal $gymRes.Succeeded $false
+    Assert-Equal $gymRes.Message "Gym is already down."
+    Assert-Throws { Invoke-DeskActionRequest ([pscustomobject]@{ Kind = "bogus" }) } "*Unsupported desk action*"
 }
 
 $script:ports = @()
@@ -1092,7 +1145,7 @@ try {
 Write-Output "Desk model routing, GPU-slot, and non-blocking status checks passed."
 
 & {
-    foreach ($name in @("Get-RustDeskLine", "Set-HostService")) {
+    foreach ($name in @("Get-RustDeskLine", "Invoke-HostServiceCore", "Set-HostService")) {
         $definition = $ast.Find({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -1267,6 +1320,19 @@ if ($UiSmoke) {
         $rowCsda.Text = 'backend: down :8091; shared ingress: failed interface; public: not probed'
         Assert-Equal $script:statusRows.Csda $rowCsda
         if ($rowCsda.Bottom -ge $afkGym.Top) { throw 'CSDA status overlaps the AFK option.' }
+        if ($f.ClientSize.Height -gt 672) { throw "Window client height $($f.ClientSize.Height) exceeds 768p-safe limit 672." }
+        if ($afkGym.Bottom -gt $pageStatus.Height) { throw 'AFK checkbox extends below the status page.' }
+        & {
+            function Get-DeskSnapshot {
+                $mockRows = [ordered]@{}
+                foreach ($k in $script:statusRows.Keys) { $mockRows[$k] = "fixture-$k" }
+                $mockRows.Csda = 'backend: ready :8091; shared ingress: 192.168.1.5; public: not probed'
+                return [pscustomobject]@{ Rows = [pscustomobject]$mockRows }
+            }
+            Set-DeskCaptureContent 'Status'
+            Assert-Equal $rowCsda.Text 'Private details omitted'
+        }
+        $rowCsda.Text = 'backend: down :8091; shared ingress: failed interface; public: not probed'
         $rowAirPlay.Text = 'playing :5000 (ShairportQt)'
         $rowModel.Text = 'Qwen3.8-Flash-Next-EXL3-3.05bpw  :8888'
         $rowServe.Text = 'HTTPS :443 -> :8085 (background)'
@@ -1648,6 +1714,35 @@ if ($UiSmoke) {
         if ($script:monitorUiTicks -lt 8) { throw "UI timer froze during slow monitor I/O." }
         Update-Monitor
         Assert-Equal $script:monitorControls.brightness.Value 75
+        # Verify silent Dell pre-warm never disables Layouts/Samsung or overwrites newer state.
+        $script:monitorSnapshot = $null
+        $script:monitorPrewarmWorker.Dispose()
+        $script:monitorPrewarmWorker = [PowerShell]::Create()
+        $prewarmFixture = '{"schema_version":1,"ok":true,"model":"Dell S2522HG","display":"prewarm-fixture","brightness":{"supported":true,"current":62,"maximum":100},"contrast":{"supported":true,"current":70,"maximum":100},"dark_stabilizer":{"supported":true,"current":0,"maximum":3},"dark_stabilizer_cycle":{"supported":true,"readback_available":false,"current":null},"preset":{"supported":true,"current":30,"maximum":255,"id":"game2"},"presets":[{"id":"standard","name":"Standard"},{"id":"game2","name":"Game 2"}]}'
+        $script:monitorPrewarmGeneration++
+        $script:monitorPrewarmJobGeneration = $script:monitorPrewarmGeneration
+        [void]$script:monitorPrewarmWorker.AddScript("'$prewarmFixture' | ConvertFrom-Json")
+        $script:monitorPrewarmJob = $script:monitorPrewarmWorker.BeginInvoke()
+        Set-DisplayEnabled
+        Set-MonitorEnabled
+        Assert-Equal $script:displayButtons.list.Enabled $true
+        Assert-Equal $script:samsungRefresh.Enabled $true
+        while (-not $script:monitorPrewarmJob.IsCompleted) { Start-Sleep -Milliseconds 10 }
+        Update-MonitorPrewarm
+        Assert-Equal $script:monitorControls.brightness.Value 62
+        Assert-Equal $script:monitorSnapshot.display "prewarm-fixture"
+        # Stale pre-warm generation must be discarded.
+        $script:monitorSnapshot = $null
+        $script:monitorPrewarmWorker.Dispose()
+        $script:monitorPrewarmWorker = [PowerShell]::Create()
+        $script:monitorPrewarmGeneration++
+        $script:monitorPrewarmJobGeneration = $script:monitorPrewarmGeneration
+        [void]$script:monitorPrewarmWorker.AddScript("'$prewarmFixture' | ConvertFrom-Json")
+        $script:monitorPrewarmJob = $script:monitorPrewarmWorker.BeginInvoke()
+        $script:monitorPrewarmGeneration++
+        while (-not $script:monitorPrewarmJob.IsCompleted) { Start-Sleep -Milliseconds 10 }
+        Update-MonitorPrewarm
+        Assert-Equal $script:monitorSnapshot $null
         Assert-Equal $script:monitorControls.contrast.Minimum 25
         Assert-Equal $script:monitorControls.brightness.Minimum 0
         foreach ($value in @("0", "24", "101", "-1", "24.9", "25;exit", "4294967296")) {
@@ -2075,6 +2170,7 @@ public static class DisplayHotkeyFixtureMessage {
         if ($script:askWorker) { $script:askWorker.Dispose() }
         if ($script:airPlayWorker) { $script:airPlayWorker.Stop(); $script:airPlayWorker.Dispose() }
         if ($script:monitorWorker) { $script:monitorWorker.Stop(); $script:monitorWorker.Dispose() }
+        if ($script:monitorPrewarmWorker) { $script:monitorPrewarmWorker.Stop(); $script:monitorPrewarmWorker.Dispose() }
         if ($cycleRunspace) { $cycleRunspace.Dispose() }
         if ($script:monitorHotkey) { $script:monitorHotkey.Dispose() }
         if ($script:displayHotkeys) { Clear-DisplayHotkeys }

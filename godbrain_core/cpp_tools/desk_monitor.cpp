@@ -431,13 +431,17 @@ static Target select_samsung_target() {
 }
 
 static ULONGLONG last_samsung_ddc_ms = 0;
-static void pace_samsung_ddc() {
-    const ULONGLONG now = GetTickCount64();
-    if (last_samsung_ddc_ms != 0 && now >= last_samsung_ddc_ms && (now - last_samsung_ddc_ms) < 80) {
-        Sleep(static_cast<DWORD>(80 - (now - last_samsung_ddc_ms)));
+struct SamsungDdcPaceGuard {
+    SamsungDdcPaceGuard() {
+        const ULONGLONG now = GetTickCount64();
+        if (last_samsung_ddc_ms != 0 && now >= last_samsung_ddc_ms && (now - last_samsung_ddc_ms) < 80) {
+            Sleep(static_cast<DWORD>(80 - (now - last_samsung_ddc_ms)));
+        }
     }
-    last_samsung_ddc_ms = GetTickCount64();
-}
+    ~SamsungDdcPaceGuard() {
+        last_samsung_ddc_ms = GetTickCount64();
+    }
+};
 
 static DWORD read_value(HANDLE monitor, BYTE code, DWORD* maximum = nullptr) {
     DWORD current = 0, max = 0;
@@ -448,7 +452,7 @@ static DWORD read_value(HANDLE monitor, BYTE code, DWORD* maximum = nullptr) {
 }
 
 static DWORD read_samsung_value(HANDLE monitor, BYTE code, DWORD* maximum = nullptr) {
-    pace_samsung_ddc();
+    SamsungDdcPaceGuard pace;
     return read_value(monitor, code, maximum);
 }
 
@@ -474,6 +478,24 @@ static json snapshot_samsung(const Target& target) {
     return result;
 }
 
+template <typename Read, typename SleepFn>
+static void confirm_samsung_readback(HANDLE monitor, BYTE code, DWORD wanted, Read read, SleepFn sleep_fn) {
+    std::string last_error;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        sleep_fn(100);
+        try {
+            const DWORD current = read(monitor, code);
+            if (current == wanted) return;
+            last_error.clear();
+        } catch (const std::runtime_error& error) {
+            last_error = error.what();
+        }
+    }
+    if (!last_error.empty())
+        throw std::runtime_error("Samsung monitor readback failed after write (" + last_error + "); refresh before retrying");
+    throw std::runtime_error("Samsung monitor did not confirm the requested value; refresh before retrying");
+}
+
 static void apply_samsung_change(const Target& target, const std::string& control,
                                  const std::string& value, bool& may_have_changed) {
     validate_change_for_target(MonitorTarget::Samsung, control, value);
@@ -481,17 +503,16 @@ static void apply_samsung_change(const Target& target, const std::string& contro
     const auto state = samsung_feature(target, spec.code);
     if (state["supported"] != true) throw std::runtime_error(state["error"].get<std::string>());
     const DWORD wanted = number(value);
-    pace_samsung_ddc();
-    may_have_changed = true;
-    if (!SetVCPFeature(target.handle, spec.code, wanted))
-        throw std::runtime_error(win_error("Samsung monitor write"));
-    // Retry only the readback, never the write.
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        Sleep(100);
-        const DWORD current = read_samsung_value(target.handle, spec.code);
-        if (current == wanted) return;
+    {
+        SamsungDdcPaceGuard pace;
+        may_have_changed = true;
+        if (!SetVCPFeature(target.handle, spec.code, wanted))
+            throw std::runtime_error(win_error("Samsung monitor write"));
     }
-    throw std::runtime_error("Samsung monitor did not confirm the requested value; refresh before retrying");
+    // Retry only the readback (including transient DDC/CI read errors), never the write.
+    confirm_samsung_readback(target.handle, spec.code, wanted,
+        [](HANDLE h, BYTE c) { return read_samsung_value(h, c); },
+        [](DWORD ms) { Sleep(ms); });
 }
 
 static json operate_samsung(Target& target, const std::string& control, const std::string& value,
@@ -805,6 +826,23 @@ static json self_test() {
     session_target(cached_dell_fixture, L"topo1", [&]() { ++dell_disc; return Target{}; });
     session_target(cached_samsung_fixture, L"topo1", [&]() { ++sam_disc; return Target{}; });
     check(dell_disc == 1 && sam_disc == 1);
+    // Transient Samsung readback errors should be retried without extra writes.
+    unsigned read_attempts = 0, sleeps = 0;
+    confirm_samsung_readback(nullptr, 0x10, 42,
+        [&](HANDLE, BYTE) -> DWORD {
+            ++read_attempts;
+            if (read_attempts <= 2) throw std::runtime_error("transient DDC/CI I2C NACK");
+            return read_attempts == 3 ? 40u : 42u;
+        },
+        [&](DWORD ms) { check(ms == 100); ++sleeps; });
+    check(read_attempts == 4 && sleeps == 4);
+    unsigned fail_attempts = 0;
+    rejects([&]() {
+        confirm_samsung_readback(nullptr, 0x10, 42,
+            [&](HANDLE, BYTE) -> DWORD { ++fail_attempts; throw std::runtime_error("persistent read error"); },
+            [](DWORD) {});
+    });
+    check(fail_attempts == 5);
     return {{"schema_version", 1}, {"ok", true}, {"self_test", "passed"}};
 }
 
@@ -837,6 +875,7 @@ static int serve() {
     std::string line;
     while (std::getline(std::cin, line)) {
         bool may_have_changed = false;
+        bool hardware_phase = false;
         MonitorTarget which = MonitorTarget::Dell;
         try {
             if (line.size() > 1024) throw std::runtime_error("Monitor request is too large");
@@ -861,6 +900,7 @@ static int serve() {
             } else {
                 validate_change_for_target(which, control, value);
             }
+            hardware_phase = true;
             OperationLock lock;
             const auto topology = topology_signature();
             auto& slot = which == MonitorTarget::Dell ? cached_dell : cached_samsung;
@@ -875,8 +915,10 @@ static int serve() {
                 : operate_samsung(target, control, value, may_have_changed);
             std::cout << reply.dump() << '\n' << std::flush;
         } catch (const std::exception& error) {
-            auto& slot = which == MonitorTarget::Dell ? cached_dell : cached_samsung;
-            slot.reset();
+            if (hardware_phase) {
+                auto& slot = which == MonitorTarget::Dell ? cached_dell : cached_samsung;
+                slot.reset();
+            }
             std::cout << json{{"schema_version", 1}, {"ok", false}, {"error", error.what()},
                 {"may_have_changed", may_have_changed}}.dump() << '\n' << std::flush;
         }

@@ -797,10 +797,13 @@ writes restricted to 25-100), Volume (`0x62`), and Red/Green/Blue Gain
 Command Center keeps its existing native helper on a private stdin/stdout
 connection while the window is open, caching Dell and Samsung handles
 independently by active display/device topology. Switching between Dell and
-Samsung does not invalidate the other monitor's cached handle, and Command
-Center pre-warms Dell discovery asynchronously after startup and layout
-switches. There is no periodic 30-second expiry; identities are checked
-each time, and topology changes or errors discard the affected cached handle.
+Samsung does not invalidate the other monitor's cached handle, and validation
+errors on malformed/out-of-range requests do not discard a healthy cached
+handle. Command Center pre-warms Dell discovery silently on a separate
+background worker after startup and layout switches without blocking Display
+layouts or Samsung controls or firing tray notifications. There is no periodic
+30-second expiry; identities are checked each time, and topology changes or
+hardware errors discard the affected cached handle.
 Failed advertised-control reads also force rediscovery on the next request;
 genuinely unadvertised controls do not. Current settings are never cached:
 hardware writes and complete fresh readback still run serially.
