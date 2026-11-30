@@ -187,6 +187,66 @@ Write-Output "PASS: native capability gates, single E3=0x10 write including fail
 Write-Output "PASS: cycle wrapper timeout/failed-write/malformed-reply uncertainty, one request and exact-owned cleanup using process fixtures."
 Write-Output "PASS: contrast 25-100 write policy, early unsafe-input rejection, accepted boundaries and honest lower readbacks; inactive-first Dell discovery fixtures."
 
+# Samsung C32F391 offline checks: CLI/session rejection, cross-target guards, and receipt verification.
+foreach ($args in @(
+    @("--target", "samsung", "--set", "contrast", "24"),
+    @("--target", "samsung", "--set", "brightness", "101"),
+    @("--target", "samsung", "--set", "volume", "101"),
+    @("--target", "samsung", "--set", "preset", "standard"),
+    @("--target", "samsung", "--cycle-dark"),
+    @("--target", "dell", "--set", "volume", "50"),
+    @("--target", "unknown", "--read")
+)) {
+    $reply = (& $exe @args) | ConvertFrom-Json
+    if ($LASTEXITCODE -eq 0 -or $reply.ok -ne $false -or $reply.may_have_changed -ne $false -or -not $reply.error) {
+        throw "Invalid Samsung/target request was not rejected before monitor access: $($args -join ' ')"
+    }
+}
+$samRequests = @(
+    '{"target":"samsung","control":"contrast","value":"24"}',
+    '{"target":"samsung","control":"preset","value":"standard"}',
+    '{"target":"samsung","control":"dark_stabilizer_cycle"}',
+    '{"target":"dell","control":"volume","value":"50"}',
+    '{"target":"bogus","control":"read"}'
+)
+$samReplies = @($samRequests | & $exe --serve)
+if ($LASTEXITCODE -ne 0 -or $samReplies.Count -ne $samRequests.Count) { throw "Samsung session validation failed." }
+foreach ($line in $samReplies) {
+    $reply = $line | ConvertFrom-Json
+    if ($reply.ok -ne $false -or $reply.may_have_changed -ne $false -or -not $reply.error) {
+        throw "Samsung session accepted an invalid request."
+    }
+}
+foreach ($pair in @(
+    @{ Target = "samsung"; Control = "preset"; Value = "standard" },
+    @{ Target = "samsung"; Control = "dark_stabilizer_cycle"; Value = "" },
+    @{ Target = "dell"; Control = "volume"; Value = "50" }
+)) {
+    $rejected = $false
+    try { Invoke-DeskMonitor -Target $pair.Target -Control $pair.Control -Value $pair.Value -RepoRoot "fixture-missing-repo" | Out-Null }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw "Wrapper did not reject cross-target control: $($pair.Target)/$($pair.Control)" }
+}
+$samFixture = @'
+{"schema_version":1,"ok":true,"target":"samsung","model":"Samsung C32F391","display":"fixture",
+"brightness":{"supported":true,"current":25,"maximum":100},
+"contrast":{"supported":true,"current":25,"maximum":100},
+"volume":{"supported":true,"current":50,"maximum":100},
+"red_gain":{"supported":true,"current":75,"maximum":100},
+"green_gain":{"supported":true,"current":60,"maximum":100},
+"blue_gain":{"supported":true,"current":60,"maximum":100}}
+'@
+Assert-DeskMonitorResult ($samFixture | ConvertFrom-Json) "read" "" "samsung" | Out-Null
+$samChanged = $samFixture | ConvertFrom-Json
+$samChanged.volume.current = 51
+$samChanged | Add-Member changed ([pscustomobject]@{ control = "volume"; requested = "51"; verified = $true })
+Assert-DeskMonitorResult $samChanged "volume" "51" "samsung" | Out-Null
+$samChanged.volume.current = 50
+$rejected = $false
+try { Assert-DeskMonitorResult $samChanged "volume" "51" "samsung" | Out-Null } catch { $rejected = $true }
+if (-not $rejected) { throw "Samsung receipt verification accepted a mismatched readback." }
+Write-Output "PASS: Samsung C32F391 offline target/EDID/bounds/cross-target gates and receipt verification; no monitor access."
+
 if (-not $LiveMonitor) { return }
 $baseline = Invoke-DeskMonitor
 if ($baseline.contrast.supported -and $baseline.contrast.current -lt 25) {

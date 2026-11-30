@@ -55,6 +55,53 @@ foreach ($name in 'GodBrain-ClipShare.ps1','Show-DeskMenu.ps1','Test-ClipShare.p
     Assert ((Get-GodBrainClipShareLine) -like 'unread:*identity mismatch*') 'Identity/readiness errors were hidden.'
 }
 & {
+    function Get-GodBrainCsdaRoot { return 'C:\fixture\CSDA' }
+    $script:csdaListeners = @()
+    $script:csdaProbeFails = $false
+    $script:csdaProcess = [pscustomobject]@{
+        Id = 42; Path = 'C:\fixture\CSDA\build\Release\csda-service.exe'
+        StartTime = [datetime]'2026-01-02T03:04:05Z'; HasExited = $false
+    }
+    $script:csdaProcess | Add-Member ScriptMethod Refresh {}
+    $script:csdaProcess | Add-Member ScriptMethod Dispose {}
+    $script:csdaSaved = @{ pid = 42; created = $script:csdaProcess.StartTime.ToFileTimeUtc() }
+    $script:csdaHealth = @{ ready = $true; role = 'csda-service-v1'; pid = 42 }
+    function Get-NetTCPConnection {
+        param($State, $ErrorAction)
+        if ($script:csdaProbeFails) { throw 'TCP probe denied fixture' }
+        return $script:csdaListeners
+    }
+    function Get-Process { param($Id, $ErrorAction); return $script:csdaProcess }
+    function Get-Item { param($LiteralPath, $ErrorAction); return @{ Length = 128 } }
+    function Get-Content { param($LiteralPath, [switch]$Raw, $ErrorAction)
+        return $script:csdaSaved | ConvertTo-Json -Compress
+    }
+    function Invoke-RestMethod { param($Uri, $TimeoutSec, $ErrorAction); return $script:csdaHealth }
+    function Invoke-GodBrainClipShareCommand { param($Command, [switch]$Ingress)
+        Assert ($Command -eq 'status' -and $Ingress) 'CSDA status attempted a lifecycle/media command.'
+        return @{ line = 'failed: selected interface' }
+    }
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: down*shared ingress: failed*public: not probed') 'Down backend or failed edge hidden.'
+    $script:csdaListeners = @(@{ LocalPort = 8091; LocalAddress = '0.0.0.0'; OwningProcess = 42 })
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: unsafe listener*') 'Non-loopback CSDA listener trusted.'
+    $script:csdaListeners[0].LocalAddress = '127.0.0.1'
+    $script:csdaProcess.Path = 'C:\fixture\wrong.exe'
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: wrong owner*') 'Wrong CSDA executable trusted.'
+    $script:csdaProcess.Path = 'C:\fixture\CSDA\build\Release\csda-service.exe'
+    $script:csdaSaved.created--
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: stale identity*') 'Reused CSDA PID trusted.'
+    $script:csdaSaved.created++
+    $script:csdaHealth.role = 'not-csda'
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: unready*') 'Wrong health role trusted.'
+    $script:csdaHealth.role = 'csda-service-v1'
+    $script:csdaHealth.ready = 'false'
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: unready*') 'Nonboolean readiness trusted.'
+    $script:csdaHealth.ready = $true
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: ready :8091; shared ingress: failed*public: not probed') 'Backend and public readiness conflated.'
+    $script:csdaProbeFails = $true
+    Assert ((Get-GodBrainCsdaLine) -like 'backend: unread*TCP probe denied fixture*') 'TCP probe failure reported as absence.'
+}
+& {
     function Test-Path { param($LiteralPath,$PathType); return $false }
     foreach ($files in @(@('C:\synthetic.png'), @('x') * 129)) {
         $failed = $false

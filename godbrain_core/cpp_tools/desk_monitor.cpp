@@ -17,6 +17,33 @@
 
 using json = nlohmann::json;
 
+enum class MonitorTarget { Dell, Samsung };
+
+static MonitorTarget parse_target(const std::string& text) {
+    if (text == "dell") return MonitorTarget::Dell;
+    if (text == "samsung") return MonitorTarget::Samsung;
+    throw std::runtime_error("Unsupported monitor target: " + text);
+}
+
+struct SamsungControl {
+    const char* id;
+    BYTE code;
+    unsigned min_write;
+};
+static constexpr std::array<SamsungControl, 6> samsung_controls{{
+    {"brightness", 0x10, 0},
+    {"contrast", 0x12, 25},
+    {"volume", 0x62, 0},
+    {"red_gain", 0x16, 0},
+    {"green_gain", 0x18, 0},
+    {"blue_gain", 0x1A, 0}
+}};
+
+static const SamsungControl& find_samsung_control(const std::string& id) {
+    for (const auto& control : samsung_controls) if (id == control.id) return control;
+    throw std::runtime_error("Unsupported Samsung monitor control: " + id);
+}
+
 struct Preset {
     const char* id;
     const char* name;
@@ -131,12 +158,101 @@ static void validate_change(const std::string& control, const std::string& value
         throw std::runtime_error("Monitor value is outside the allowed range");
 }
 
+static void validate_change_for_target(MonitorTarget target, const std::string& control, const std::string& value) {
+    if (target == MonitorTarget::Dell) {
+        validate_change(control, value);
+        return;
+    }
+    const auto& spec = find_samsung_control(control);
+    const unsigned requested = number(value);
+    if (control == "contrast" && requested < spec.min_write)
+        throw std::runtime_error("Contrast must be between 25 and 100");
+    if (requested < spec.min_write || requested > 100u)
+        throw std::runtime_error("Monitor value is outside the allowed range");
+}
+
 static std::string win_error(const std::string& operation) {
     return operation + " failed (Windows error " + std::to_string(GetLastError()) + ")";
 }
 
 static bool dell_device(const std::wstring& id) {
     return id.size() >= 11 && _wcsnicmp(id.c_str(), L"MONITOR\\DEL", 11) == 0;
+}
+
+static std::wstring samsung_interface_instance(const std::wstring& device_id) {
+    const std::wstring prefix = L"\\\\?\\DISPLAY#SAM0D35#";
+    if (device_id.size() <= prefix.size() ||
+        _wcsnicmp(device_id.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return {};
+    const size_t sep = device_id.find(L'#', prefix.size());
+    if (sep == std::wstring::npos || sep == prefix.size()) return {};
+    const std::wstring instance = device_id.substr(prefix.size(), sep - prefix.size());
+    for (const wchar_t ch : instance) {
+        if (ch == L'\\' || ch == L'/' || ch < 32) return {};
+    }
+    return L"DISPLAY\\SAM0D35\\" + instance;
+}
+
+static std::string edid_monitor_name(const std::vector<BYTE>& edid) {
+    static constexpr std::array<BYTE, 8> header{0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    if (edid.size() < 128 || !std::equal(header.begin(), header.end(), edid.begin()))
+        throw std::runtime_error("Invalid monitor EDID header");
+    for (const size_t offset : {54u, 72u, 90u, 108u}) {
+        if (edid[offset] == 0x00 && edid[offset + 1] == 0x00 &&
+            edid[offset + 2] == 0x00 && edid[offset + 3] == 0xFC && edid[offset + 4] == 0x00) {
+            std::string name;
+            for (size_t i = offset + 5; i < offset + 18; ++i) {
+                const BYTE ch = edid[i];
+                if (ch == 0x0A || ch == 0x00) break;
+                if (ch < 32 || ch > 126) throw std::runtime_error("Invalid EDID monitor name character");
+                name.push_back(static_cast<char>(ch));
+            }
+            while (!name.empty() && name.back() == ' ') name.pop_back();
+            return name;
+        }
+    }
+    return {};
+}
+
+static std::string read_edid_model_for_instance(const std::wstring& instance) {
+    const std::wstring key_path = L"SYSTEM\\CurrentControlSet\\Enum\\" + instance + L"\\Device Parameters";
+    HKEY key = nullptr;
+    const LONG open_rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_path.c_str(), 0, KEY_READ, &key);
+    if (open_rc != ERROR_SUCCESS)
+        throw std::runtime_error("Open monitor EDID key failed (Windows error " + std::to_string(open_rc) + ")");
+    struct KeyGuard {
+        HKEY handle;
+        ~KeyGuard() { if (handle) RegCloseKey(handle); }
+    } guard{key};
+    DWORD type = 0, size = 0;
+    const LONG query_size = RegQueryValueExW(key, L"EDID", nullptr, &type, nullptr, &size);
+    if (query_size != ERROR_SUCCESS || type != REG_BINARY || size < 128 || size > 4096)
+        throw std::runtime_error("Monitor EDID is unavailable or invalid");
+    std::vector<BYTE> bytes(size);
+    const LONG query_data = RegQueryValueExW(key, L"EDID", nullptr, &type, bytes.data(), &size);
+    if (query_data != ERROR_SUCCESS || type != REG_BINARY || size < 128)
+        throw std::runtime_error("Read monitor EDID failed (Windows error " + std::to_string(query_data) + ")");
+    bytes.resize(size);
+    return edid_monitor_name(bytes);
+}
+
+template <typename Enumerate>
+static std::wstring display_active_samsung_instance(const wchar_t* display, Enumerate enumerate) {
+    std::wstring matched;
+    for (DWORD index = 0; index < 32; ++index) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!enumerate(display, index, &device, EDD_GET_DEVICE_INTERFACE_NAME)) return matched;
+        if (device.StateFlags & DISPLAY_DEVICE_ACTIVE) {
+            const auto instance = samsung_interface_instance(device.DeviceID);
+            if (!instance.empty()) {
+                if (!matched.empty())
+                    throw std::runtime_error("Multiple active Samsung C32F391 monitor identities: target is ambiguous");
+                matched = instance;
+            }
+        }
+    }
+    throw std::runtime_error("Monitor identity enumeration exceeds its limit");
 }
 
 template <typename Enumerate>
@@ -286,12 +402,132 @@ static Target select_target() {
     return target;
 }
 
+static Target select_samsung_target() {
+    std::vector<HMONITOR> screens;
+    if (!EnumDisplayMonitors(nullptr, nullptr, collect_monitor, reinterpret_cast<LPARAM>(&screens)))
+        throw std::runtime_error(win_error("Display enumeration"));
+    Target target;
+    for (const auto screen : screens) {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(screen, reinterpret_cast<MONITORINFO*>(&info)))
+            throw std::runtime_error(win_error("Display identity"));
+        const auto instance = display_active_samsung_instance(info.szDevice, EnumDisplayDevicesW);
+        if (instance.empty()) continue;
+        if (read_edid_model_for_instance(instance) != "C32F391") continue;
+        auto owner = std::make_unique<PhysicalSet>(screen);
+        if (owner->monitors.size() != 1)
+            throw std::runtime_error("Samsung C32F391 physical monitor handle is ambiguous");
+        if (target.selected)
+            throw std::runtime_error("Multiple Samsung C32F391 monitors: target is ambiguous");
+        target.handle = owner->monitors[0].hPhysicalMonitor;
+        target.caps.model = "C32F391";
+        for (const wchar_t* c = info.szDevice; *c; ++c) target.display.push_back(static_cast<char>(*c));
+        target.selected = true;
+        target.owner = std::move(owner);
+    }
+    if (!target.selected) throw std::runtime_error("Samsung C32F391 not found; no monitor was changed");
+    return target;
+}
+
+static ULONGLONG last_samsung_ddc_ms = 0;
+struct SamsungDdcPaceGuard {
+    SamsungDdcPaceGuard() {
+        const ULONGLONG now = GetTickCount64();
+        if (last_samsung_ddc_ms != 0 && now >= last_samsung_ddc_ms && (now - last_samsung_ddc_ms) < 80) {
+            Sleep(static_cast<DWORD>(80 - (now - last_samsung_ddc_ms)));
+        }
+    }
+    ~SamsungDdcPaceGuard() {
+        last_samsung_ddc_ms = GetTickCount64();
+    }
+};
+
 static DWORD read_value(HANDLE monitor, BYTE code, DWORD* maximum = nullptr) {
     DWORD current = 0, max = 0;
     if (!GetVCPFeatureAndVCPFeatureReply(monitor, code, nullptr, &current, &max))
         throw std::runtime_error(win_error("Read VCP " + std::to_string(code)));
     if (maximum) *maximum = max;
     return current;
+}
+
+static DWORD read_samsung_value(HANDLE monitor, BYTE code, DWORD* maximum = nullptr) {
+    SamsungDdcPaceGuard pace;
+    return read_value(monitor, code, maximum);
+}
+
+static json samsung_feature(const Target& target, BYTE code) {
+    try {
+        DWORD maximum = 0;
+        const DWORD value = read_samsung_value(target.handle, code, &maximum);
+        if (maximum != 100 || value > maximum)
+            throw std::runtime_error("Unexpected Samsung control range");
+        return {{"supported", true}, {"current", value}, {"maximum", maximum}};
+    } catch (const std::runtime_error& error) {
+        target.read_failed = true;
+        return {{"supported", false}, {"error", error.what()}};
+    }
+}
+
+static json snapshot_samsung(const Target& target) {
+    json result{{"schema_version", 1}, {"ok", true}, {"target", "samsung"},
+        {"model", "Samsung C32F391"}, {"display", target.display}};
+    for (const auto& control : samsung_controls) {
+        result[control.id] = samsung_feature(target, control.code);
+    }
+    return result;
+}
+
+template <typename Read, typename SleepFn>
+static void confirm_samsung_readback(HANDLE monitor, BYTE code, DWORD wanted, Read read, SleepFn sleep_fn) {
+    std::string last_error;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        sleep_fn(100);
+        try {
+            const DWORD current = read(monitor, code);
+            if (current == wanted) return;
+            last_error.clear();
+        } catch (const std::runtime_error& error) {
+            last_error = error.what();
+        }
+    }
+    if (!last_error.empty())
+        throw std::runtime_error("Samsung monitor readback failed after write (" + last_error + "); refresh before retrying");
+    throw std::runtime_error("Samsung monitor did not confirm the requested value; refresh before retrying");
+}
+
+static void apply_samsung_change(const Target& target, const std::string& control,
+                                 const std::string& value, bool& may_have_changed) {
+    validate_change_for_target(MonitorTarget::Samsung, control, value);
+    const auto& spec = find_samsung_control(control);
+    const auto state = samsung_feature(target, spec.code);
+    if (state["supported"] != true) throw std::runtime_error(state["error"].get<std::string>());
+    const DWORD wanted = number(value);
+    {
+        SamsungDdcPaceGuard pace;
+        may_have_changed = true;
+        if (!SetVCPFeature(target.handle, spec.code, wanted))
+            throw std::runtime_error(win_error("Samsung monitor write"));
+    }
+    // Retry only the readback (including transient DDC/CI read errors), never the write.
+    confirm_samsung_readback(target.handle, spec.code, wanted,
+        [](HANDLE h, BYTE c) { return read_samsung_value(h, c); },
+        [](DWORD ms) { Sleep(ms); });
+}
+
+static json operate_samsung(Target& target, const std::string& control, const std::string& value,
+                            bool& may_have_changed) {
+    const bool write = control != "read";
+    if (write) apply_samsung_change(target, control, value, may_have_changed);
+    auto result = snapshot_samsung(target);
+    if (write) {
+        if (result[control]["supported"] != true)
+            throw std::runtime_error("The post-write snapshot could not read the changed Samsung control");
+        if (result[control]["current"] != number(value))
+            throw std::runtime_error("The Samsung monitor value changed again before confirmation; refresh");
+        result["changed"] = {{"control", control}, {"requested", value}, {"verified", true}};
+    }
+    return result;
 }
 
 static DWORD dark_level(DWORD wire_value) {
@@ -537,6 +773,76 @@ static json self_test() {
         ++reads; *maximum = 100; return 60;
     });
     check(refreshed["current"] == 60 && reads == 3 && discoveries == 4);
+
+    // Samsung C32F391 offline checks: EDID parsing, interface matching, bounds, independent cache.
+    check(parse_target("dell") == MonitorTarget::Dell && parse_target("samsung") == MonitorTarget::Samsung);
+    rejects([]() { parse_target("other"); });
+    check(samsung_interface_instance(L"\\\\?\\DISPLAY#SAM0D35#5&5d15bda&0&UID4355#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}") ==
+        L"DISPLAY\\SAM0D35\\5&5d15bda&0&UID4355");
+    check(samsung_interface_instance(L"\\\\?\\DISPLAY#DELA1C2#5&5d15bda&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}").empty());
+    check(samsung_interface_instance(L"\\\\?\\DISPLAY#SAM0D35#bad\\path#guid").empty());
+    std::vector<BYTE> edid(128, 0);
+    edid[1] = edid[2] = edid[3] = edid[4] = edid[5] = edid[6] = 0xFF;
+    edid[72 + 3] = 0xFC;
+    const std::string model_name = "C32F391\n     ";
+    for (size_t i = 0; i < model_name.size(); ++i) edid[72 + 5 + i] = static_cast<BYTE>(model_name[i]);
+    check(edid_monitor_name(edid) == "C32F391");
+    edid[0] = 0x01;
+    rejects([&]() { edid_monitor_name(edid); });
+    auto samsung_ids = [&](const std::vector<std::pair<std::wstring, DWORD>>& identities) {
+        return display_active_samsung_instance(L"fixture", [&](const wchar_t*, DWORD index,
+                                                               DISPLAY_DEVICEW* device, DWORD flags) {
+            check(flags == EDD_GET_DEVICE_INTERFACE_NAME);
+            if (index >= identities.size()) return FALSE;
+            std::copy(identities[index].first.begin(), identities[index].first.end(), device->DeviceID);
+            device->StateFlags = identities[index].second;
+            return TRUE;
+        });
+    };
+    check(samsung_ids({{L"\\\\?\\DISPLAY#SAM0D35#stale#g", 2},
+                       {L"\\\\?\\DISPLAY#SAM0D35#active1#g", DISPLAY_DEVICE_ACTIVE}}) ==
+        L"DISPLAY\\SAM0D35\\active1");
+    check(samsung_ids({{L"\\\\?\\DISPLAY#DELA1C2#active#g", DISPLAY_DEVICE_ACTIVE}}).empty());
+    rejects([&]() {
+        samsung_ids({{L"\\\\?\\DISPLAY#SAM0D35#one#g", DISPLAY_DEVICE_ACTIVE},
+                     {L"\\\\?\\DISPLAY#SAM0D35#two#g", DISPLAY_DEVICE_ACTIVE}});
+    });
+    for (const auto& ctrl : {"brightness", "volume", "red_gain", "green_gain", "blue_gain"}) {
+        validate_change_for_target(MonitorTarget::Samsung, ctrl, "0");
+        validate_change_for_target(MonitorTarget::Samsung, ctrl, "100");
+        rejects([&]() { validate_change_for_target(MonitorTarget::Samsung, ctrl, "101"); });
+    }
+    validate_change_for_target(MonitorTarget::Samsung, "contrast", "25");
+    validate_change_for_target(MonitorTarget::Samsung, "contrast", "100");
+    rejects([]() { validate_change_for_target(MonitorTarget::Samsung, "contrast", "24"); });
+    rejects([]() { validate_change_for_target(MonitorTarget::Samsung, "preset", "standard"); });
+    rejects([]() { validate_change_for_target(MonitorTarget::Samsung, "dark_stabilizer", "1"); });
+    rejects([]() { validate_change_for_target(MonitorTarget::Dell, "volume", "50"); });
+    rejects([]() { validate_change_for_target(MonitorTarget::Dell, "red_gain", "50"); });
+    std::unique_ptr<Target> cached_dell_fixture, cached_samsung_fixture;
+    unsigned dell_disc = 0, sam_disc = 0;
+    session_target(cached_dell_fixture, L"topo1", [&]() { ++dell_disc; return Target{}; });
+    session_target(cached_samsung_fixture, L"topo1", [&]() { ++sam_disc; return Target{}; });
+    session_target(cached_dell_fixture, L"topo1", [&]() { ++dell_disc; return Target{}; });
+    session_target(cached_samsung_fixture, L"topo1", [&]() { ++sam_disc; return Target{}; });
+    check(dell_disc == 1 && sam_disc == 1);
+    // Transient Samsung readback errors should be retried without extra writes.
+    unsigned read_attempts = 0, sleeps = 0;
+    confirm_samsung_readback(nullptr, 0x10, 42,
+        [&](HANDLE, BYTE) -> DWORD {
+            ++read_attempts;
+            if (read_attempts <= 2) throw std::runtime_error("transient DDC/CI I2C NACK");
+            return read_attempts == 3 ? 40u : 42u;
+        },
+        [&](DWORD ms) { check(ms == 100); ++sleeps; });
+    check(read_attempts == 4 && sleeps == 4);
+    unsigned fail_attempts = 0;
+    rejects([&]() {
+        confirm_samsung_readback(nullptr, 0x10, 42,
+            [&](HANDLE, BYTE) -> DWORD { ++fail_attempts; throw std::runtime_error("persistent read error"); },
+            [](DWORD) {});
+    });
+    check(fail_attempts == 5);
     return {{"schema_version", 1}, {"ok", true}, {"self_test", "passed"}};
 }
 
@@ -564,38 +870,61 @@ static json operate(Target& target, const std::string& control, const std::strin
 }
 
 static int serve() {
-    std::unique_ptr<Target> cached;
+    std::unique_ptr<Target> cached_dell;
+    std::unique_ptr<Target> cached_samsung;
     std::string line;
     while (std::getline(std::cin, line)) {
         bool may_have_changed = false;
+        bool hardware_phase = false;
+        MonitorTarget which = MonitorTarget::Dell;
         try {
             if (line.size() > 1024) throw std::runtime_error("Monitor request is too large");
             const auto request = json::parse(line);
-            if (!request.is_object() || !request.contains("control") ||
-                !request["control"].is_string() || request.size() > 2 ||
-                (request.size() == 2 && !request.contains("value")))
+            if (!request.is_object() || !request.contains("control") || !request["control"].is_string())
                 throw std::runtime_error("Invalid monitor session request");
+            for (const auto& item : request.items()) {
+                if (item.key() != "control" && item.key() != "value" && item.key() != "target")
+                    throw std::runtime_error("Invalid monitor session request");
+                if (!item.value().is_string())
+                    throw std::runtime_error("Invalid monitor session request");
+            }
+            which = parse_target(request.value("target", std::string{"dell"}));
             const auto control = request["control"].get<std::string>();
             const auto value = request.value("value", std::string{});
-            if (control == "read" || control == "dark_stabilizer_cycle") {
+            if (control == "read") {
                 if (!value.empty()) throw std::runtime_error("Read/cycle takes no value");
-            } else validate_change(control, value);
+            } else if (control == "dark_stabilizer_cycle") {
+                if (which != MonitorTarget::Dell)
+                    throw std::runtime_error("Dark Stabilizer cycling is only supported on Dell S2522HG");
+                if (!value.empty()) throw std::runtime_error("Read/cycle takes no value");
+            } else {
+                validate_change_for_target(which, control, value);
+            }
+            hardware_phase = true;
             OperationLock lock;
             const auto topology = topology_signature();
-            auto& target = session_target(cached, topology, [&]() {
-                auto found = select_target();
+            auto& slot = which == MonitorTarget::Dell ? cached_dell : cached_samsung;
+            auto& target = session_target(slot, topology, [&]() {
+                auto found = which == MonitorTarget::Dell ? select_target() : select_samsung_target();
                 if (topology_signature() != topology)
                     throw std::runtime_error("Display topology changed during discovery; refresh");
                 return found;
             });
-            std::cout << operate(target, control, value, may_have_changed).dump() << '\n' << std::flush;
+            const auto reply = which == MonitorTarget::Dell
+                ? operate(target, control, value, may_have_changed)
+                : operate_samsung(target, control, value, may_have_changed);
+            std::cout << reply.dump() << '\n' << std::flush;
         } catch (const std::exception& error) {
-            cached.reset();
+            if (hardware_phase) {
+                auto& slot = which == MonitorTarget::Dell ? cached_dell : cached_samsung;
+                slot.reset();
+            }
             std::cout << json{{"schema_version", 1}, {"ok", false}, {"error", error.what()},
                 {"may_have_changed", may_have_changed}}.dump() << '\n' << std::flush;
         }
     }
-    if (cached && cached->owner) cached->owner->close();
+    if (cached_dell && cached_dell->owner) cached_dell->owner->close();
+    if (cached_samsung && cached_samsung->owner) cached_samsung->owner->close();
     return 0;
 }
 
@@ -606,15 +935,28 @@ int main(int argc, char** argv) {
             std::cout << self_test().dump() << '\n'; return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--serve") return serve();
-        const bool write = argc == 4 && std::string(argv[1]) == "--set";
-        const bool cycle = argc == 2 && std::string(argv[1]) == "--cycle-dark";
-        if (!write && !cycle && !(argc == 2 && std::string(argv[1]) == "--read"))
-            throw std::runtime_error("Usage: desk-monitor --read | --cycle-dark | --set brightness|contrast|preset|dark_stabilizer VALUE | --serve | --self-test");
-        if (write) validate_change(argv[2], argv[3]);
+        int argi = 1;
+        MonitorTarget which = MonitorTarget::Dell;
+        if (argc >= 4 && std::string(argv[1]) == "--target") {
+            which = parse_target(argv[2]);
+            argi = 3;
+        }
+        const int rem = argc - argi;
+        const bool write = rem == 3 && std::string(argv[argi]) == "--set";
+        const bool cycle = rem == 1 && std::string(argv[argi]) == "--cycle-dark";
+        const bool read = rem == 1 && std::string(argv[argi]) == "--read";
+        if (!write && !cycle && !read)
+            throw std::runtime_error("Usage: desk-monitor [--target dell|samsung] --read | --cycle-dark | --set CONTROL VALUE | --serve | --self-test");
+        if (cycle && which != MonitorTarget::Dell)
+            throw std::runtime_error("Dark Stabilizer cycling is only supported on Dell S2522HG");
+        if (write) validate_change_for_target(which, argv[argi + 1], argv[argi + 2]);
         OperationLock lock;
-        auto target = select_target();
-        auto result = operate(target, write ? argv[2] : cycle ? "dark_stabilizer_cycle" : "read",
-                              write ? argv[3] : "", may_have_changed);
+        auto target = which == MonitorTarget::Dell ? select_target() : select_samsung_target();
+        auto result = which == MonitorTarget::Dell
+            ? operate(target, write ? argv[argi + 1] : cycle ? "dark_stabilizer_cycle" : "read",
+                      write ? argv[argi + 2] : "", may_have_changed)
+            : operate_samsung(target, write ? argv[argi + 1] : "read",
+                              write ? argv[argi + 2] : "", may_have_changed);
         target.owner->close();
         std::cout << result.dump() << '\n';
         return 0;

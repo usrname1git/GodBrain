@@ -163,6 +163,56 @@ function Get-GodBrainClipShareLine {
     catch { return "unread: $($_.Exception.Message)" }
 }
 
+function Get-GodBrainCsdaRoot {
+    if ($env:GODBRAIN_CSDA_ROOT) { return [IO.Path]::GetFullPath($env:GODBRAIN_CSDA_ROOT) }
+    return Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'CS2-Analyzer'
+}
+
+function Get-GodBrainCsdaLine {
+    $backend = & {
+        $process = $null
+        try {
+            $root = Get-GodBrainCsdaRoot
+            $exe = Join-Path $root 'build\Release\csda-service.exe'
+            $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
+                Where-Object LocalPort -eq 8091)
+            if (-not $listeners.Count) { return 'down :8091' }
+            if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') {
+                return 'unsafe listener :8091'
+            }
+            $process = Get-Process -Id $listeners[0].OwningProcess -ErrorAction Stop
+            if ($process.HasExited) { return 'exited :8091' }
+            if ([string]::IsNullOrWhiteSpace($process.Path)) { throw 'Cannot read backend executable identity.' }
+            if ($process.Path -ine $exe) { return 'wrong owner :8091' }
+            $created = [uint64]$process.StartTime.ToUniversalTime().ToFileTimeUtc()
+            $receipt = Join-Path $root 'local\service-status.json'
+            if ((Get-Item -LiteralPath $receipt -ErrorAction Stop).Length -gt 64KB) {
+                throw 'CSDA identity receipt exceeds 64 KiB.'
+            }
+            $saved = Get-Content -LiteralPath $receipt -Raw -ErrorAction Stop |
+                ConvertFrom-Json -Depth 16 -ErrorAction Stop
+            if ($saved -is [array] -or [uint32]$saved.pid -ne $process.Id -or
+                [uint64]$saved.created -ne $created) { return 'stale identity :8091' }
+            $health = Invoke-RestMethod 'http://127.0.0.1:8091/healthz' -TimeoutSec 2 -ErrorAction Stop
+            $process.Refresh()
+            if ($process.HasExited -or
+                [uint64]$process.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $created) {
+                return 'identity changed :8091'
+            }
+            if ($health.ready -isnot [bool] -or -not $health.ready -or
+                $health.role -cne 'csda-service-v1' -or [uint32]$health.pid -ne $process.Id) {
+                return 'unready :8091'
+            }
+            return 'ready :8091'
+        } catch { return "unread :8091 ($($_.Exception.Message))" }
+        finally { if ($process) { $process.Dispose() } }
+    }
+    $ingress = try {
+        [string](Invoke-GodBrainClipShareCommand 'status' -Ingress).line
+    } catch { "unread ($($_.Exception.Message))" }
+    return "backend: $backend; shared ingress: $ingress; public: not probed"
+}
+
 function Invoke-GodBrainClipShare {
     param([ValidateSet('Start', 'Stop', 'Inbox', 'Library', 'Copy', 'Login')][string]$Action)
     $configured = Test-Path -LiteralPath (Join-Path (Get-GodBrainClipShareRoot) 'local\ingress\native-settings.json') -PathType Leaf
