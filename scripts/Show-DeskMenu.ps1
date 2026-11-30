@@ -12,7 +12,7 @@ param(
     [switch]$Status,
     [switch]$ControlPanelHost,
     [switch]$NewInstance,
-    [ValidateSet('Status', 'Model', 'Ask', 'Monitor', 'Layouts', 'AirPlay')]
+    [ValidateSet('Status', 'Model', 'Ask', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay')]
     [string]$CaptureView,
     [string]$CapturePng,
     [switch]$StatusSnapshot,
@@ -20,6 +20,7 @@ param(
     [object]$AskRequest,
     [object]$MonitorRequest,
     [object]$DisplayRequest,
+    [object]$DeskActionRequest,
     [ValidateSet('Start', 'Stop', 'Open')]
     [string]$AirPlayRequest,
     [ValidateSet('Start', 'Stop', 'Inbox', 'Library', 'Copy', 'Login')]
@@ -30,7 +31,7 @@ $ErrorActionPreference = "Stop"
 if (($CaptureView -and -not $CapturePng) -or ($CapturePng -and -not $CaptureView)) {
     throw "CaptureView and CapturePng must be supplied together."
 }
-if ($CaptureView -and ($Status -or $StatusSnapshot -or $AskRequest -or $MonitorRequest -or $DisplayRequest -or $AirPlayRequest -or $ClipShareRequest)) {
+if ($CaptureView -and ($Status -or $StatusSnapshot -or $AskRequest -or $MonitorRequest -or $DisplayRequest -or $DeskActionRequest -or $AirPlayRequest -or $ClipShareRequest)) {
     throw "A read-only UI capture cannot be combined with an action request."
 }
 $Kit = "C:\nvme\Qwen3.8-27B-16gb"
@@ -55,12 +56,26 @@ if (Test-Path -LiteralPath $mouthHelper) { . $mouthHelper }
 . (Join-Path $PSScriptRoot "GodBrain-ClipShare.ps1")
 $script:modelPick = "27b"
 
-function Test-Port([int]$Port) {
+$script:listeningPortsCache = $null
+function Get-DeskListeningPorts {
+    $ports = [Collections.Generic.HashSet[int]]::new()
     try {
-        $c = New-Object System.Net.Sockets.TcpClient
-        $ok = $c.ConnectAsync("127.0.0.1", $Port).Wait(300)
-        $c.Close()
-        return [bool]$ok
+        foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+            $ip = $ep.Address
+            if ([Net.IPAddress]::IsLoopback($ip) -or $ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) {
+                [void]$ports.Add($ep.Port)
+            }
+        }
+    } catch {}
+    return $ports
+}
+
+function Test-Port([int]$Port) {
+    if ($null -ne $script:listeningPortsCache) {
+        return $script:listeningPortsCache.Contains($Port)
+    }
+    try {
+        return (Get-DeskListeningPorts).Contains($Port)
     } catch { return $false }
 }
 
@@ -327,24 +342,55 @@ function Get-WatchLine {
     return "enabled"
 }
 
-function Set-WatchTask([string]$Action) {
+function Invoke-WatchTaskControl(
+    [ValidateSet('ENABLE', 'DISABLE', 'RUN')][string]$Action,
+    [ValidateSet('GodBrainWatch', 'GodBrainLogon')][string]$TaskName = 'GodBrainWatch'
+) {
+    if ($TaskName -eq 'GodBrainLogon' -and $Action -ne 'ENABLE') {
+        throw 'Desk task control may only enable GodBrainLogon, never run or disable it.'
+    }
+    $wsudo = "C:\Tools\TeamM2\wsudo.exe"
+    if (-not (Test-Path -LiteralPath $wsudo -PathType Leaf)) { throw "Need $wsudo for Watch task control." }
+    $taskArgs = if ($Action -eq 'RUN') {
+        @('/Run', '/TN', $TaskName)
+    } else {
+        @('/Change', '/TN', $TaskName, "/$Action")
+    }
+    $prefix = Join-Path ([IO.Path]::GetTempPath()) ("GodBrain-WatchControl-" + [guid]::NewGuid().ToString('N'))
+    $stdout = "$prefix.out"
+    $stderr = "$prefix.err"
+    try {
+        $process = Start-Process -FilePath $wsudo -ArgumentList (
+            @('-A', '-w', "$env:SystemRoot\System32\schtasks.exe") + $taskArgs
+        ) -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $detail = ((([IO.File]::ReadAllText($stdout)) + "`n" + ([IO.File]::ReadAllText($stderr))) -replace
+            '\x1b\[[0-9;]*[A-Za-z]', '').Trim()
+        if ($process.ExitCode -ne 0) {
+            throw "$TaskName task $Action failed (exit $($process.ExitCode)). $detail"
+        }
+    } finally {
+        foreach ($file in @($stdout, $stderr)) {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+        }
+    }
+}
+
+function Set-WatchTask([ValidateSet('ENABLE', 'DISABLE')][string]$Action) {
     if ($Action -eq "ENABLE" -and -not (Enable-DeskAfterCs2)) { return }
-    $proc = Start-Process -FilePath "$env:SystemRoot\System32\schtasks.exe" -ArgumentList @(
-        "/Change", "/TN", "GodBrainWatch", "/$Action"
-    ) -WindowStyle Hidden -Wait -PassThru
-    if ($proc.ExitCode -ne 0) {
-        [System.Windows.Forms.MessageBox]::Show("Could not $Action GodBrainWatch (exit $($proc.ExitCode)).")
+    try {
+        Invoke-WatchTaskControl $Action
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "AFK Watch")
         Update-Status
         return
     }
     $text = if ($Action -eq "ENABLE") { "off" } else { "on" }
     Set-Content -LiteralPath (Join-Path $Repo "logs\afk-pause.txt") -Value $text
     if ($Action -eq "ENABLE") {
-        $run = Start-Process -FilePath "$env:SystemRoot\System32\schtasks.exe" -ArgumentList @(
-            "/Run", "/TN", "GodBrainWatch"
-        ) -WindowStyle Hidden -Wait -PassThru
-        if ($run.ExitCode -ne 0) {
-            [System.Windows.Forms.MessageBox]::Show("Watch enabled, but the immediate AFK tick could not start (exit $($run.ExitCode)).")
+        try {
+            Invoke-WatchTaskControl 'RUN'
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Watch enabled, but the immediate AFK tick could not start. $($_.Exception.Message)", "AFK Watch")
         }
     }
     Update-Status
@@ -353,7 +399,9 @@ function Set-WatchTask([string]$Action) {
 function Enable-DeskAfterCs2 {
     try {
         Clear-GodBrainCs2Pause $Repo
-        Enable-InstalledGodBrainLogon
+        if (Test-GodBrainTaskExists 'GodBrainLogon') {
+            Invoke-WatchTaskControl 'ENABLE' 'GodBrainLogon'
+        }
         return $true
     } catch {
         [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "CS2")
@@ -558,74 +606,81 @@ function Get-LyricsStatePath {
 }
 
 function Get-DeskStatus {
-    $mouth = "legacy llama :8000 hold unread"
-    $mf = Join-Path $Repo "logs\mouth-pause.txt"
-    if (Test-Path $mf) { $mouth = "legacy llama :8000 hold $((Get-Content $mf -Raw).Trim())" }
-    $cs2 = "CS2 $(Get-Cs2DeskLine)"
-    $gym = if (Test-Port 4177) { "gym :4177 up" } else { "gym :4177 down" }
-    $kernel = if (Test-Port 8083) { "kernel :8083 up" } else { "kernel :8083 down" }
-    $rag = if (Test-Port 8084) { "RAG :8084 up" } else { "RAG :8084 down" }
-    $mongo = if (Test-Port 27017) { "Mongo :27017 up" } else { "Mongo :27017 down" }
-    @(
-        (Get-ModelLine)
-        ("Whisper {0}" -f (Get-WhisperLine))
-        $kernel
-        $rag
-        $mongo
-        $gym
-        $cs2
-        $mouth
-        (Get-GpuLine)
-        ("web {0}" -f (Get-HttpLine))
-        ("Tailscale {0}" -f (Get-TailscaleLine))
-        ("Serve {0}" -f (Get-TailscaleServeLine))
-        ("AirPlay {0}" -f (Get-GodBrainAirPlayLine))
-        ("ClipShare {0}" -f (Get-GodBrainClipShareLine))
-    ) -join "`r`n"
+    $script:listeningPortsCache = Get-DeskListeningPorts
+    try {
+        $mouth = "legacy llama :8000 hold unread"
+        $mf = Join-Path $Repo "logs\mouth-pause.txt"
+        if (Test-Path $mf) { $mouth = "legacy llama :8000 hold $((Get-Content $mf -Raw).Trim())" }
+        $cs2 = "CS2 $(Get-Cs2DeskLine)"
+        $gym = if (Test-Port 4177) { "gym :4177 up" } else { "gym :4177 down" }
+        $kernel = if (Test-Port 8083) { "kernel :8083 up" } else { "kernel :8083 down" }
+        $rag = if (Test-Port 8084) { "RAG :8084 up" } else { "RAG :8084 down" }
+        $mongo = if (Test-Port 27017) { "Mongo :27017 up" } else { "Mongo :27017 down" }
+        @(
+            (Get-ModelLine)
+            ("Whisper {0}" -f (Get-WhisperLine))
+            $kernel
+            $rag
+            $mongo
+            $gym
+            $cs2
+            $mouth
+            (Get-GpuLine)
+            ("web {0}" -f (Get-HttpLine))
+            ("Tailscale {0}" -f (Get-TailscaleLine))
+            ("Serve {0}" -f (Get-TailscaleServeLine))
+            ("AirPlay {0}" -f (Get-GodBrainAirPlayLine))
+            ("ClipShare {0}" -f (Get-GodBrainClipShareLine))
+        ) -join "`r`n"
+    } finally { $script:listeningPortsCache = $null }
 }
 
 function Get-DeskSnapshot {
-    $mouth = if (Get-Command Test-GodBrainMouthPaused -ErrorAction SilentlyContinue) {
-        if (Test-GodBrainMouthPaused $Repo) { "hold on" } else { "hold off" }
-    } else { "unread" }
-    $rows = [ordered]@{
-        Model = Get-ModelLine
-        Tok = Get-TokLine
-        Kernel = $(if (Test-Port 8083) { "up" } elseif (Test-DeskPause "kernel") { "paused" } else { "down" })
-        Rag = $(if (Test-Port 8084) { "up" } elseif (Test-DeskPause "rag") { "paused" } else { "down" })
-        Mongo = $(if (Test-Port 27017) { "up" } else { "down" })
-        Gym = $(if (Test-Port 4177) { "up" } else { "down" })
-        Cs2 = Get-Cs2DeskLine
-        Mouth = $mouth
-        Gpu = (Get-GpuLine) -replace "^GPU ", ""
-        Rust = Get-RustDeskLine
-        Ssh = Get-SshLine
-        Tail = Get-TailscaleLine
-        Serve = Get-TailscaleServeLine
-        Watch = Get-WatchLine
-        Web = Get-HttpLine
-        Whisper = Get-WhisperLine
-        AirPlay = Get-GodBrainAirPlayLine
-        ClipShare = Get-GodBrainClipShareLine
-    }
-    $modelConfig = "Live context/MTP unavailable"
+    $script:listeningPortsCache = Get-DeskListeningPorts
     try {
-        if (Test-Port 8888) {
-            $health = Invoke-RestMethod "http://127.0.0.1:8888/health" -TimeoutSec 2
-            $draft = if ($health.drafting.mode -eq "none") { "off" } else { "$($health.drafting.mode)/$($health.drafting.num_draft_tokens)" }
-            $modelConfig = "Live: ctx=$($health.context_length)  KV=$($health.cache_quant)  draft=$draft  vision=$($health.vision)"
-        } elseif (Test-Port 8871) { $modelConfig = "Live: image diffusion; no token context/MTP" }
-        else {
-            $modelConfig = "Live: text/image model down"
-            $launch = Read-DeskQfnLaunchStatus
-            if ($launch) {
-                $modelConfig = "Last QFN launch ($($launch.state)): $($launch.message)"
-                if ($launch.state -eq "failed") { $rows.Model = "Qwen3.8-Flash-Next failed (see Model)" }
-                elseif ($launch.state -in @("checking", "loading")) { $rows.Model = "Qwen3.8-Flash-Next $($launch.state)" }
-            }
+        $mouth = if (Get-Command Test-GodBrainMouthPaused -ErrorAction SilentlyContinue) {
+            if (Test-GodBrainMouthPaused $Repo) { "hold on" } else { "hold off" }
+        } else { "unread" }
+        $rows = [ordered]@{
+            Model = Get-ModelLine
+            Tok = Get-TokLine
+            Kernel = $(if (Test-Port 8083) { "up" } elseif (Test-DeskPause "kernel") { "paused" } else { "down" })
+            Rag = $(if (Test-Port 8084) { "up" } elseif (Test-DeskPause "rag") { "paused" } else { "down" })
+            Mongo = $(if (Test-Port 27017) { "up" } else { "down" })
+            Gym = $(if (Test-Port 4177) { "up" } else { "down" })
+            Cs2 = Get-Cs2DeskLine
+            Mouth = $mouth
+            Gpu = (Get-GpuLine) -replace "^GPU ", ""
+            Rust = Get-RustDeskLine
+            Ssh = Get-SshLine
+            Tail = Get-TailscaleLine
+            Serve = Get-TailscaleServeLine
+            Watch = Get-WatchLine
+            Web = Get-HttpLine
+            Whisper = Get-WhisperLine
+            AirPlay = Get-GodBrainAirPlayLine
+            ClipShare = Get-GodBrainClipShareLine
+            Csda = Get-GodBrainCsdaLine
         }
-    } catch { $modelConfig = "Live context/MTP unread: $($_.Exception.Message)" }
-    [pscustomobject]@{ Rows = [pscustomobject]$rows; TokenSample = $script:tokSample; ModelConfig = $modelConfig }
+        $modelConfig = "Live context/MTP unavailable"
+        try {
+            if (Test-Port 8888) {
+                $health = Invoke-RestMethod "http://127.0.0.1:8888/health" -TimeoutSec 2
+                $draft = if ($health.drafting.mode -eq "none") { "off" } else { "$($health.drafting.mode)/$($health.drafting.num_draft_tokens)" }
+                $modelConfig = "Live: ctx=$($health.context_length)  KV=$($health.cache_quant)  draft=$draft  vision=$($health.vision)"
+            } elseif (Test-Port 8871) { $modelConfig = "Live: image diffusion; no token context/MTP" }
+            else {
+                $modelConfig = "Live: text/image model down"
+                $launch = Read-DeskQfnLaunchStatus
+                if ($launch) {
+                    $modelConfig = "Last QFN launch ($($launch.state)): $($launch.message)"
+                    if ($launch.state -eq "failed") { $rows.Model = "Qwen3.8-Flash-Next failed (see Model)" }
+                    elseif ($launch.state -in @("checking", "loading")) { $rows.Model = "Qwen3.8-Flash-Next $($launch.state)" }
+                }
+            }
+        } catch { $modelConfig = "Live context/MTP unread: $($_.Exception.Message)" }
+        [pscustomobject]@{ Rows = [pscustomobject]$rows; TokenSample = $script:tokSample; ModelConfig = $modelConfig }
+    } finally { $script:listeningPortsCache = $null }
 }
 
 function Get-DeskJailRoots {
@@ -937,6 +992,157 @@ function Invoke-DeskAsk($Request) {
     throw "Kernel returned no chat response."
 }
 
+function Invoke-DeskActionRequest($Request) {
+    $kind = [string]$Request.Kind
+    $notice = ""
+    $title = if ($Request.Title) { [string]$Request.Title } else { "Command Center" }
+    switch ($kind) {
+        "service" {
+            $name = [string]$Request.Name
+            $action = [string]$Request.Action
+            $hold = switch ($name) { "Tailscale" { "tailscale" } "RustDesk" { "rustdesk" } "MongoDB" { "mongo" } }
+            if ($name -eq "RustDesk" -and $action -eq "stop" -and -not (Get-Service -Name "RustDesk" -ErrorAction SilentlyContinue)) {
+                Set-DeskPause "rustdesk"
+                Stop-GodBrainRustDeskApp
+                return [pscustomobject]@{ Message = ""; Title = "RustDesk" }
+            }
+            $wsudo = "C:\Tools\TeamM2\wsudo.exe"
+            if (-not (Test-Path -LiteralPath $wsudo)) { return [pscustomobject]@{ Message = "Need $wsudo to $action $name"; Title = $name } }
+            if ($hold -and $action -eq "stop") { Set-DeskPause $hold }
+            $requested = [DateTimeOffset]::UtcNow
+            $arguments = if ($name -eq "RustDesk" -and $action -eq "start") {
+                $launcher = Join-Path $Repo "scripts\Start-RustDesk.ps1"
+                @("-A", "-w", "C:\pwsh\pwsh.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", "`"$launcher`"")
+            } else { @("-A", "-w", "sc.exe", $action, $name) }
+            $proc = Start-Process -FilePath $wsudo -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+                $msg = "Could not $action $name (exit $($proc.ExitCode))."
+                if ($name -eq "RustDesk" -and $action -eq "start") {
+                    $receiptPath = Join-Path $Repo "logs\last-rustdesk-start.json"
+                    try {
+                        if ((Test-Path -LiteralPath $receiptPath) -and (Get-Item -LiteralPath $receiptPath).Length -le 32768) {
+                            $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+                            if ($receipt.status -eq "failed" -and [DateTimeOffset]$receipt.at -ge $requested) { $msg += "`n$($receipt.message)" }
+                        }
+                    } catch { $msg += "`nCould not read the RustDesk launch receipt: $($_.Exception.Message)" }
+                }
+                $notice = $msg
+            } elseif ($hold -and $action -eq "start") {
+                Set-Content -LiteralPath (Join-Path $Repo "logs\$hold-pause.txt") -Value "off"
+            }
+        }
+        "tailscale_start" {
+            $svcRes = Invoke-DeskActionRequest ([pscustomobject]@{ Kind = "service"; Name = "Tailscale"; Action = "start"; Title = "Tailscale" })
+            if ($svcRes.Message) { return $svcRes }
+            if ((Get-ServiceWord "Tailscale") -ne "running") { return [pscustomobject]@{ Message = ""; Title = "Tailscale" } }
+            Set-TailscaleForCs2 $true
+            Start-DeskPhoneServe
+        }
+        "watch" {
+            $action = [string]$Request.Action
+            if ($action -eq "ENABLE") {
+                Clear-GodBrainCs2Pause $Repo
+                if (Test-GodBrainTaskExists 'GodBrainLogon') { Invoke-WatchTaskControl 'ENABLE' 'GodBrainLogon' }
+            }
+            Invoke-WatchTaskControl $action
+            Set-Content -LiteralPath (Join-Path $Repo "logs\afk-pause.txt") -Value $(if ($action -eq "ENABLE") { "off" } else { "on" })
+            if ($action -eq "ENABLE") {
+                try { Invoke-WatchTaskControl 'RUN' }
+                catch { $notice = "Watch enabled, but the immediate AFK tick could not start. $($_.Exception.Message)" }
+            }
+        }
+        "stop_listener" {
+            $port = [int]$Request.Port; $needle = [string]$Request.Needle; $label = [string]$Request.Label
+            $conn = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $conn) { return [pscustomobject]@{ Message = "$label is already down."; Title = $label } }
+            $handle = $null
+            try {
+                $handle = Open-DeskListenerProcess ([uint32]$conn.OwningProcess)
+                $image = [IO.Path]::GetFullPath($handle.ExecutablePath)
+                $root = [IO.Path]::GetFullPath($Repo).TrimEnd('\') + '\'
+                if ([IO.Path]::GetFileName($image) -ine $needle -or -not $image.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                    return [pscustomobject]@{ Message = "$label on :$port is not the GodBrain process. Leaving it alone.`n$image"; Title = $label }
+                }
+                Set-DeskPause ($label.ToLowerInvariant())
+                Stop-Process -Id ([int]$conn.OwningProcess) -Force -ErrorAction Stop
+                if (-not $handle.WaitForExit(3000)) { throw "$label did not exit within three seconds." }
+            } catch {
+                $failure = $_.Exception.GetBaseException()
+                $detail = $failure.Message
+                if ($failure -is [ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 5) {
+                    $detail = "Windows denied process access. The listener may be elevated; use Command Center at matching privilege to stop it."
+                }
+                $notice = "$label stop failed for PID $($conn.OwningProcess) on :${port}: $detail`nNo other process was targeted."
+            } finally { if ($handle) { $handle.Dispose() } }
+        }
+        "stop_mouth_hold" {
+            if (Get-Command Set-GodBrainMouthPaused -ErrorAction SilentlyContinue) { Set-GodBrainMouthPaused -RepoRoot $Repo -On $true }
+            else { Set-DeskPause "mouth" }
+            foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction Stop)) {
+                if ($process.Name -eq "llama-server.exe" -and $process.CommandLine -match '(?:^|\s)--port(?:\s+|=)8000(?:\s|$)') {
+                    Stop-Cs2OwnedProcess $process
+                }
+            }
+        }
+        "stop_model_8888" {
+            if (Stop-DeskQfnLauncher) { return [pscustomobject]@{ Message = ""; Title = "Model" } }
+            & $Pwsh -NoProfile -File $StopModel
+            if ($LASTEXITCODE -ne 0) { $notice = "Model stop exited with code $LASTEXITCODE." }
+        }
+        "stop_image_8871" {
+            $image = Get-PortListener 8871
+            if (-not $image) { return [pscustomobject]@{ Message = "Qwen-Image-2.1 is already down."; Title = "Model" } }
+            $blob = "{0} {1}" -f $image.ExecutablePath, $image.CommandLine
+            if ($blob -notlike "*qwen_image_server.py*" -or $blob -notlike "*$Repo*") {
+                return [pscustomobject]@{ Message = "Something else is on :8871. Leaving it alone.`n$($image.ExecutablePath)"; Title = "Model" }
+            }
+            $parentId = [int]$image.ParentProcessId
+            Stop-Process -Id $image.ProcessId -Force -ErrorAction SilentlyContinue
+            $parent = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $parentId) -ErrorAction SilentlyContinue
+            if ($parent -and $parent.CommandLine -like "*Start-QwenImage.ps1*") {
+                Stop-Process -Id $parent.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        "stop_gym" {
+            $stopped = $false
+            $parents = @(Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -and $_.CommandLine -like "*Invoke-FrontendGym.ps1*" -and $_.CommandLine -like ("*{0}*" -f $Repo) })
+            foreach ($parent in $parents) {
+                $kids = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = {0}" -f [int]$parent.ProcessId) -ErrorAction SilentlyContinue |
+                    Where-Object { $_.CommandLine -and $_.CommandLine -like "*gym.mjs*" })
+                foreach ($kid in $kids) { Stop-Process -Id $kid.ProcessId -Force -ErrorAction SilentlyContinue; $stopped = $true }
+                Stop-Process -Id $parent.ProcessId -Force -ErrorAction SilentlyContinue; $stopped = $true
+            }
+            $listen = Get-PortListener 4177
+            if ($listen -and $listen.CommandLine -like "*gym.mjs*" -and $listen.CommandLine -like ("*{0}*" -f $Repo)) {
+                Stop-Process -Id $listen.ProcessId -Force -ErrorAction SilentlyContinue; $stopped = $true
+            }
+            if (-not $stopped) { $notice = "Gym is already down." }
+        }
+        "lyrics_lock" {
+            $log = Join-Path $env:TEMP "desk-lyrics-lock.log"
+            $err = Join-Path $env:TEMP "desk-lyrics-lock.err.log"
+            Remove-Item $log, $err -ErrorAction SilentlyContinue
+            $args = @("-NoProfile", "-File", $Lyrics, "-Name", [string]$Request.Name, "-AcceptDraft")
+            if ($Request.Artist) { $args += @("-Artist", [string]$Request.Artist) }
+            if ($Request.Album) { $args += @("-Album", [string]$Request.Album) }
+            $proc = Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
+            $msg = ""
+            if (Test-Path $log) { $msg = (Get-Content -LiteralPath $log -Raw) }
+            if ($proc.ExitCode -ne 0 -and (Test-Path $err)) { $msg = (Get-Content -LiteralPath $err -Raw) }
+            if (-not $msg) { $msg = "Lock in finished." }
+            $notice = $msg.Trim()
+        }
+        default { throw "Unsupported desk action: $kind" }
+    }
+    return [pscustomobject]@{ Message = $notice; Title = $title }
+}
+
+if ($DeskActionRequest) {
+    Invoke-DeskActionRequest $DeskActionRequest
+    return
+}
+
 if ($ClipShareRequest) {
     Invoke-GodBrainClipShare -Action $ClipShareRequest
     return
@@ -954,7 +1160,8 @@ if ($DisplayRequest) {
 }
 
 if ($MonitorRequest) {
-    Invoke-DeskMonitor -Control $MonitorRequest.Control -Value $MonitorRequest.Value -RepoRoot $Repo `
+    $target = if ($MonitorRequest.PSObject.Properties["Target"] -and $MonitorRequest.Target) { [string]$MonitorRequest.Target } else { "dell" }
+    Invoke-DeskMonitor -Control $MonitorRequest.Control -Value $MonitorRequest.Value -Target $target -RepoRoot $Repo `
         -ReuseSession:([bool]$MonitorRequest.ReuseSession)
     return
 }
@@ -1686,7 +1893,7 @@ $f.FormBorderStyle = "Sizable"
 $f.MaximizeBox = $true
 # Wide enough for the longest model id, a gap, then Start and Stop.
 $script:pageW = 596
-$f.ClientSize = New-Object System.Drawing.Size((52 + $script:pageW), 672)
+$f.ClientSize = New-Object System.Drawing.Size((52 + $script:pageW), 712)
 $f.StartPosition = "CenterScreen"
 $f.BackColor = $bg
 $f.ForeColor = $ink
@@ -1696,7 +1903,7 @@ $f.MinimumSize = $f.Size
 
 $rail = New-Object System.Windows.Forms.Panel
 $rail.Location = New-Object System.Drawing.Point(0, 0)
-$rail.Size = New-Object System.Drawing.Size(52, 644)
+$rail.Size = New-Object System.Drawing.Size(52, 684)
 $rail.Anchor = "Top, Bottom, Left"
 $rail.BackColor = $railBg
 $f.Controls.Add($rail)
@@ -1705,7 +1912,7 @@ $pages = @{}
 function New-Page {
     $p = New-Object System.Windows.Forms.Panel
     $p.Location = New-Object System.Drawing.Point(52, 0)
-    $p.Size = New-Object System.Drawing.Size($script:pageW, 644)
+    $p.Size = New-Object System.Drawing.Size($script:pageW, 684)
     $p.Anchor = "Top, Bottom, Left, Right"
     $p.BackColor = $bg
     $p.Visible = $false
@@ -1719,6 +1926,7 @@ $pageAsk.Height = $f.ClientSize.Height
 $pageLyrics = New-Page
 $pageClips = New-Page
 $pageMonitor = New-Page
+$pageSamsungMonitor = New-Page
 $pageDisplayLayouts = New-Page
 $pageShare = New-Page
 $pages.Status = $pageStatus
@@ -1727,6 +1935,7 @@ $pages.Ask = $pageAsk
 $pages.Lyrics = $pageLyrics
 $pages.Clips = $pageClips
 $pages.Monitor = $pageMonitor
+$pages.SamsungMonitor = $pageSamsungMonitor
 $pages.Layouts = $pageDisplayLayouts
 $pages.Share = $pageShare
 
@@ -1749,26 +1958,29 @@ function Add-Rail([string]$name, [string]$glyph, [int]$y) {
     $b.Location = New-Object System.Drawing.Point(6, $y)
     $b.Size = New-Object System.Drawing.Size(40, 36)
     $b.Cursor = [System.Windows.Forms.Cursors]::Hand
-    $b.Tag = $name
+    $b.Tag = if ($name -eq "Monitor") { "Layouts" } else { $name }
     $b.Add_Click({
         param($sender, $e)
         Show-Page $sender.Tag
     })
     $rail.Controls.Add($b)
-    $script:railTip.SetToolTip($b, $name)
+    $script:railTip.SetToolTip($b, $(if ($name -eq "Monitor") { "Display layouts & monitors" } else { $name }))
     $script:railMarks += [pscustomobject]@{ Name = $name; Mark = $mark; Button = $b }
 }
 
 function Show-Page([string]$name) {
     foreach ($key in @($pages.Keys)) { $pages[$key].Visible = ($key -eq $name) }
     foreach ($item in $script:railMarks) {
-        $on = $item.Name -eq $name -or ($item.Name -eq "Monitor" -and $name -eq "Layouts")
+        $on = $item.Name -eq $name -or ($item.Name -eq "Monitor" -and $name -in @("Layouts", "SamsungMonitor"))
         $item.Mark.Visible = $on
         $item.Button.ForeColor = $(if ($on) { $ink } else { $mute })
     }
     if ($name -eq "Model" -and $script:modelReasoning) { Show-DeskReasoningPreference }
     if (-not $CaptureView -and $name -eq "Monitor" -and -not $script:monitorSnapshot -and -not $script:monitorJob) {
         Start-MonitorOperation "read"
+    }
+    if (-not $CaptureView -and $name -eq "SamsungMonitor" -and -not $script:samsungSnapshot -and -not $script:monitorJob) {
+        Start-SamsungMonitorOperation "read"
     }
     if (-not $CaptureView -and $name -eq "Layouts" -and -not $script:displaySnapshot -and -not $script:displayJob) {
         Start-DisplayOperation "list"
@@ -1914,50 +2126,113 @@ function Style-Box([System.Windows.Forms.TextBox]$t) {
     $t.ForeColor = $ink
 }
 
+$script:deskActionWorker = [PowerShell]::Create()
+$script:deskActionJob = $null
+$script:deskActionRow = $null
+$script:deskActionTitle = "Command Center"
+function Start-DeskAction([pscustomobject]$Request, [System.Windows.Forms.Label]$Row = $null, [string]$BusyText = "Working...") {
+    if ($script:deskActionJob) {
+        [System.Windows.Forms.MessageBox]::Show("Another service action is still finishing. Wait a moment and try again.", "Command Center")
+        return
+    }
+    $script:deskActionRow = $Row
+    $script:deskActionTitle = if ($Request.Title) { [string]$Request.Title } else { "Command Center" }
+    if ($Row) { $Row.Text = $BusyText }
+    $script:deskActionWorker.Commands.Clear()
+    $script:deskActionWorker.Streams.Error.Clear()
+    [void]$script:deskActionWorker.AddCommand($PSCommandPath).AddParameter("DeskActionRequest", $Request)
+    $script:deskActionJob = $script:deskActionWorker.BeginInvoke()
+}
+function Update-DeskAction {
+    if (-not $script:deskActionJob -or -not $script:deskActionJob.IsCompleted) { return }
+    $job = $script:deskActionJob
+    $title = $script:deskActionTitle
+    $script:deskActionJob = $null
+    $script:deskActionRow = $null
+    try {
+        $result = @($script:deskActionWorker.EndInvoke($job))
+        if ($script:deskActionWorker.HadErrors) {
+            throw ($script:deskActionWorker.Streams.Error | Out-String).Trim()
+        }
+        if ($result.Count -ge 1 -and -not [string]::IsNullOrWhiteSpace($result[0].Message)) {
+            $caption = if ($result[0].Title) { [string]$result[0].Title } else { $title }
+            [System.Windows.Forms.MessageBox]::Show([string]$result[0].Message, $caption)
+        }
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.GetBaseException().Message, $title)
+    } finally {
+        Update-Status
+    }
+}
+
 Add-Head $pageStatus "Workstation && AI control" 16
 Add-Button $pageStatus "Workspace" ($script:pageW - 110) 8 94 { Start-Process "http://127.0.0.1:8083/workspace" } $false
 ($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Workspace" }).Anchor = "Top, Right"
-$rowModel = Add-Pair $pageStatus "Model" 48 { Start-SelectedModel } { Stop-ActiveModel }
+$rowModel = Add-Pair $pageStatus "Model" 48 { Start-SelectedModel } {
+    if (Test-Port 8871) {
+        if (-not (Confirm-Stop "Stop Qwen-Image-2.1 on :8871?" "Model")) { return }
+        Start-DeskAction ([pscustomobject]@{ Kind = "stop_image_8871"; Title = "Model" }) $rowModel "Stopping..."
+        return
+    }
+    $qfnLoading = @(Get-DeskQfnLaunchers).Count -gt 0
+    if (-not (Test-Port 8888) -and -not $qfnLoading) {
+        [System.Windows.Forms.MessageBox]::Show("The model on :8888 is already down.")
+        return
+    }
+    $busy = Test-GenerateBusy
+    $ask = if ($busy) { "A generate is in flight on this GPU slot. Stop the model on :8888 anyway?" } else { "Stop the model on :8888?" }
+    if (-not (Confirm-Stop $ask "Model")) { return }
+    Start-DeskAction ([pscustomobject]@{ Kind = "stop_model_8888"; Title = "Model" }) $rowModel "Stopping..."
+}
 $rowGpu = Add-Row $pageStatus "GPU" 80
 $rowTok = Add-Row $pageStatus "Rate" 112
 $rowKernel = Add-Pair $pageStatus "Kernel" 144 { Start-DeskListener "kernel" } {
     if (-not (Confirm-Stop "Stop the kernel on :8083 so the exe can be rebuilt? Watch leaves it down until you press Start." "Kernel")) { return }
-    if (Stop-OwnedListener 8083 "godbrain-kernel.exe" "Kernel") {
-        Update-Status
-    }
+    Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8083; Needle = "godbrain-kernel.exe"; Label = "Kernel"; Title = "Kernel" }) $rowKernel "Stopping..."
 }
 $rowRag = Add-Pair $pageStatus "RAG" 176 { Start-DeskListener "rag" } {
     if (-not (Confirm-Stop "Stop rag-service on :8084 so the exe can be rebuilt? Watch leaves it down until you press Start." "RAG")) { return }
-    if (Stop-OwnedListener 8084 "rag-service.exe" "RAG") {
-        Update-Status
-    }
+    Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8084; Needle = "rag-service.exe"; Label = "RAG"; Title = "RAG" }) $rowRag "Stopping..."
 }
-$rowMongo = Add-Pair $pageStatus "Mongo" 208 { Set-HostService "MongoDB" "start" } {
+$rowMongo = Add-Pair $pageStatus "Mongo" 208 {
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "start"; Title = "Mongo" }) $rowMongo "Starting..."
+} {
     if (-not (Confirm-Stop "Stop the MongoDB service? RAG and the kernel lose the database until you start it again." "Mongo")) { return }
-    Set-HostService "MongoDB" "stop"
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "stop"; Title = "Mongo" }) $rowMongo "Stopping..."
 }
 $rowGym = Add-Pair $pageStatus "Gym" 240 { Start-GymDashboard } {
     if (-not (Confirm-Stop "Stop the gym on :4177? The practice loop and the dashboard both go down." "Gym")) { return }
-    Stop-GymDashboard
+    Start-DeskAction ([pscustomobject]@{ Kind = "stop_gym"; Title = "Gym" }) $rowGym "Stopping..."
 }
 $rowCs2 = Add-Pair $pageStatus "CS2" 272 { Start-Cs2Desk } { Stop-Cs2Desk }
-$rowMouth = Add-Pair $pageStatus "Llama :8000" 304 { Show-MouthHoldInfo } { Stop-MouthHold } -startText "Info" -stopText "Hold"
-$rowRust = Add-Pair $pageStatus "RustDesk" 336 { Set-HostService "RustDesk" "start" } {
+$rowMouth = Add-Pair $pageStatus "Llama :8000" 304 { Show-MouthHoldInfo } {
+    if (-not (Confirm-Stop "Hold legacy llama-server startup and stop its :8000 process? Qwen (:8888) and Qwen-Image (:8871) are unchanged." "Legacy llama :8000")) { return }
+    Start-DeskAction ([pscustomobject]@{ Kind = "stop_mouth_hold"; Title = "Legacy llama :8000" }) $rowMouth "Holding..."
+} -startText "Info" -stopText "Hold"
+$rowRust = Add-Pair $pageStatus "RustDesk" 336 {
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "start"; Title = "RustDesk" }) $rowRust "Starting..."
+} {
     if (-not (Confirm-Stop "Stop RustDesk (service or installed app)? Remote desktop will drop; AFK recovery leaves it paused until Start." "RustDesk")) { return }
-    Set-HostService "RustDesk" "stop"
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "stop"; Title = "RustDesk" }) $rowRust "Stopping..."
 }
-$rowSsh = Add-Pair $pageStatus "SSH" 368 { Set-HostService "sshd" "start" } {
+$rowSsh = Add-Pair $pageStatus "SSH" 368 {
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "start"; Title = "SSH" }) $rowSsh "Starting..."
+} {
     if (-not (Confirm-Stop "Stop sshd? Remote shells on :2222 drop." "SSH")) { return }
-    Set-HostService "sshd" "stop"
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "stop"; Title = "SSH" }) $rowSsh "Stopping..."
 }
-$rowTail = Add-Pair $pageStatus "Tailscale" 400 { Start-TailscaleDesk } {
+$rowTail = Add-Pair $pageStatus "Tailscale" 400 {
+    Start-DeskAction ([pscustomobject]@{ Kind = "tailscale_start"; Title = "Tailscale" }) $rowTail "Starting..."
+} {
     if (-not (Confirm-Stop "Stop the Tailscale service? This machine leaves the tailnet until you start the service again. This does not log out or reset Tailscale." "Tailscale")) { return }
-    Set-HostService "Tailscale" "stop"
+    Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "Tailscale"; Action = "stop"; Title = "Tailscale" }) $rowTail "Stopping..."
 }
 $rowServe = Add-Row $pageStatus "Serve" 432
-$rowWatch = Add-Pair $pageStatus "AFK Watch" 464 { Set-WatchTask "ENABLE" } {
+$rowWatch = Add-Pair $pageStatus "AFK Watch" 464 {
+    Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "ENABLE"; Title = "AFK Watch" }) $rowWatch "Starting..."
+} {
     if (-not (Confirm-Stop "Stop AFK Watch? Automatic host/gym recovery stays off until you enable it again. A Heal already running may finish; running services/models are left alone." "Watch")) { return }
-    Set-WatchTask "DISABLE"
+    Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "DISABLE"; Title = "AFK Watch" }) $rowWatch "Stopping..."
 }
 $rowWeb = Add-Pair $pageStatus "Web" 496 { Start-WebDoor } { Stop-WebDoor }
 $rowWhisper = Add-Pair $pageStatus "Speech/OCR" 528 { Start-VoiceDoor } { Stop-VoiceDoor }
@@ -1986,9 +2261,10 @@ $rowClipShare = Add-Pair $pageStatus "ClipShare" 592 { Start-ClipShareOperation 
 foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 590 })) {
     $script:clipShareButtons += $button
 }
+$rowCsda = Add-Row $pageStatus "CSDA" 624
 $afkGym = New-Object System.Windows.Forms.CheckBox
 $afkGym.Text = "Recover Qwen + gym while AFK (opt-in)"
-$afkGym.Location = New-Object System.Drawing.Point(16, 616)
+$afkGym.Location = New-Object System.Drawing.Point(16, 656)
 $afkGym.Size = New-Object System.Drawing.Size(($script:pageW - 32), 24)
 $afkGym.Anchor = "Top, Left, Right"
 $afkGym.ForeColor = $ink
@@ -2007,7 +2283,7 @@ $script:statusRows = [ordered]@{
     Model = $rowModel; Tok = $rowTok; Kernel = $rowKernel; Rag = $rowRag
     Mongo = $rowMongo; Gym = $rowGym; Cs2 = $rowCs2; Mouth = $rowMouth
     Gpu = $rowGpu; Rust = $rowRust; Ssh = $rowSsh; Tail = $rowTail
-    Serve = $rowServe; Watch = $rowWatch; Web = $rowWeb; Whisper = $rowWhisper; AirPlay = $rowAirPlay; ClipShare = $rowClipShare
+    Serve = $rowServe; Watch = $rowWatch; Web = $rowWeb; Whisper = $rowWhisper; AirPlay = $rowAirPlay; ClipShare = $rowClipShare; Csda = $rowCsda
 }
 $script:statusWorker = [PowerShell]::Create()
 $script:statusJob = $null
@@ -2024,6 +2300,7 @@ function Update-Status([switch]$Poll) {
             foreach ($entry in $script:statusRows.GetEnumerator()) {
                 if ($entry.Key -eq 'AirPlay' -and $script:airPlayJob) { continue }
                 if ($entry.Key -eq 'ClipShare' -and $script:clipShareJob) { continue }
+                if ($script:deskActionJob -and $entry.Value -eq $script:deskActionRow) { continue }
                 $entry.Value.Text = [string]$snapshot.Rows.($entry.Key)
                 $script:statusTip.SetToolTip($entry.Value, $entry.Value.Text)
                 if ($entry.Key -eq 'ClipShare') { $script:clipShareStatus.Text = $entry.Value.Text }
@@ -2045,7 +2322,8 @@ function Update-Status([switch]$Poll) {
             $script:statusNextRefresh = [datetime]::UtcNow.AddSeconds(4)
         }
     }
-    if ($script:statusRefreshRequested -or [datetime]::UtcNow -ge $script:statusNextRefresh) {
+    $visible = (-not $f) -or $f.Visible
+    if ($script:statusRefreshRequested -or ($visible -and [datetime]::UtcNow -ge $script:statusNextRefresh)) {
         $script:statusWorker.Commands.Clear()
         $script:statusWorker.Streams.Error.Clear()
         [void]$script:statusWorker.AddCommand($PSCommandPath).AddParameter("StatusSnapshot").AddParameter("TokenSample", $script:tokSample)
@@ -2058,7 +2336,7 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 100
 $timer.Add_Tick({
     if ($script:deskShowEvent -and $script:deskShowEvent.WaitOne(0)) { Show-DeskFromTray }
-    Update-Status -Poll; Update-Ask; Update-Monitor; Update-DisplayOperation; Update-AirPlayOperation; Update-ClipShareOperation
+    Update-Status -Poll; Update-DeskAction; Update-Ask; Update-Monitor; Update-DisplayOperation; Update-AirPlayOperation; Update-ClipShareOperation
 })
 if (-not $CaptureView) { $timer.Start() }
 
@@ -2645,22 +2923,9 @@ Add-Button $pageLyrics "Lock in" 20 262 180 {
         "Lock in",
         [System.Windows.Forms.MessageBoxButtons]::YesNo)
     if ($ask -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-    $log = Join-Path $env:TEMP "desk-lyrics-lock.log"
-    $err = Join-Path $env:TEMP "desk-lyrics-lock.err.log"
-    Remove-Item $log, $err -ErrorAction SilentlyContinue
-    $args = @(
-        "-NoProfile", "-File", $Lyrics,
-        "-Name", $name.Text,
-        "-AcceptDraft"
-    )
-    if ($artist.Text) { $args += @("-Artist", $artist.Text) }
-    if ($album.Text) { $args += @("-Album", $album.Text) }
-    $proc = Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
-    $msg = ""
-    if (Test-Path $log) { $msg = (Get-Content -LiteralPath $log -Raw) }
-    if ($proc.ExitCode -ne 0 -and (Test-Path $err)) { $msg = (Get-Content -LiteralPath $err -Raw) }
-    if (-not $msg) { $msg = "Lock in finished." }
-    [System.Windows.Forms.MessageBox]::Show($msg.Trim())
+    Start-DeskAction ([pscustomobject]@{
+        Kind = "lyrics_lock"; Name = [string]$name.Text; Artist = [string]$artist.Text; Album = [string]$album.Text; Title = "Lock in"
+    })
 } $true
 
 Add-Head $pageClips "Clips" 16
@@ -2673,6 +2938,7 @@ $pageClips.Controls.Add($clipHint)
 Add-Button $pageClips "Scan pilot (3)" 20 116 176 { Start-ClipScan } $true
 
 Add-Head $pageMonitor "Monitor" 16
+Add-Button $pageMonitor "Samsung" 336 12 112 { Show-Page "SamsungMonitor" } $false
 Add-Button $pageMonitor "Layouts" 456 12 112 { Show-Page "Layouts" } $false
 $monitorHint = [Windows.Forms.Label]::new()
 $monitorHint.Text = "Dell S2522HG hardware controls. Apply uses readback; Cycle advances Dark Stabilizer without a current-level readout."
@@ -2690,6 +2956,7 @@ $script:monitorWorker = [PowerShell]::Create()
 $script:monitorJob = $null
 $script:monitorSnapshot = $null
 $script:monitorOperation = $null
+$script:monitorTarget = "dell"
 $script:monitorControls = @{}
 $script:monitorApply = @{}
 $script:monitorNames = @{}
@@ -2803,6 +3070,7 @@ function Set-MonitorEnabled {
     $script:monitorCycle.Enabled = -not $script:monitorJob -and -not $script:displayJob -and $script:monitorSnapshot -and
         $script:monitorSnapshot.dark_stabilizer_cycle.supported
     Paint-Button $script:monitorCycle $script:monitorCycle.Enabled
+    if (Get-Command Set-SamsungMonitorEnabled -ErrorAction SilentlyContinue) { Set-SamsungMonitorEnabled }
 }
 function Show-MonitorNotice([string]$Text, [bool]$Failed = $false) {
     $script:monitorMessage.Text = $Text
@@ -2852,10 +3120,11 @@ function Start-MonitorOperation([string]$Control, [string]$Value) {
         "Sending one Dark Stabilizer cycle command. Current level is unavailable."
     } else { "Applying $Control and checking the monitor's readback..." }
     $script:monitorOperation = $Control
+    $script:monitorTarget = "dell"
     try {
         $script:monitorWorker.Commands.Clear()
         $script:monitorWorker.Streams.Error.Clear()
-        $request = [pscustomobject]@{ Control = $Control; Value = $Value; ReuseSession = $true }
+        $request = [pscustomobject]@{ Control = $Control; Value = $Value; Target = "dell"; ReuseSession = $true }
         [void]$script:monitorWorker.AddCommand($PSCommandPath).AddParameter("MonitorRequest", $request)
         $script:monitorJob = $script:monitorWorker.BeginInvoke()
     } catch {
@@ -2867,12 +3136,35 @@ function Start-MonitorOperation([string]$Control, [string]$Value) {
 }
 function Update-Monitor {
     if (-not $script:monitorJob -or -not $script:monitorJob.IsCompleted) { return }
+    $target = if ($script:monitorTarget) { $script:monitorTarget } else { "dell" }
     try {
         $result = @($script:monitorWorker.EndInvoke($script:monitorJob))
         if ($script:monitorWorker.HadErrors) {
             throw ($script:monitorWorker.Streams.Error | Out-String).Trim()
         }
         if ($result.Count -ne 1 -or $result[0].ok -ne $true) { throw "Invalid monitor snapshot." }
+        if ($target -eq "samsung") {
+            $script:samsungSnapshot = $result[0]
+            $warnings = @()
+            foreach ($id in $script:samsungControls.Keys) {
+                $state = $script:samsungSnapshot.$id
+                if (-not $state.supported) {
+                    $warnings += "$($script:samsungNames[$id]): $($state.error)"
+                    continue
+                }
+                $minimum = $script:samsungControls[$id].Minimum
+                $script:samsungControls[$id].Value = [Math]::Max($minimum, $state.current)
+                if ($state.current -lt $minimum) {
+                    $warnings += "Hardware contrast is $($state.current), below the allowed minimum $minimum. The input is $minimum for the next Apply; no setting was changed."
+                }
+            }
+            $script:samsungMessage.Text = "$($script:samsungSnapshot.model) on $($script:samsungSnapshot.display)`r`n"
+            $script:samsungMessage.Text += if ($script:samsungSnapshot.changed) {
+                "Applied $($script:samsungNames[$script:samsungSnapshot.changed.control]): $($script:samsungSnapshot.changed.requested). Hardware readback confirmed."
+            } else { "Current settings read from the monitor." }
+            if ($warnings.Count) { $script:samsungMessage.Text += "`r`n" + ($warnings -join "`r`n") }
+            return
+        }
         $script:monitorSnapshot = $result[0]
         $warnings = @()
         foreach ($id in $script:monitorControls.Keys) {
@@ -2915,22 +3207,149 @@ function Update-Monitor {
             Show-MonitorNotice $script:monitorMessage.Text
         }
     } catch {
-        $script:monitorSnapshot = $null
-        $script:monitorControls.preset.SelectedIndex = -1
-        Show-MonitorNotice "Monitor error: $($_.Exception.Message)" ($script:monitorOperation -eq "dark_stabilizer_cycle")
+        if ($target -eq "samsung") {
+            $script:samsungSnapshot = $null
+            $script:samsungMessage.Text = "Samsung monitor error: $($_.Exception.Message)"
+        } else {
+            $script:monitorSnapshot = $null
+            $script:monitorControls.preset.SelectedIndex = -1
+            Show-MonitorNotice "Monitor error: $($_.Exception.Message)" ($script:monitorOperation -eq "dark_stabilizer_cycle")
+        }
     } finally {
         $script:monitorJob = $null
         $script:monitorOperation = $null
+        $script:monitorTarget = "dell"
         Set-MonitorEnabled
         Set-DisplayEnabled
     }
 }
 $script:monitorControls.preset.Add_SelectedIndexChanged({ Set-MonitorEnabled })
 
+Add-Head $pageSamsungMonitor "Samsung C32F391" 16
+Add-Button $pageSamsungMonitor "Dell" 336 12 112 { Show-Page "Monitor" } $false
+Add-Button $pageSamsungMonitor "Layouts" 456 12 112 { Show-Page "Layouts" } $false
+$samsungHint = [Windows.Forms.Label]::new()
+$samsungHint.Text = "Samsung C32F391 hardware controls (DDC/CI). Apply uses verified readback."
+$samsungHint.ForeColor = $mute
+$samsungHint.Location = [Drawing.Point]::new(20, 52)
+$samsungHint.Size = [Drawing.Size]::new(($script:pageW - 40), 36)
+$pageSamsungMonitor.Controls.Add($samsungHint)
+$script:samsungSnapshot = $null
+$script:samsungControls = @{}
+$script:samsungApply = @{}
+$script:samsungNames = @{}
+foreach ($spec in @(
+    @{ Id = "brightness"; Name = "Brightness"; Y = 96; Min = 0 },
+    @{ Id = "contrast"; Name = "Contrast"; Y = 144; Min = 25 },
+    @{ Id = "volume"; Name = "Volume"; Y = 192; Min = 0 },
+    @{ Id = "red_gain"; Name = "Red gain"; Y = 240; Min = 0 },
+    @{ Id = "green_gain"; Name = "Green gain"; Y = 288; Min = 0 },
+    @{ Id = "blue_gain"; Name = "Blue gain"; Y = 336; Min = 0 }
+)) {
+    $label = [Windows.Forms.Label]::new()
+    $label.Text = $spec.Name
+    $label.ForeColor = $ink
+    $label.Location = [Drawing.Point]::new(20, $spec.Y)
+    $label.Size = [Drawing.Size]::new(144, 28)
+    $pageSamsungMonitor.Controls.Add($label)
+    $script:samsungNames[$spec.Id] = $spec.Name
+    $control = [Windows.Forms.NumericUpDown]::new()
+    $control.Maximum = 100
+    $control.Minimum = [int]$spec.Min
+    $control.DecimalPlaces = 0
+    $control.Location = [Drawing.Point]::new(168, $spec.Y)
+    $control.Size = [Drawing.Size]::new(268, 30)
+    $control.BackColor = $fieldBg
+    $control.ForeColor = $ink
+    $control.Enabled = $false
+    $pageSamsungMonitor.Controls.Add($control)
+    $script:samsungControls[$spec.Id] = $control
+    $apply = [Windows.Forms.Button]::new()
+    $apply.Text = "Apply"
+    $apply.Tag = $spec.Id
+    $apply.Location = [Drawing.Point]::new(456, ($spec.Y - 2))
+    $apply.Size = [Drawing.Size]::new(112, 34)
+    Paint-Button $apply $true
+    $apply.Enabled = $false
+    $apply.Add_Click({
+        param($sender, $event)
+        $id = [string]$sender.Tag
+        Start-SamsungMonitorOperation $id ([string][int]$script:samsungControls[$id].Value)
+    })
+    $pageSamsungMonitor.Controls.Add($apply)
+    $script:samsungApply[$spec.Id] = $apply
+}
+$script:samsungRefresh = [Windows.Forms.Button]::new()
+$script:samsungRefresh.Text = "Refresh"
+$script:samsungRefresh.Location = [Drawing.Point]::new(20, 388)
+$script:samsungRefresh.Size = [Drawing.Size]::new(112, 34)
+Paint-Button $script:samsungRefresh $false
+$script:samsungRefresh.Add_Click({ Start-SamsungMonitorOperation "read" })
+$pageSamsungMonitor.Controls.Add($script:samsungRefresh)
+$script:samsungMessage = [Windows.Forms.Label]::new()
+$script:samsungMessage.Text = "Open this page to read the Samsung monitor."
+$script:samsungMessage.ForeColor = $mute
+$script:samsungMessage.Location = [Drawing.Point]::new(20, 434)
+$script:samsungMessage.Size = [Drawing.Size]::new(($script:pageW - 40), 100)
+$pageSamsungMonitor.Controls.Add($script:samsungMessage)
+$samsungNote = [Windows.Forms.Label]::new()
+$samsungNote.Text = "Identifies C32F391 by EDID and uses paced DDC/CI. Dell F9 Dark Stabilizer hotkey is separate."
+$samsungNote.ForeColor = $mute
+$samsungNote.Location = [Drawing.Point]::new(20, 540)
+$samsungNote.Size = [Drawing.Size]::new(($script:pageW - 40), 50)
+$pageSamsungMonitor.Controls.Add($samsungNote)
+
+function Set-SamsungMonitorEnabled {
+    foreach ($id in $script:samsungControls.Keys) {
+        $enabled = -not $script:monitorJob -and -not $script:displayJob -and $script:samsungSnapshot -and
+            $script:samsungSnapshot.$id.supported
+        $script:samsungControls[$id].Enabled = [bool]$enabled
+        $script:samsungApply[$id].Enabled = [bool]$enabled
+        Paint-Button $script:samsungApply[$id] $script:samsungApply[$id].Enabled
+    }
+    $script:samsungRefresh.Enabled = -not $script:monitorJob -and -not $script:displayJob
+}
+function Start-SamsungMonitorOperation([string]$Control, [string]$Value = "") {
+    if ($script:displayJob) {
+        $script:samsungMessage.Text = "Display layout operation is busy; no monitor command sent or queued."
+        return
+    }
+    if ($Control -eq "contrast") {
+        try { Assert-DeskMonitorContrast $Value }
+        catch {
+            $script:samsungMessage.Text = "$($_.Exception.Message) No command sent."
+            return
+        }
+    }
+    if ($script:monitorJob) {
+        $script:samsungMessage.Text = "Monitor busy. Wait for the current operation to finish."
+        return
+    }
+    $script:samsungMessage.Text = if ($Control -eq "read") {
+        "Reading Samsung C32F391 via DDC/CI..."
+    } else { "Applying $Control and checking Samsung readback..." }
+    $script:monitorOperation = $Control
+    $script:monitorTarget = "samsung"
+    try {
+        $script:monitorWorker.Commands.Clear()
+        $script:monitorWorker.Streams.Error.Clear()
+        $request = [pscustomobject]@{ Control = $Control; Value = $Value; Target = "samsung"; ReuseSession = $true }
+        [void]$script:monitorWorker.AddCommand($PSCommandPath).AddParameter("MonitorRequest", $request)
+        $script:monitorJob = $script:monitorWorker.BeginInvoke()
+    } catch {
+        $script:samsungMessage.Text = "Samsung monitor operation could not start: $($_.Exception.Message)"
+        $script:monitorOperation = $null
+        $script:monitorTarget = "dell"
+    }
+    Set-MonitorEnabled
+    Set-DisplayEnabled
+}
+
 Add-Head $pageDisplayLayouts "Display layouts" 16
-Add-Button $pageDisplayLayouts "Dell controls" 428 12 140 { Show-Page "Monitor" } $false
+Add-Button $pageDisplayLayouts "Samsung controls" 264 12 152 { Show-Page "SamsungMonitor" } $false
+Add-Button $pageDisplayLayouts "Dell controls" 424 12 144 { Show-Page "Monitor" } $false
 $layoutHint = [Windows.Forms.Label]::new()
-$layoutHint.Text = "Save the layout configured in Windows. Apply switches directly to a saved profile, without a Keep popup. Dell picture settings are separate."
+$layoutHint.Text = "Save the layout configured in Windows. Apply switches directly to a saved profile, without a Keep popup. Monitor picture settings are separate."
 $layoutHint.Location = [Drawing.Point]::new(20, 56)
 $layoutHint.Size = [Drawing.Size]::new(($script:pageW - 40), 48)
 $layoutHint.ForeColor = $mute
@@ -3144,7 +3563,10 @@ function Update-DisplayOperation {
                 "delete" { "Deleted only GodBrain profile '$($result.deleted)'." }
             }
             if ($request.Operation -in @("preview", "current")) { $script:displayDetailProfile = $result.profile }
-            if ($request.Operation -in @("apply", "recover")) { $script:monitorSnapshot = $null }
+            if ($request.Operation -in @("apply", "recover")) {
+                $script:monitorSnapshot = $null
+                $script:samsungSnapshot = $null
+            }
             $refresh = $request.Operation -in @("save", "hotkey", "delete", "apply", "recover")
         }
     } catch {
@@ -3152,12 +3574,16 @@ function Update-DisplayOperation {
         if ($script:displayRequest.Operation -eq "list") { $script:displaySnapshot = $null; Clear-DisplayHotkeys }
         else { $refresh = $true }
     } finally {
+        $wasList = $script:displayRequest -and $script:displayRequest.Operation -eq "list"
         $script:displayJob = $null; $script:displayRequest = $null
         Set-DisplayEnabled; Set-MonitorEnabled; Update-DisplayDetails
     }
     if ($refresh) {
         $script:displayLastNotice = $script:displayNotice
         Start-DisplayOperation "list"
+    } elseif ($wasList -and -not $CaptureView -and -not $script:DeskUiSmoke -and -not $script:monitorSnapshot -and -not $script:monitorJob) {
+        # Pre-warm Dell DDC/CI discovery asynchronously so opening Dell controls uses the warm path.
+        Start-MonitorOperation "read"
     }
 }
 $script:displayProfilesBox.Add_SelectedIndexChanged({
@@ -3209,6 +3635,9 @@ function Set-DeskCaptureContent([string]$View) {
         }
         'Monitor' {
             $script:monitorMessage.Text = 'Source-rendered controls. No monitor query or hardware apply was performed.'
+        }
+        'SamsungMonitor' {
+            $script:samsungMessage.Text = 'Source-rendered controls. No Samsung monitor query or hardware apply was performed.'
         }
     }
 }
@@ -3281,7 +3710,7 @@ public static class ShowcaseWindow {
         Write-Output $path
     } finally {
         $timer.Dispose()
-        foreach ($worker in @($script:statusWorker, $script:askWorker, $script:airPlayWorker, $script:clipShareWorker, $script:monitorWorker, $script:displayWorker)) {
+        foreach ($worker in @($script:statusWorker, $script:deskActionWorker, $script:askWorker, $script:airPlayWorker, $script:clipShareWorker, $script:monitorWorker, $script:displayWorker)) {
             if ($worker) { $worker.Dispose() }
         }
         $f.Dispose()
@@ -3303,6 +3732,7 @@ function Show-DeskFromTray {
     $f.WindowState = "Normal"
     $f.Show()
     $f.Activate()
+    if (-not $CaptureView) { Update-Status }
 }
 $script:ni = New-Object System.Windows.Forms.NotifyIcon
 $script:ni.Icon = $deskIcon
@@ -3343,6 +3773,8 @@ try {
     $timer.Dispose()
     $script:statusWorker.Stop()
     $script:statusWorker.Dispose()
+    $script:deskActionWorker.Stop()
+    $script:deskActionWorker.Dispose()
     $script:askWorker.Stop()
     $script:askWorker.Dispose()
     $script:airPlayWorker.Stop()

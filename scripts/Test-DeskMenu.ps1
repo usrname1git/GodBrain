@@ -112,7 +112,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
         }, $true)
         . ([scriptblock]::Create($definition.Extent.Text.Replace('[System.Windows.Forms.MessageBox]::Show', 'Show-ControlFixtureMessage')))
     }
-    $Repo = "fixture"; $script:controlCalls = @()
+    $Repo = "fixture"; $script:controlCalls = @(); $script:controlFailure = ''
     function Show-ControlFixtureMessage([string[]]$Values) {
         Assert-Equal $Values.Count 2
         $script:controlMessage = $Values[0]
@@ -123,6 +123,10 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     function Set-DeskPause { param($Name); $script:controlCalls += "hold:on" }
     function Set-GodBrainMouthPaused { param($RepoRoot, $On); $script:controlCalls += "hold:on" }
     function Enable-DeskAfterCs2 { return $true }
+    function Invoke-WatchTaskControl { param($Action)
+        $script:controlCalls += "task:$Action"
+        if ($script:controlFailure -eq $Action) { throw "Access denied fixture" }
+    }
     function Set-Content { param($LiteralPath, $Value); $script:controlCalls += "hold:$Value" }
     function Stop-Process { throw "Image-name-wide termination must not run." }
     function Stop-Cs2OwnedProcess { param($Process); $script:controlCalls += "stop:$($Process.ProcessId)" }
@@ -150,10 +154,73 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     Assert-Equal ($script:controlCalls -join ",") "hold:on,stop:10,stop:13"
     $script:controlCalls = @()
     Set-WatchTask "ENABLE"
-    Assert-Equal ($script:controlCalls -join ",") "/Change /TN GodBrainWatch /ENABLE,hold:off,/Run /TN GodBrainWatch"
+    Assert-Equal ($script:controlCalls -join ",") "task:ENABLE,hold:off,task:RUN"
     $script:controlCalls = @()
     Set-WatchTask "DISABLE"
-    Assert-Equal ($script:controlCalls -join ",") "/Change /TN GodBrainWatch /DISABLE,hold:on"
+    Assert-Equal ($script:controlCalls -join ",") "task:DISABLE,hold:on"
+    $script:controlFailure = 'ENABLE'
+    $script:controlCalls = @()
+    Set-WatchTask 'ENABLE'
+    Assert-Equal ($script:controlCalls -join ',') 'task:ENABLE'
+    Assert-Equal $script:controlMessage 'Access denied fixture'
+    $script:controlFailure = 'RUN'
+    $script:controlCalls = @()
+    Set-WatchTask 'ENABLE'
+    Assert-Equal ($script:controlCalls -join ',') 'task:ENABLE,hold:off,task:RUN'
+    if ($script:controlMessage -notlike '*Watch enabled*Access denied fixture*') {
+        throw 'Watch start failure lost the Scheduler diagnostic or enabled state.'
+    }
+    $script:controlFailure = ''
+}
+
+& {
+    $definition = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-WatchTaskControl'
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $script:taskExit = 0
+    $script:taskCalls = @()
+    $script:taskFiles = @()
+    function Test-Path { param($LiteralPath, $PathType)
+        if ($LiteralPath -eq 'C:\Tools\TeamM2\wsudo.exe') { return $true }
+        return Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+    }
+    function Start-Process {
+        param($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru,
+            $RedirectStandardOutput, $RedirectStandardError)
+        Assert-Equal $FilePath 'C:\Tools\TeamM2\wsudo.exe'
+        Assert-Equal ($ArgumentList[0..2] -join ' ') "-A -w $env:SystemRoot\System32\schtasks.exe"
+        $script:taskCalls += ($ArgumentList[3..($ArgumentList.Count - 1)] -join ' ')
+        $script:taskFiles += @($RedirectStandardOutput, $RedirectStandardError)
+        [IO.File]::WriteAllText($RedirectStandardOutput, '')
+        [IO.File]::WriteAllText($RedirectStandardError, 'Scheduler access denied fixture')
+        return @{ ExitCode = $script:taskExit }
+    }
+    Invoke-WatchTaskControl 'ENABLE'
+    Invoke-WatchTaskControl 'RUN'
+    Invoke-WatchTaskControl 'DISABLE'
+    Invoke-WatchTaskControl 'ENABLE' 'GodBrainLogon'
+    Assert-Equal ($script:taskCalls -join ',') '/Change /TN GodBrainWatch /ENABLE,/Run /TN GodBrainWatch,/Change /TN GodBrainWatch /DISABLE,/Change /TN GodBrainLogon /ENABLE'
+    $script:taskExit = 1
+    $failed = $false
+    try { Invoke-WatchTaskControl 'ENABLE' } catch {
+        $failed = $_.Exception.Message -like '*exit 1*Scheduler access denied fixture*'
+    }
+    Assert-Equal $failed $true
+    foreach ($file in $script:taskFiles) {
+        if ([IO.File]::Exists($file)) { throw "Watch task capture was not cleaned: $file" }
+    }
+    $calls = $script:taskCalls.Count
+    $failed = $false
+    try { Invoke-WatchTaskControl 'DELETE' } catch { $failed = $true }
+    Assert-Equal $failed $true
+    Assert-Equal $script:taskCalls.Count $calls
+    foreach ($action in @('RUN', 'DISABLE')) {
+        $failed = $false
+        try { Invoke-WatchTaskControl $action 'GodBrainLogon' } catch { $failed = $true }
+        Assert-Equal $failed $true
+        Assert-Equal $script:taskCalls.Count $calls
+    }
 }
 
 & {
@@ -236,8 +303,14 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     . ([scriptblock]::Create($definition.Extent.Text.Replace('[System.Windows.Forms.MessageBox]::Show', 'Write-Output')))
     $Repo = "fixture"
     $script:resumeCalls = @()
+    $script:logonInstalled = $true
     function Clear-GodBrainCs2Pause { param($RepoRoot); $script:resumeCalls += "clear" }
-    function Enable-InstalledGodBrainLogon { $script:resumeCalls += "logon" }
+    function Test-GodBrainTaskExists { param($Name); Assert-Equal $Name 'GodBrainLogon'; return $script:logonInstalled }
+    function Invoke-WatchTaskControl { param($Action, $TaskName)
+        Assert-Equal $Action 'ENABLE'
+        Assert-Equal $TaskName 'GodBrainLogon'
+        $script:resumeCalls += "logon"
+    }
     if (-not (Enable-DeskAfterCs2)) { throw "Explicit resume should clear the hold and re-enable Logon." }
     Assert-Equal ($script:resumeCalls -join ",") "clear,logon"
     $script:resumeCalls = @()
@@ -247,9 +320,13 @@ function Assert-Throws([scriptblock]$Action, [string]$Expected) {
     Assert-Equal ($script:resumeCalls -join ",") ""
     $script:resumeCalls = @()
     function Clear-GodBrainCs2Pause { param($RepoRoot); $script:resumeCalls += "clear" }
-    function Enable-InstalledGodBrainLogon { throw "fixture logon denied" }
+    function Invoke-WatchTaskControl { param($Action, $TaskName); throw "fixture logon denied" }
     $denied = @(Enable-DeskAfterCs2)
     Assert-Equal $denied[-1] $false
+    Assert-Equal ($script:resumeCalls -join ",") "clear"
+    $script:resumeCalls = @()
+    $script:logonInstalled = $false
+    if (-not (Enable-DeskAfterCs2)) { throw "Missing Logon task should still allow explicit CS2 resume." }
     Assert-Equal ($script:resumeCalls -join ",") "clear"
 }
 
@@ -1187,6 +1264,9 @@ if ($UiSmoke) {
         $statusAfkBounds = $afkGym.Bounds
         $statusShareBounds = $script:clipShareStatus.Bounds
         $rowClipShare.Text = 'ready :3923; ingress: Local TLS ready; last verified at 2026-01-02 03:04 UTC (setup changed)'
+        $rowCsda.Text = 'backend: down :8091; shared ingress: failed interface; public: not probed'
+        Assert-Equal $script:statusRows.Csda $rowCsda
+        if ($rowCsda.Bottom -ge $afkGym.Top) { throw 'CSDA status overlaps the AFK option.' }
         $rowAirPlay.Text = 'playing :5000 (ShairportQt)'
         $rowModel.Text = 'Qwen3.8-Flash-Next-EXL3-3.05bpw  :8888'
         $rowServe.Text = 'HTTPS :443 -> :8085 (background)'
@@ -1504,9 +1584,44 @@ if ($UiSmoke) {
         $monitorRail = @($script:railMarks | Where-Object Name -eq "Monitor")
         Assert-Equal $monitorRail.Count 1
         Assert-Equal $monitorRail[0].Button.Top 296
+        Assert-Equal $monitorRail[0].Button.Tag "Layouts"
         if ($monitorRail[0].Button.Bottom -ge $script:micRail.Top) {
             throw "Monitor icon is not above the microphone."
         }
+        $layoutNavButtons = @($pageDisplayLayouts.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -in @("Samsung controls", "Dell controls") } | Sort-Object Left)
+        Assert-Equal $layoutNavButtons.Count 2
+        Assert-Equal $layoutNavButtons[0].Text "Samsung controls"
+        Assert-Equal $layoutNavButtons[1].Text "Dell controls"
+        if ($layoutNavButtons[0].Bounds.IntersectsWith($layoutNavButtons[1].Bounds)) {
+            throw "Samsung controls and Dell controls buttons overlap."
+        }
+        foreach ($control in @($script:samsungControls.Values) + @($script:samsungApply.Values) +
+                @($script:samsungRefresh, $script:samsungMessage, $samsungNote, $samsungHint)) {
+            if ($control.Parent -ne $pageSamsungMonitor -or $control.Bounds.Bottom -gt $pageSamsungMonitor.ClientSize.Height -or
+                    $control.Bounds.Right -gt $pageSamsungMonitor.ClientSize.Width) {
+                throw "Samsung monitor control is outside its page."
+            }
+        }
+        Assert-Equal $script:samsungControls.contrast.Minimum 25
+        Assert-Equal $script:samsungControls.brightness.Minimum 0
+        Start-SamsungMonitorOperation "contrast" "24"
+        Assert-Equal $script:monitorJob $null
+        if ($script:samsungMessage.Text -notlike "*Contrast must be between 25 and 100*No command sent*") {
+            throw "Samsung UI did not reject contrast below 25."
+        }
+        $script:monitorWorker.Dispose()
+        $script:monitorWorker = [PowerShell]::Create()
+        $samsungFixture = '{"schema_version":1,"ok":true,"target":"samsung","model":"Samsung C32F391","display":"fixture","brightness":{"supported":true,"current":25,"maximum":100},"contrast":{"supported":true,"current":25,"maximum":100},"volume":{"supported":true,"current":50,"maximum":100},"red_gain":{"supported":true,"current":75,"maximum":100},"green_gain":{"supported":true,"current":60,"maximum":100},"blue_gain":{"supported":true,"current":60,"maximum":100}}'
+        [void]$script:monitorWorker.AddScript("'$samsungFixture' | ConvertFrom-Json")
+        $script:monitorTarget = "samsung"
+        $script:monitorJob = $script:monitorWorker.BeginInvoke()
+        while (-not $script:monitorJob.IsCompleted) { Start-Sleep -Milliseconds 10 }
+        Update-Monitor
+        Assert-Equal $script:samsungControls.brightness.Value 25
+        Assert-Equal $script:samsungControls.volume.Value 50
+        Assert-Equal $script:samsungControls.red_gain.Value 75
+        Assert-Equal $script:samsungApply.brightness.Enabled $true
+        Assert-Equal $script:samsungApply.volume.Enabled $true
         $script:monitorWorker.Dispose()
         $script:monitorWorker = [PowerShell]::Create()
         $monitorFixture = '{"schema_version":1,"ok":true,"model":"Dell S2522HG","display":"fixture","brightness":{"supported":true,"current":75,"maximum":100},"contrast":{"supported":true,"current":75,"maximum":100},"dark_stabilizer":{"supported":true,"current":0,"maximum":3},"dark_stabilizer_cycle":{"supported":true,"readback_available":false,"current":null},"preset":{"supported":true,"current":30,"maximum":255,"id":"game2"},"presets":[{"id":"standard","name":"Standard"},{"id":"game2","name":"Game 2"}]}'
@@ -1956,6 +2071,7 @@ public static class DisplayHotkeyFixtureMessage {
     } finally {
         if ($timer) { $timer.Stop(); $timer.Dispose() }
         if ($script:statusWorker) { $script:statusWorker.Dispose() }
+        if ($script:deskActionWorker) { $script:deskActionWorker.Stop(); $script:deskActionWorker.Dispose() }
         if ($script:askWorker) { $script:askWorker.Dispose() }
         if ($script:airPlayWorker) { $script:airPlayWorker.Stop(); $script:airPlayWorker.Dispose() }
         if ($script:monitorWorker) { $script:monitorWorker.Stop(); $script:monitorWorker.Dispose() }

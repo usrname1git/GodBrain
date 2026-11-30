@@ -90,9 +90,40 @@ function Assert-DeskMonitorContrast {
 }
 
 function Assert-DeskMonitorResult {
-    param($Result, [string]$Control = "read", [string]$Value)
+    param(
+        $Result,
+        [string]$Control = "read",
+        [string]$Value,
+        [ValidateSet("dell", "samsung")][string]$Target = "dell"
+    )
     if ($Result.schema_version -ne 1 -or $Result.ok -isnot [bool] -or -not $Result.ok) {
         throw "Invalid monitor helper response."
+    }
+    if ($Target -eq "samsung") {
+        if ($Result.model -ne "Samsung C32F391" -or -not $Result.display) { throw "Unverified Samsung monitor identity." }
+        if ($Result.target -and $Result.target -cne "samsung") { throw "Unexpected monitor target receipt." }
+        foreach ($name in @("brightness", "contrast", "volume", "red_gain", "green_gain", "blue_gain")) {
+            $state = $Result.$name
+            if (-not $state -or $state.supported -isnot [bool]) { throw "Missing Samsung monitor control state: $name" }
+            if (-not $state.supported -and -not $state.error) { throw "Missing unsupported-control explanation: $name" }
+            if ($state.supported) {
+                if ($state.current -isnot [long] -and $state.current -isnot [int]) { throw "Invalid monitor value: $name" }
+                if ($state.maximum -isnot [long] -and $state.maximum -isnot [int]) { throw "Invalid monitor maximum: $name" }
+                if ($state.current -lt 0 -or $state.current -gt 100 -or $state.maximum -ne 100) {
+                    throw "Invalid monitor range: $name"
+                }
+            }
+        }
+        if ($Result.action -or ($Control -eq "read" -and $Result.changed)) { throw "Unexpected monitor action receipt." }
+        if ($Control -ne "read" -and ($Result.changed.verified -isnot [bool] -or
+                $Result.changed.verified -ne $true -or
+                $Result.changed.control -cne $Control -or $Result.changed.requested -cne $Value)) {
+            throw "Monitor helper did not verify the requested Samsung change."
+        }
+        if ($Control -ne "read" -and (-not $Result.$Control.supported -or $Result.$Control.current -ne [long]$Value)) {
+            throw "Samsung monitor control readback does not match the request."
+        }
+        return $Result
     }
     if ($Result.model -ne "Dell S2522HG" -or -not $Result.display) { throw "Unverified monitor identity." }
     foreach ($name in @("brightness", "contrast", "preset", "dark_stabilizer")) {
@@ -162,13 +193,21 @@ function Assert-DeskMonitorResult {
 function Invoke-DeskMonitor {
     [CmdletBinding()]
     param(
-        [ValidateSet("read", "brightness", "contrast", "preset", "dark_stabilizer", "dark_stabilizer_cycle")]
+        [ValidateSet("read", "brightness", "contrast", "preset", "dark_stabilizer", "dark_stabilizer_cycle", "volume", "red_gain", "green_gain", "blue_gain")]
         [string]$Control = "read",
         [string]$Value,
+        [ValidateSet("dell", "samsung")]
+        [string]$Target = "dell",
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent),
         [ValidateRange(1, 60)][int]$TimeoutSeconds = 15,
         [switch]$ReuseSession
     )
+    if ($Target -eq "samsung" -and $Control -in @("preset", "dark_stabilizer", "dark_stabilizer_cycle")) {
+        throw "Control '$Control' is not supported on Samsung C32F391."
+    }
+    if ($Target -eq "dell" -and $Control -in @("volume", "red_gain", "green_gain", "blue_gain")) {
+        throw "Control '$Control' is not supported on Dell S2522HG."
+    }
     if ($Control -eq "contrast") {
         Assert-DeskMonitorContrast $Value
     }
@@ -180,7 +219,9 @@ function Invoke-DeskMonitor {
         throw "Monitor helper is missing. Run scripts\Build-DeskMonitor.ps1 once."
     }
     if ($ReuseSession) {
-        $request = @{ control = $Control; value = [string]$Value } | ConvertTo-Json -Compress
+        $payload = @{ control = $Control; value = [string]$Value }
+        if ($Target -ne "dell") { $payload.target = $Target }
+        $request = $payload | ConvertTo-Json -Compress
         $reply = [DeskMonitorSession]::Request($exe, $request, $TimeoutSeconds * 1000)
         $result = $reply | ConvertFrom-Json -ErrorAction Stop
         if ($result.schema_version -ne 1 -or $result.ok -isnot [bool]) { throw "Invalid monitor helper response." }
@@ -193,7 +234,7 @@ function Invoke-DeskMonitor {
             } else { "" }
             throw "$($result.error)$detail"
         }
-        return Assert-DeskMonitorResult -Result $result -Control $Control -Value $Value
+        return Assert-DeskMonitorResult -Result $result -Control $Control -Value $Value -Target $Target
     }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $exe
@@ -203,6 +244,10 @@ function Invoke-DeskMonitor {
     $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
     $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    if ($Target -ne "dell") {
+        $info.ArgumentList.Add("--target")
+        $info.ArgumentList.Add($Target)
+    }
     if ($Control -eq "read") { $info.ArgumentList.Add("--read") }
     elseif ($Control -eq "dark_stabilizer_cycle") { $info.ArgumentList.Add("--cycle-dark") }
     else {
@@ -242,7 +287,7 @@ function Invoke-DeskMonitor {
             throw $message
         }
         if (-not [string]::IsNullOrWhiteSpace($stderr.Result)) { throw "Monitor helper reported: $($stderr.Result.Trim())" }
-        return Assert-DeskMonitorResult -Result $result -Control $Control -Value $Value
+        return Assert-DeskMonitorResult -Result $result -Control $Control -Value $Value -Target $Target
     } catch {
         if ($mayHaveCycled) {
             throw "$($_.Exception.Message) The cycle may have reached the monitor; current level is unavailable. Observe the picture before pressing again. No automatic retry was made."

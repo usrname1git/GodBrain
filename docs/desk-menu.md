@@ -249,6 +249,25 @@ it does not grant YOLO or elevation. Explicit authenticated operator
 `/yolo`, `/verify` and `/reject` commands retain their separate gates.
 Images and complete-source review retain their dedicated read-only/generated-image routes.
 
+The Status page has a separate **CSDA** row. Backend readiness requires the
+loopback `:8091` listener, exact service executable, matching recorded PID and
+creation time, and the current CSDA health response. It reports the shared
+ClipShare ingress independently and labels public reachability **not probed**;
+an old ready receipt or working media backend is not evidence that either
+public website is reachable. Status refresh never starts CSDA or changes DNS.
+
+AFK Watch task controls use the existing administrator launcher for the fixed
+Scheduler enable/disable/run operations, retaining the registered Limited
+worker. Failed operations include their actual diagnostics; enabling succeeds
+before the pause hold is cleared and the immediate tick is requested.
+The installed Logon task's enable-only prerequisite uses the same fixed
+controller; it cannot run or disable Logon and never elevates the Watch worker.
+
+Status refresh uses a single `GetActiveTcpListeners()` snapshot per tick,
+pauses its 4-second poll while Command Center is hidden in the tray, and
+refreshes immediately when reopened from the tray. Slow Status/Model/Lyrics
+button actions run on a background worker after any UI confirmation dialog.
+
 Both modes can query service configuration (`run_host`, `exe=sc`, `args=qc SERVICE`)
 and inspect a registry key or granted file/folder using `read_local_acl`.
 Host reads use the same executable-prefix normalization as the native executor.
@@ -760,22 +779,33 @@ does not verify a working external share.
 Do not proxy GodBrain's privileged listener for this purpose.
 See the sibling project's README for retention, failures and deployment.
 
-## Dell monitor controls and F9
+## Monitor controls (Dell S2522HG & Samsung C32F391) and F9
 
 Build the native helper once with `.\scripts\Build-DeskMonitor.ps1`.
-The Monitor page uses User32/Dxva2 directly for the Dell S2522HG: brightness,
-contrast and advertised color presets have hardware readback verification.
-No DDM installation, SDK or background monitor poller is required.
+Clicking the Monitor icon on the Command Center rail opens **Display layouts**
+by default, with **Samsung controls** and **Dell controls** buttons at the top
+right. The Dell page uses User32/Dxva2 directly for the Dell S2522HG:
+brightness, contrast and advertised color presets have hardware readback
+verification. No DDM installation, SDK or background monitor poller is required.
+The Samsung page uses the same native helper (`--target samsung` /
+`target="samsung"` in `--serve`) for the Samsung C32F391: because this panel
+does not return a valid DDC/CI capabilities string, discovery verifies active
+`MONITOR\SAM0D35` plus registry EDID descriptor `0xFC == "C32F391"` and paces
+DDC/CI VCP transactions (~80 ms) for Brightness (`0x10`), Contrast (`0x12`,
+writes restricted to 25-100), Volume (`0x62`), and Red/Green/Blue Gain
+(`0x16`/`0x18`/`0x1A`), each with single-shot writes and readback verification.
 Command Center keeps its existing native helper on a private stdin/stdout
-connection while the window is open. Repeated Apply operations reuse the
-expensive static capability discovery while active display/device identities
-remain unchanged. There is no periodic 30-second expiry; identities are checked
-each time, and topology changes or errors discard the cached handles.
+connection while the window is open, caching Dell and Samsung handles
+independently by active display/device topology. Switching between Dell and
+Samsung does not invalidate the other monitor's cached handle, and Command
+Center pre-warms Dell discovery asynchronously after startup and layout
+switches. There is no periodic 30-second expiry; identities are checked
+each time, and topology changes or errors discard the affected cached handle.
 Failed advertised-control reads also force rediscovery on the next request;
 genuinely unadvertised controls do not. Current settings are never cached:
 hardware writes and complete fresh readback still run serially.
 Initial discovery, or rediscovery after a topology change or failure, can still
-take several seconds.
+take several seconds on Dell.
 There is no artificial unlock delay, queued write or premature success; controls
 unlock when the verified result arrives. Quitting closes the owned helper.
 Discovery checks all active monitor identities, ignoring stale records left
@@ -797,8 +827,9 @@ encodings, evidence, unsupported F4 absolute interface and source-only tables.
 
 ## Windows display-layout profiles
 
-The **Layouts** button on Monitor opens named Windows layout profiles; **Dell
-controls** returns to the picture controls. Build the independent native helper
+The Monitor rail icon opens **Display layouts** directly, with **Samsung
+controls** and **Dell controls** at the top right (and **Layouts** on both
+monitor pages to return). Build the independent native helper
 with `.\scripts\Build-DisplayProfiles.ps1`. It uses documented User32
 `QueryDisplayConfig`, `DisplayConfigGetDeviceInfo` and `SetDisplayConfig` APIs,
 not Monitor Profile Switcher code, binaries, XML profiles or a vendor SDK.
