@@ -2843,7 +2843,9 @@ std::string execute_calls(const std::vector<Call>& calls, bool* all_ok,
                 {"shell", sh},
                 {"reasoning", why}
             }, "aai");
-            completion.completed = resp.http_status == 200 && resp.body.value("ok", false);
+            const bool staged = (resp.http_status == 403 &&
+                                 resp.body.value("status", "") == "approval_required");
+            completion.completed = staged || (resp.http_status == 200 && resp.body.value("ok", false));
             if (!completion.completed) ok = false;
             out << "exec_host UNTRUSTED OUTPUT (exit=" << resp.body.value("exit_code", -1)
                 << ", status=" << resp.body.value("status", "error") << ")\n"

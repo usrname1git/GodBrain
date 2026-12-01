@@ -375,5 +375,15 @@ try {
     Expect-Rejection { & $publisher -BatchDirectory $batch -PublishingCheckout $checkout -Publish -ApprovedReview $review.review_sha256 } 'stale HEAD approval'
     Write-Output 'PASS: failed capture/encoder preserve the catalog; every destination, existing remote base, no unapproved history/tags, explicit hash-bound obsolete deletions with unmanaged-file preservation, exact approval/tree/base, tampering, interrupted commit, failed push/readback recovery, exact-commit confirmation, trailer and unchanged no-op. Local bare Git only; no GitHub publication.'
 } finally {
-    if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
+    if (Test-Path -LiteralPath $fixture) {
+        for ($attempt = 0; $attempt -lt 6; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq 5) { Write-Warning "Fixture cleanup left behind $fixture`: $($_.Exception.Message)" }
+                Start-Sleep -Milliseconds 300
+            }
+        }
+    }
 }

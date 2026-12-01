@@ -22,7 +22,7 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
   assert.ok(batch && checkout, 'Set GODBRAIN_SHOWCASE_BATCH and GODBRAIN_PORTFOLIO_CHECKOUT to the reviewed local batch and dedicated checkout.');
   const site = path.join(batch, 'site');
   const catalog = await readProjectCatalogDirectory(site);
-  const summary = projects => `${projects.length} project${projects.length === 1 ? '' : 's'} / ${projects.reduce((sum, project) => sum + project.images.length, 0)} images`;
+  const summary = projects => `${projects.length} project${projects.length === 1 ? '' : 's'} / ${projects.reduce((sum, project) => sum + project.images.length, 0)} visuals`;
   const commandCenter = catalog.projects.find(project => project.id === 'command-center');
   assert.ok(commandCenter, 'Reviewed batch must include Command Center');
   assert.deepEqual(commandCenter.images.map(image => image.id), ['CMDSTATUS', 'CMDMODELS', 'CMDASK', 'MONITORCONTROLS', 'DISPLAYLAYOUTS']);
@@ -76,7 +76,7 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
       assert.equal(createHash('sha256').update(actual).digest('hex'), new URL(src, origin).searchParams.get('v'));
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
-    await page.getByLabel('Find a project').fill('Command Center');
+    await page.getByLabel('Filter projects').fill('Command Center');
     await page.getByText(summary([commandCenter]), { exact: true }).waitFor();
     const commandImages = page.locator('#projects article figure img');
     assert.equal(await commandImages.count(), 5);
@@ -89,10 +89,11 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
       assert.ok(layoutBounds.y > monitorBounds.y && Math.abs(monitorBounds.x - layoutBounds.x) <= 1, 'Layouts must follow Monitor on mobile');
     }
     for (const id of ['CMDASK', 'DISPLAYLAYOUTS']) {
+      const expectedDesc = commandCenter.images.find(image => image.id === id).description;
       const image = page.locator(`figure img[src*="/${id}.webp"]`);
       await image.evaluate(img => img.decode());
       await image.locator('..').click();
-      await page.locator('#caption').getByText('sanitized-source-ui', { exact: false }).waitFor();
+      await page.locator('#caption').getByText(expectedDesc, { exact: true }).waitFor();
       assert.ok((await page.locator('#full-image').getAttribute('src')).includes(`${id}.webp`));
       await page.keyboard.press('Escape');
     }
@@ -102,13 +103,13 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
     }
     const clipshare = catalog.projects.find(project => project.id === 'clipshare');
     if (clipshare) {
-      await page.getByLabel('Find a project').fill('ClipShare');
+      await page.getByLabel('Filter projects').fill('ClipShare');
       await page.getByText(summary([clipshare]), { exact: true }).waitFor();
       const article = page.locator('#projects article');
       assert.equal(await article.count(), 1);
-      assert.equal(await article.getByRole('link', { name: 'Project', exact: true }).getAttribute('href'), clipshare.url);
+      assert.equal(await article.getByRole('link', { name: 'Documentation', exact: true }).getAttribute('href'), clipshare.url);
       const publicRepository = new URL(commandCenter.sourceUrl).pathname.split('/').slice(1, 3);
-      for (const name of ['Project', 'Source']) {
+      for (const name of ['Documentation', 'Source / Repo']) {
         const target = new URL(await article.getByRole('link', { name, exact: true }).getAttribute('href'));
         const parts = target.pathname.split('/');
         assert.equal(target.hostname, 'github.com');
@@ -117,19 +118,19 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
         assert.ok((await fs.stat(path.join(directory, '..', '..', ...parts.slice(5)))).isFile(), 'Public link target must exist in the source snapshot');
       }
       await article.locator('figure button').first().click();
-      await page.locator('#caption').getByText('source-workflow-illustration', { exact: false }).waitFor();
+      await page.locator('#caption').getByText(clipshare.images[0].description, { exact: true }).waitFor();
       await page.keyboard.press('Escape');
     }
-    await page.getByLabel('Find a project').fill('Reclaim11');
+    await page.getByLabel('Filter projects').fill('Reclaim11');
     await page.getByText(summary(reclaimed), { exact: true }).waitFor();
     await page.locator('figure button').first().click();
     assert.equal(await page.locator('dialog').evaluate(dialog => dialog.open), true);
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('dialog').evaluate(dialog => dialog.open), false);
-    await page.getByLabel('Find a project').fill(imageDescription);
+    await page.getByLabel('Filter projects').fill(imageDescription);
     await page.getByText(summary(detailed), { exact: true }).waitFor();
     assert.equal(await page.locator('#projects article').count(), detailed.length);
-    await page.getByLabel('Find a project').fill('');
+    await page.getByLabel('Filter projects').fill('');
     const toggle = page.locator('[data-theme-toggle]');
     await toggle.click();
     const flashbang = await page.locator('body').evaluate(body => body.classList.contains('flashbang'));

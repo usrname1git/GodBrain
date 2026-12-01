@@ -59,6 +59,10 @@ try {
         & (Join-Path $unitDir 'thinking-cmd-test.exe')
         if ($LASTEXITCODE -ne 0) { throw 'Thinking preference and output-budget regressions failed.' }
 
+        Invoke-ReplyTestBuild $unitDir 'priv-exec-test.exe' @('priv_exec_test.cpp')
+        & (Join-Path $unitDir 'priv-exec-test.exe')
+        if ($LASTEXITCODE -ne 0) { throw 'Privileged exec lease/ticket regressions failed.' }
+
         $nativeSources = @('reply_stream_test.cpp') + $implementationSources
         Invoke-ReplyTestBuild $nativeDir 'reply-stream-test.exe' $nativeSources (' /link' + $libraries)
         Invoke-ReplyTestBuild $unitDir 'kernel-main.obj' @('main.cpp') -ObjectOnly
@@ -68,7 +72,7 @@ try {
             }
         )
         Invoke-ReplyTestBuild $nativeDir 'godbrain-kernel.exe' $productionObjects $productionLink
-        $compiled = @('main.cpp', 'coli_sse_test.cpp', 'thinking_cmd_test.cpp') + $nativeSources
+        $compiled = @('main.cpp', 'coli_sse_test.cpp', 'thinking_cmd_test.cpp', 'priv_exec_test.cpp') + $nativeSources
     }
     $sourceRoot = [IO.Path]::GetFullPath($source).TrimEnd('\') + '\'
     $index = 0

@@ -291,17 +291,29 @@ inline std::string ps_single_quoted(const std::string& s) {
     return out;
 }
 
+inline bool is_reparse_point(const std::string& path) {
+    const DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
 inline std::string temp_work_dir() {
     char base[MAX_PATH]{};
     DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", base, MAX_PATH);
-    std::filesystem::path dir;
+    std::filesystem::path parent;
     if (n > 0 && n < MAX_PATH) {
-        dir = std::filesystem::path(std::string(base, n)) / "GodBrain" / "priv-exec";
+        parent = std::filesystem::path(std::string(base, n)) / "GodBrain";
     } else {
-        dir = std::filesystem::temp_directory_path() / "godbrain-priv-exec";
+        parent = std::filesystem::temp_directory_path();
+    }
+    const std::filesystem::path dir = parent / "priv-exec";
+    if (is_reparse_point(parent.string()) || is_reparse_point(dir.string())) {
+        throw std::runtime_error("priv-exec work directory cannot be a symlink or junction");
     }
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    if (is_reparse_point(parent.string()) || is_reparse_point(dir.string())) {
+        throw std::runtime_error("priv-exec work directory cannot be a symlink or junction");
+    }
     return dir.string();
 }
 
