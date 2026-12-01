@@ -135,7 +135,16 @@ int main() {
         expect(rev.http_status == 200 && rev.body.value("revoked_count", 0) == 1, "revoke all leases");
     }
 
-    // 5. Verify audit log exists and every line parses as JSON.
+    // 5. Verify OEM non-UTF-8 output (e.g. CP850 0xFF NBSP from tasklist) transcodes cleanly for JSON.
+    {
+        const std::string raw_oem = std::string("Mem Usage: 12") + static_cast<char>(0xFF) + "345 K";
+        const std::string clean = priv_exec::normalize_utf8(raw_oem);
+        expect(!clean.empty(), "normalize_utf8 returns non-empty string");
+        const std::string dumped = priv_exec::json({{"out", clean}}).dump();
+        expect(dumped.find("Mem Usage: 12") != std::string::npos, "normalized OEM text serializes to valid JSON");
+    }
+
+    // 6. Verify audit log exists and every line parses as JSON.
     {
         std::ifstream in(audit_file);
         std::string line;

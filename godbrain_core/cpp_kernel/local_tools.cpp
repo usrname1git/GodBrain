@@ -656,6 +656,36 @@ std::string format_process(const ProcessResult& r) {
     return o.str();
 }
 
+std::string normalize_process_utf8(const std::string& raw) {
+    if (raw.empty()) return raw;
+    // Fast path: already valid UTF-8.
+    const int utf8_wlen = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (utf8_wlen > 0) return raw;
+    // Windows console tools under CREATE_NO_WINDOW emit OEM codepage bytes (e.g. CP850 0xFF NBSP).
+    const int oem_wlen = MultiByteToWideChar(
+        CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (oem_wlen > 0) {
+        std::wstring wide(static_cast<size_t>(oem_wlen), L'\0');
+        if (MultiByteToWideChar(CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()),
+                                wide.data(), oem_wlen) > 0) {
+            const int u8_len = WideCharToMultiByte(
+                CP_UTF8, 0, wide.data(), oem_wlen, nullptr, 0, nullptr, nullptr);
+            if (u8_len > 0) {
+                std::string out(static_cast<size_t>(u8_len), '\0');
+                if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), oem_wlen,
+                                        out.data(), u8_len, nullptr, nullptr) > 0) {
+                    return out;
+                }
+            }
+        }
+    }
+    std::string fallback;
+    fallback.reserve(raw.size());
+    for (unsigned char c : raw) fallback.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    return fallback;
+}
+
 ProcessResult run_process(const std::string& exe, const std::string& args,
                           DWORD timeout_ms) {
     ProcessResult r;
@@ -668,15 +698,15 @@ ProcessResult run_process(const std::string& exe, const std::string& args,
     try {
         const auto result = godbrain_process::run(exe, {}, "", options);
         r.exit = static_cast<int>(result.exit_code);
-        r.text = result.output;
+        r.text = normalize_process_utf8(result.output);
         if (result.output_truncated) r.text += "\n[truncated 256KiB]";
     } catch (const godbrain_process::TimeoutError& error) {
         r.timeout = true;
-        r.text = error.captured.output;
+        r.text = normalize_process_utf8(error.captured.output);
         if (error.captured.output_truncated) r.text += "\n[truncated 256KiB]";
         r.text += "\n[timeout]";
     } catch (const std::exception& error) {
-        r.text = "Error: " + std::string(error.what());
+        r.text = "Error: " + normalize_process_utf8(std::string(error.what()));
     }
     return r;
 }

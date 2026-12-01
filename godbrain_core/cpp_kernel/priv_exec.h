@@ -331,6 +331,35 @@ inline bool write_new_file(const std::string& path, const std::string& data) {
     return ok;
 }
 
+inline std::string normalize_utf8(const std::string& raw) {
+    if (raw.empty()) return raw;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(),
+                            static_cast<int>(raw.size()), nullptr, 0) > 0) {
+        return raw;
+    }
+    const int oem_wlen = MultiByteToWideChar(
+        CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (oem_wlen > 0) {
+        std::wstring wide(static_cast<size_t>(oem_wlen), L'\0');
+        if (MultiByteToWideChar(CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()),
+                                wide.data(), oem_wlen) > 0) {
+            const int u8_len = WideCharToMultiByte(
+                CP_UTF8, 0, wide.data(), oem_wlen, nullptr, 0, nullptr, nullptr);
+            if (u8_len > 0) {
+                std::string out(static_cast<size_t>(u8_len), '\0');
+                if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), oem_wlen,
+                                        out.data(), u8_len, nullptr, nullptr) > 0) {
+                    return out;
+                }
+            }
+        }
+    }
+    std::string fallback;
+    fallback.reserve(raw.size());
+    for (unsigned char c : raw) fallback.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    return fallback;
+}
+
 inline std::string read_capped_file(const std::string& path, size_t max_bytes, bool& truncated) {
     truncated = false;
     std::ifstream in(path, std::ios::binary);
@@ -394,16 +423,16 @@ inline RawProcessOutcome run_host_process(const ExecRequest& req) {
             const auto res = godbrain_process::run(shell_exe, args, "", opts);
             out.exit_code = static_cast<int>(res.exit_code);
             out.ok = (res.exit_code == 0);
-            out.stdout_text = res.output;
-            out.stderr_text = res.error_output;
+            out.stdout_text = normalize_utf8(res.output);
+            out.stderr_text = normalize_utf8(res.error_output);
             out.stdout_truncated = res.output_truncated;
             out.stderr_truncated = res.error_truncated;
             return out;
         } catch (const godbrain_process::TimeoutError& te) {
             out.exit_code = -1;
             out.ok = false;
-            out.stdout_text = te.captured.output;
-            out.stderr_text = te.captured.error_output;
+            out.stdout_text = normalize_utf8(te.captured.output);
+            out.stderr_text = normalize_utf8(te.captured.error_output);
             out.stdout_truncated = te.captured.output_truncated;
             out.stderr_truncated = te.captured.error_truncated;
             out.error = "command timed out";
@@ -486,8 +515,8 @@ inline RawProcessOutcome run_host_process(const ExecRequest& req) {
 
     try {
         const auto launcher_res = godbrain_process::run(launcher, args, "", opts);
-        out.stdout_text = read_capped_file(stdout_path, kMaxCaptureBytes, out.stdout_truncated);
-        out.stderr_text = read_capped_file(stderr_path, kMaxCaptureBytes, out.stderr_truncated);
+        out.stdout_text = normalize_utf8(read_capped_file(stdout_path, kMaxCaptureBytes, out.stdout_truncated));
+        out.stderr_text = normalize_utf8(read_capped_file(stderr_path, kMaxCaptureBytes, out.stderr_truncated));
         bool rc_trunc = false;
         const std::string rc_raw = trim_copy(read_capped_file(rc_path, 64, rc_trunc));
         if (!rc_raw.empty()) {
@@ -511,8 +540,8 @@ inline RawProcessOutcome run_host_process(const ExecRequest& req) {
         }
         return out;
     } catch (const godbrain_process::TimeoutError&) {
-        out.stdout_text = read_capped_file(stdout_path, kMaxCaptureBytes, out.stdout_truncated);
-        out.stderr_text = read_capped_file(stderr_path, kMaxCaptureBytes, out.stderr_truncated);
+        out.stdout_text = normalize_utf8(read_capped_file(stdout_path, kMaxCaptureBytes, out.stdout_truncated));
+        out.stderr_text = normalize_utf8(read_capped_file(stderr_path, kMaxCaptureBytes, out.stderr_truncated));
         out.exit_code = -1;
         out.ok = false;
         out.error = "elevated command timed out";
