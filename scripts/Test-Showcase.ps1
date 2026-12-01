@@ -232,7 +232,7 @@ try {
     $unmanaged = Join-Path $checkout 'projects\assets\unmanaged.webp'
     [IO.File]::WriteAllText($unmanaged, 'Unrelated tracked portfolio content')
     Invoke-TestGit @('-C',$checkout,'add','--','index.md','assets/js/theme.js','projects')
-    Invoke-TestGit @('-C',$checkout,'commit','-m',"Create local publication fixture`n`nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>")
+    Invoke-TestGit @('-C',$checkout,'commit','-m','Create local publication fixture')
     $publisher = Join-Path $PSScriptRoot 'Publish-Showcase.ps1'
     Expect-Rejection { & $publisher -BatchDirectory $batch -PublishingCheckout $checkout } 'unapproved empty remote bootstrap' '*remote main*'
     Invoke-TestGit @('-C',$checkout,'push',$fixtureRemote,'HEAD:refs/heads/main')
@@ -243,7 +243,7 @@ try {
     Invoke-TestGit @('-C',$ahead,'config','user.email','fixture@example.invalid')
     [IO.File]::WriteAllText((Join-Path $ahead 'unapproved.txt'), 'Must not be published with the batch')
     Invoke-TestGit @('-C',$ahead,'add','--','unapproved.txt')
-    Invoke-TestGit @('-C',$ahead,'commit','-m',"Unapproved local fixture history`n`nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>")
+    Invoke-TestGit @('-C',$ahead,'commit','-m','Unapproved local fixture history')
     $aheadCommit = (& $nativeGit -C $ahead rev-parse HEAD).Trim()
     & {
         $checkout = $ahead
@@ -361,7 +361,7 @@ try {
     }
     $message = & $nativeGit -C $checkout log -1 --format=%B
     if (@(& $nativeGit --git-dir $fixtureRemote tag --list).Count) { throw 'Publication pushed unapproved annotated tags.' }
-    if (($message -join "`n") -notmatch 'Co-authored-by: Copilot') { throw 'Commit trailer missing.' }
+    if (($message -join "`n") -match 'Co-authored-by:\s*Copilot') { throw 'Unexpected Copilot commit trailer present.' }
     $again = & $publisher -BatchDirectory $batch -PublishingCheckout $checkout
     if (($again -join "`n") -notmatch 'Unchanged showcase' -or $pushes.Count -ne 2) { throw 'Unchanged refresh did not stay a no-op.' }
     & $publisher -BatchDirectory $batch -PublishingCheckout $checkout -Publish -ApprovedReview $review.review_sha256 | Out-Null
@@ -371,7 +371,7 @@ try {
     if ($pushes.Count -ne 2) { throw 'Remote divergence attempted an unapproved history push.' }
     [IO.File]::AppendAllText((Join-Path $checkout 'index.md'), "`nUnrelated subsequent change`n")
     Invoke-TestGit @('-C',$checkout,'add','--','index.md')
-    Invoke-TestGit @('-C',$checkout,'commit','-m',"Subsequent local fixture change`n`nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>")
+    Invoke-TestGit @('-C',$checkout,'commit','-m','Subsequent local fixture change')
     Expect-Rejection { & $publisher -BatchDirectory $batch -PublishingCheckout $checkout -Publish -ApprovedReview $review.review_sha256 } 'stale HEAD approval'
     Write-Output 'PASS: failed capture/encoder preserve the catalog; every destination, existing remote base, no unapproved history/tags, explicit hash-bound obsolete deletions with unmanaged-file preservation, exact approval/tree/base, tampering, interrupted commit, failed push/readback recovery, exact-commit confirmation, trailer and unchanged no-op. Local bare Git only; no GitHub publication.'
 } finally {

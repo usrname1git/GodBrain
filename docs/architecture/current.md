@@ -85,7 +85,16 @@ Ordinary loopback GET glances stay unauthenticated. Chat writes fail closed when
 PowerShell (`execute_godbrain_script`, `propose_sovereign_architect_change`) is
 an intentional high-risk capability, not a sandbox. Surgery runs `pwsh` with a
 60s wait, capped concurrent pipes, and explicit job/process kill on timeout.
-If Job Object setup fails it still terminates the `pwsh` it created. Chat advertises OpenAI `tools` to llama-server (`--jinja`). Gemma 4 native
+If Job Object setup fails it still terminates the `pwsh` it created.
+Model-agnostic loopback-only execution (`priv_exec.h`: `POST /api/exec`,
+`/api/exec/lease`, `/api/exec/approve`, read-only `GET /api/exec/status`;
+PowerShell helpers in `scripts\GodBrain-PrivExec.ps1`) runs `pwsh`/`cmd` at
+`user`, `admin` (`wsudo -A -w` / `MinSudo`), or `ti` (`wsudo -T -w`) with
+bearer auth, mandatory `reasoning`, minimal catastrophe guardrails, and
+`logs\priv-audit.jsonl` logging. Elevated `admin`/`ti` runs require either an
+in-memory lease bounded by `minutes` and/or `max_runs` or 1-shot SHA-256
+ticket approval. `/api/aai` exposes `exec_host` only on explicit per-call
+opt-in (`allow_exec: true` / `aai -AllowExec`) and cannot self-approve. Chat advertises OpenAI `tools` to llama-server (`--jinja`). Gemma 4 native
 `tool_calls` / `tool_responses` are executed by the kernel. Copilot MCP is
 not a runtime on this desk; GodBrain replaces that client. Do not dual-run.
 All ordinary chat runners receive bounded current RAG/session evidence

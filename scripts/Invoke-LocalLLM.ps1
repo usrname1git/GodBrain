@@ -5,6 +5,7 @@ param(
     [string]$SystemPrompt = "You are a helpful, concise local assistant. For shell questions, give the exact command first, then at most a few sentences explaining it. Do not repeat the question or add unrelated alternatives.",
     [ValidateSet("technical", "personal")][string]$Scope = "technical",
     [switch]$NoSharedMemory,
+    [switch]$AllowExec,
     [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "desk"
 )
 
@@ -18,13 +19,15 @@ if (-not $NoSharedMemory -and $Prompt -notmatch '^\s*(?i)no tools\b') {
     if ([string]::IsNullOrWhiteSpace($env:GODBRAIN_API_TOKEN)) {
         throw "Shared memory requires GODBRAIN_API_TOKEN in this process."
     }
+    $requestBody = @{
+        message = $Prompt; system_prompt = $SystemPrompt; scope = $Scope; thread_id = $ThreadId
+    }
+    if ($AllowExec) { $requestBody.allow_exec = $true }
     $request = @{
         Uri = "http://127.0.0.1:8083/api/aai"; Method = "Post"
         Headers = @{ Authorization = "Bearer " + $env:GODBRAIN_API_TOKEN }
         ContentType = "application/json; charset=utf-8"
-        Body = [Text.Encoding]::UTF8.GetBytes((@{
-            message = $Prompt; system_prompt = $SystemPrompt; scope = $Scope; thread_id = $ThreadId
-        } | ConvertTo-Json -Compress))
+        Body = [Text.Encoding]::UTF8.GetBytes(($requestBody | ConvertTo-Json -Compress))
         TimeoutSec = 600; ErrorAction = "Stop"
     }
     try { $result = Invoke-RestMethod @request }

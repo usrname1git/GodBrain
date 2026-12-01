@@ -24,6 +24,7 @@
 #include "coli_sse.h"
 #include "local_edit.h"
 #include "local_tools.h"
+#include "priv_exec.h"
 #include "thinking_cmd.h"
 #include "tool_round.h"
 #include "browser_evidence.h"
@@ -1199,6 +1200,7 @@ static json kernel_status_body() {
         {"inbox", inbox_desk()},
         {"cs2", cs2_desk()},
         {"pending_items", pending_items},
+        {"priv_exec", priv_exec::default_engine().status_json()},
         {"pending_judge", {
             {"oracle", oracle_pending},
             {"host", host_pending},
@@ -1754,6 +1756,59 @@ static void handle_observe(const httplib::Request& req, httplib::Response& res) 
         res.status = 503;
         res.set_content(json({{"error", error.what()}}).dump(), "application/json");
     }
+}
+
+static void handle_priv_exec(const httplib::Request& req, httplib::Response& res) {
+    if (!write_authorized(req, res)) return;
+    try {
+        const json payload = godbrain_research::strict_json(req.body, 65536);
+        const auto out = priv_exec::default_engine().execute(payload);
+        res.status = out.http_status;
+        res.set_content(out.body.dump(), "application/json");
+    } catch (const std::exception& error) {
+        res.status = 400;
+        res.set_content(json({{"error", error.what()}}).dump(), "application/json");
+    }
+}
+
+static void handle_priv_exec_lease(const httplib::Request& req, httplib::Response& res) {
+    if (!write_authorized(req, res)) return;
+    try {
+        const json payload = godbrain_research::strict_json(req.body, 8192);
+        if (!payload.is_object()) throw std::invalid_argument("lease body must be one JSON object");
+        const std::string action = priv_exec::lower_ascii(
+            priv_exec::trim_copy(payload.value("action", "grant")));
+        priv_exec::ExecResponse out;
+        if (action == "grant") {
+            out = priv_exec::default_engine().grant_lease(payload);
+        } else if (action == "revoke") {
+            out = priv_exec::default_engine().revoke_lease(payload.value("lease_id", ""));
+        } else {
+            out = {400, {{"error", "action must be 'grant' or 'revoke'"}}};
+        }
+        res.status = out.http_status;
+        res.set_content(out.body.dump(), "application/json");
+    } catch (const std::exception& error) {
+        res.status = 400;
+        res.set_content(json({{"error", error.what()}}).dump(), "application/json");
+    }
+}
+
+static void handle_priv_exec_approve(const httplib::Request& req, httplib::Response& res) {
+    if (!write_authorized(req, res)) return;
+    try {
+        const json payload = godbrain_research::strict_json(req.body, 8192);
+        const auto out = priv_exec::default_engine().approve_or_reject(payload);
+        res.status = out.http_status;
+        res.set_content(out.body.dump(), "application/json");
+    } catch (const std::exception& error) {
+        res.status = 400;
+        res.set_content(json({{"error", error.what()}}).dump(), "application/json");
+    }
+}
+
+static void handle_priv_exec_status(const httplib::Request&, httplib::Response& res) {
+    res.set_content(priv_exec::default_engine().status_json().dump(), "application/json");
 }
 
 static void handle_truth(const httplib::Request& req, httplib::Response& res) {
@@ -4055,7 +4110,7 @@ std::string run_colibri_serve(
     };
     bool unused49_seen = false;
     const json tool_defs =
-        native_tools ? local_tools::openai_tool_defs_for(chain_goal, tool_mode, scope.shared_memory_authorized)
+        native_tools ? local_tools::openai_tool_defs_for(chain_goal, tool_mode, scope.shared_memory_authorized, scope.exec_tool_authorized)
                      : json::array();
     const std::string hop_hint0 = chain_goal;
     if (!fix_job && !read_only &&
@@ -4930,9 +4985,13 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         if (!payload.is_object()) throw std::invalid_argument("aai needs one JSON object");
         for (const auto& field : payload.items()) {
             if (field.key() != "message" && field.key() != "system_prompt" &&
-                field.key() != "scope" && field.key() != "thread_id") {
+                field.key() != "scope" && field.key() != "thread_id" &&
+                field.key() != "allow_exec") {
                 throw std::invalid_argument("unsupported aai field: " + field.key());
             }
+        }
+        if (payload.contains("allow_exec") && !payload["allow_exec"].is_boolean()) {
+            throw std::invalid_argument("allow_exec must be a boolean");
         }
         const auto message = payload.at("message").get<std::string>();
         const auto scope = payload.value("scope", "technical");
@@ -4979,14 +5038,21 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         scope.operator_text = message;
         scope.protected_reads_authorized = true;
         scope.shared_memory_authorized = true;
+        scope.exec_tool_authorized = payload.value("allow_exec", false);
         scope.memory_scope = payload.value("scope", "technical");
         scope.memory_thread = payload.value("thread_id", "powershell");
         const godbrain_rag::Client canonical;
         const auto& reader = canonical_client ? *canonical_client : canonical;
         const auto context = memory::shared_context(message, scope.memory_thread, scope.memory_scope, reader);
         if (context.at("state") != "ready") throw std::runtime_error("shared context is not indexed");
+        const std::string exec_addendum = scope.exec_tool_authorized
+            ? " Host command execution is opted in via exec_host (privilege: user, admin, or ti; shell: pwsh or cmd). "
+              "Admin/TI requires an active operator lease; if exec_host returns approval_required with a ticket_id, "
+              "report the ticket_id and cmd_sha256 to the operator and stop instead of retrying. "
+            : "";
         const std::string system = oracle_system_prompt() +
             local_tools::tool_system_addendum_for(message, scope.mode) +
+            exec_addendum +
             " Shared memory is available through read_shared_memory and write_shared_memory. "
             "For recall, search it instead of relying on the latest turns or inventing an answer. "
             "For an explicit remember/correction request, write a concise Research note with evidence "
@@ -5101,6 +5167,8 @@ int main() {
                       << " oracle turns from disk" << std::endl;
         }
     }
+
+    priv_exec::default_engine().set_audit_path(get_exe_dir() + "\\..\\..\\logs\\priv-audit.jsonl");
 
     httplib::Server svr;
 
@@ -5315,6 +5383,24 @@ int main() {
     svr.Post("/api/observe", [&](const httplib::Request& req, httplib::Response& res) {
         set_cors(req, res);
         handle_observe(req, res);
+    });
+
+    // Loopback-only model-agnostic execution & elevation lease/ticket boundary.
+    svr.Post("/api/exec", [&](const httplib::Request& req, httplib::Response& res) {
+        set_cors(req, res);
+        handle_priv_exec(req, res);
+    });
+    svr.Post("/api/exec/lease", [&](const httplib::Request& req, httplib::Response& res) {
+        set_cors(req, res);
+        handle_priv_exec_lease(req, res);
+    });
+    svr.Post("/api/exec/approve", [&](const httplib::Request& req, httplib::Response& res) {
+        set_cors(req, res);
+        handle_priv_exec_approve(req, res);
+    });
+    svr.Get("/api/exec/status", [&](const httplib::Request& req, httplib::Response& res) {
+        set_cors(req, res);
+        handle_priv_exec_status(req, res);
     });
 
     svr.Post("/api/aai", [&](const httplib::Request& req, httplib::Response& res) {

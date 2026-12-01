@@ -139,7 +139,7 @@ if ($Publish) {
         $tree = (Invoke-ShowcaseGit @('write-tree') | Select-Object -First 1).Trim()
         $saved | Add-Member -NotePropertyName approved_tree -NotePropertyValue $tree -Force
         Save-ShowcaseReview $saved
-        Invoke-ShowcaseGit @('commit','-m',"Refresh curated project showcase`n`nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>") | Write-Output
+        Invoke-ShowcaseGit @('commit','-m','Refresh curated project showcase') | Write-Output
         $head = (Invoke-ShowcaseGit @('rev-parse','HEAD') | Select-Object -First 1).Trim()
         $committedTree = (Invoke-ShowcaseGit @('rev-parse','HEAD^{tree}') | Select-Object -First 1).Trim()
         $parent = (Invoke-ShowcaseGit @('rev-parse','HEAD^') | Select-Object -First 1).Trim()
