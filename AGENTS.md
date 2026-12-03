@@ -515,6 +515,19 @@ deadline. `save_godbrain_thought` writes a candidate Golden Record through
 `memory-store.exe`. `set_godbrain_status` is the only status door
 (`verified` / `rejected` / `stale`).
 
+Model- and harness-agnostic host execution lives in `priv_exec.h`, exposed
+**loopback-only** on `:8083` (never Tailscale) via bearer-authenticated
+`POST /api/exec`, `POST /api/exec/lease`, `POST /api/exec/approve`, and
+read-only `GET /api/exec/status` (PowerShell helpers in
+`scripts\GodBrain-PrivExec.ps1`). Supports `pwsh`/`cmd` at `user`, `admin`
+(`wsudo -A -w` / `MinSudo`), and `ti` (`wsudo -T -w`) with mandatory
+`reasoning`, minimal catastrophe denylist, and `logs\priv-audit.jsonl`
+logging. `admin`/`ti` require an in-memory operator lease bounded by
+`minutes` and/or `max_runs` (whichever hits first) or 1-shot SHA-256 ticket
+approval when unleased. Local `/api/aai` accesses `exec_host` only when the
+caller opts in (`allow_exec: true` / `aai -AllowExec`) and can never grant
+leases or approve tickets.
+
 Humans still `/verify` playbooks and fights. Host inventory verifies its
 canonical sensor read. `/api/truth` host_fact / doc_fact keeps caller prose
 candidate and uses that door only for a separate generated observation bound

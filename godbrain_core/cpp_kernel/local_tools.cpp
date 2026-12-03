@@ -19,6 +19,7 @@
 #include "rag_client.h"
 #include "memory.h"
 #include "shared_context.h"
+#include "priv_exec.h"
 
 #include <algorithm>
 #include <atomic>
@@ -655,6 +656,36 @@ std::string format_process(const ProcessResult& r) {
     return o.str();
 }
 
+std::string normalize_process_utf8(const std::string& raw) {
+    if (raw.empty()) return raw;
+    // Fast path: already valid UTF-8.
+    const int utf8_wlen = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (utf8_wlen > 0) return raw;
+    // Windows console tools under CREATE_NO_WINDOW emit OEM codepage bytes (e.g. CP850 0xFF NBSP).
+    const int oem_wlen = MultiByteToWideChar(
+        CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (oem_wlen > 0) {
+        std::wstring wide(static_cast<size_t>(oem_wlen), L'\0');
+        if (MultiByteToWideChar(CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()),
+                                wide.data(), oem_wlen) > 0) {
+            const int u8_len = WideCharToMultiByte(
+                CP_UTF8, 0, wide.data(), oem_wlen, nullptr, 0, nullptr, nullptr);
+            if (u8_len > 0) {
+                std::string out(static_cast<size_t>(u8_len), '\0');
+                if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), oem_wlen,
+                                        out.data(), u8_len, nullptr, nullptr) > 0) {
+                    return out;
+                }
+            }
+        }
+    }
+    std::string fallback;
+    fallback.reserve(raw.size());
+    for (unsigned char c : raw) fallback.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    return fallback;
+}
+
 ProcessResult run_process(const std::string& exe, const std::string& args,
                           DWORD timeout_ms) {
     ProcessResult r;
@@ -667,15 +698,15 @@ ProcessResult run_process(const std::string& exe, const std::string& args,
     try {
         const auto result = godbrain_process::run(exe, {}, "", options);
         r.exit = static_cast<int>(result.exit_code);
-        r.text = result.output;
+        r.text = normalize_process_utf8(result.output);
         if (result.output_truncated) r.text += "\n[truncated 256KiB]";
     } catch (const godbrain_process::TimeoutError& error) {
         r.timeout = true;
-        r.text = error.captured.output;
+        r.text = normalize_process_utf8(error.captured.output);
         if (error.captured.output_truncated) r.text += "\n[truncated 256KiB]";
         r.text += "\n[timeout]";
     } catch (const std::exception& error) {
-        r.text = "Error: " + std::string(error.what());
+        r.text = "Error: " + normalize_process_utf8(std::string(error.what()));
     }
     return r;
 }
@@ -2826,6 +2857,32 @@ std::string execute_calls(const std::vector<Call>& calls, bool* all_ok,
             continue;
         }
 
+        if (c.name == "exec_host") {
+            if (!scope || !scope->exec_tool_authorized) {
+                out << "exec_host denied: opt-in execution required (pass allow_exec=true / aai -AllowExec).\n";
+                ok = false;
+                continue;
+            }
+            const std::string cmd = !c.content.empty() ? c.content : c.args;
+            const std::string priv = c.privilege.empty() ? "user" : c.privilege;
+            const std::string sh = c.shell.empty() ? "pwsh" : c.shell;
+            const std::string why = !c.reasoning.empty() ? c.reasoning : "aai exec_host request";
+            const auto resp = priv_exec::default_engine().execute({
+                {"command", cmd},
+                {"privilege", priv},
+                {"shell", sh},
+                {"reasoning", why}
+            }, "aai");
+            const bool staged = (resp.http_status == 403 &&
+                                 resp.body.value("status", "") == "approval_required");
+            completion.completed = staged || (resp.http_status == 200 && resp.body.value("ok", false));
+            if (!completion.completed) ok = false;
+            out << "exec_host UNTRUSTED OUTPUT (exit=" << resp.body.value("exit_code", -1)
+                << ", status=" << resp.body.value("status", "error") << ")\n"
+                << resp.body.dump() << "\n";
+            continue;
+        }
+
         if (c.name == "read_shared_memory" || c.name == "write_shared_memory") {
             try {
                 if (!scope || !scope->shared_memory_authorized ||
@@ -4401,9 +4458,20 @@ static json tool_fn(const char* name, const char* desc, json props,
     };
 }
 
-nlohmann::json openai_tool_defs_for(const std::string& user_msg, ToolMode mode, bool shared_memory) {
+nlohmann::json openai_tool_defs_for(const std::string& user_msg, ToolMode mode, bool shared_memory, bool allow_exec) {
     if (looks_like_no_tools(user_msg)) return json::array();
     auto definitions = openai_tool_defs(read_only_mode(mode) || use_full_tool_defs(user_msg));
+    if (allow_exec && !read_only_mode(mode)) {
+        definitions.push_back(tool_fn("exec_host",
+            "Run a bounded pwsh/cmd command through the kernel execution engine at privilege user, admin, or ti. "
+            "Admin/TI requires an active operator-granted kernel lease; otherwise the kernel stages a 1-shot ticket_id "
+            "and returns approval_required for the operator to approve.",
+            {{"command", {{"type", "string"}, {"description", "Command or script body to execute."}}},
+             {"privilege", {{"type", "string"}, {"enum", {"user", "admin", "ti"}}, {"description", "Privilege tier: user, admin, or ti."}}},
+             {"shell", {{"type", "string"}, {"enum", {"pwsh", "cmd"}}, {"description", "Shell: pwsh (default) or cmd."}}},
+             {"reasoning", {{"type", "string"}, {"description", "Short concrete reason logged in priv-audit.jsonl."}}}},
+            {"command", "reasoning"}));
+    }
     if (shared_memory) {
         definitions.push_back(tool_fn("read_shared_memory",
             "Recall verified technical references and untrusted Research/older Discussion matches. "
@@ -4670,6 +4738,9 @@ std::vector<Call> calls_from_openai(const nlohmann::json& tool_calls) {
             c.exe = args.value("exe", "");
             c.old_text = args.value("old_text", args.value("old", ""));
             c.dest = args.value("dest", "");
+            c.privilege = args.value("privilege", "");
+            c.shell = args.value("shell", "");
+            c.reasoning = args.value("reasoning", "");
             if (args.contains("offset") || args.contains("limit") ||
                 args.contains("depth") || args.contains("append") ||
                 args.contains("replace_all") || args.contains("content_search")) {
@@ -4688,6 +4759,8 @@ std::vector<Call> calls_from_openai(const nlohmann::json& tool_calls) {
             }
             if (args.contains("content") && args["content"].is_string()) {
                 c.content = args["content"].get<std::string>();
+            } else if (args.contains("command") && args["command"].is_string()) {
+                c.content = args["command"].get<std::string>();
             } else if (args.contains("body") && args["body"].is_string()) {
                 c.content = args["body"].get<std::string>();
             }

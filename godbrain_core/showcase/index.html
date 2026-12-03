@@ -1,12 +1,45 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Project interfaces, engineering context and source links. Static screenshots, not live workstation access.">
-<title>Project showcase | Autom8edIT</title><link rel="stylesheet" href="./gallery.css"><script src="../assets/js/theme.js" defer></script><script src="./gallery.js" defer></script></head>
-<body><header><a href="/">Autom8edIT</a><span>Project showcase</span><button type="button" data-theme-toggle aria-pressed="false">Flashbang mode</button></header>
-<main><p class="eyebrow">REAL PROJECTS / SOURCE-BOUND IMAGES</p><h1>Tools that work together.</h1>
-<p class="intro">A knowledge workspace, native workstation controls, Windows maintenance, AirPlay, monitor tools and private phone workflows. Explore the interfaces and their engineering context.</p>
-<p class="notice">Static, sanitized screenshots. These images expose no live controls, APIs or current readiness guarantees. Capture limitations are shown with each project.</p>
-<label class="search">Find a project<input id="search" type="search" placeholder="Workspace, AirPlay, monitor, remote..."></label>
-<p id="status" role="status">Loading the project catalog...</p><div id="projects" class="projects"></div></main>
-<dialog id="viewer" aria-labelledby="viewer-title"><button id="close" type="button" aria-label="Close image">Close</button><h2 id="viewer-title"></h2><img id="full-image" alt=""><p id="caption"></p></dialog>
-<footer>Local-first engineering. Images and catalog update together without regenerating the site.</footer></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Real local-first AI tools, remote workstation controls, monitor utilities, and Windows engineering projects by Autom8edIT.">
+  <title>Projects | Autom8edIT</title>
+  <link rel="stylesheet" href="./gallery.css">
+  <script src="../assets/js/theme.js" defer></script>
+  <script src="./gallery.js" defer></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Autom8edIT</a>
+    <nav class="topnav" aria-label="Primary">
+      <a href="/">Home</a>
+      <a href="/projects/" aria-current="page">Projects</a>
+      <a href="/case-studies/">Case Studies</a>
+      <a href="/resume/">Resume</a>
+      <button type="button" data-theme-toggle aria-pressed="false">Flashbang mode</button>
+    </nav>
+  </header>
+
+  <main>
+    <p class="eyebrow">REAL TOOLS / ZERO SUBSCRIPTIONS</p>
+    <h1>Projects built to work together.</h1>
+    <p class="intro">Local AI shared memory, pocket remote control for Windows/macOS/Linux, native monitor &amp; display-layout controls, and Windows engineering tools. Click any screenshot to inspect full size, or dive into the <a href="/case-studies/">Case Studies</a> for raw benchmarks and wire proofs.</p>
+    <label class="search">Filter projects<input id="search" type="search" placeholder="Shared memory, remote control, monitors, Reclaim11..."></label>
+    <p id="status" role="status">Loading projects...</p>
+    <div id="projects" class="projects"></div>
+  </main>
+
+  <dialog id="viewer" aria-labelledby="viewer-title">
+    <button id="close" type="button" aria-label="Close image">Close</button>
+    <h2 id="viewer-title"></h2>
+    <img id="full-image" alt="">
+    <p id="caption"></p>
+  </dialog>
+
+  <footer>
+    <span>Local-first systems &amp; AI engineering &middot; <a href="/case-studies/">Case Studies</a></span>
+    <span>Static sanitized captures; no live host controls exposed.</span>
+  </footer>
+</body>
+</html>

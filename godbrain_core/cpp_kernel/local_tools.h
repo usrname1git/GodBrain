@@ -27,6 +27,9 @@ struct Call {
     std::string args;
     std::string old_text;
     std::string dest;
+    std::string privilege;
+    std::string shell;
+    std::string reasoning;
 };
 
 struct RequestScope {
@@ -37,6 +40,7 @@ struct RequestScope {
     bool privileged_tools_authorized = false;
     std::function<bool()> is_cancelled;
     bool shared_memory_authorized = false;
+    bool exec_tool_authorized = false;
     std::string memory_scope = "technical";
     std::string memory_thread = "agent";
 };
@@ -65,7 +69,7 @@ nlohmann::json openai_tool_defs();
 nlohmann::json openai_tool_defs(bool full);
 nlohmann::json openai_tool_defs_for(
     const std::string& user_msg, ToolMode mode = ToolMode::Legacy,
-    bool shared_memory = false);
+    bool shared_memory = false, bool allow_exec = false);
 bool looks_like_local_fs_ask(const std::string& msg);
 // True for list/ls/dir/r/w/jail. False for "what's wrong in this repo".
 bool looks_like_list_only_ask(const std::string& msg);
