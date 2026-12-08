@@ -1,0 +1,440 @@
+// Autonomous Systems & Script University runner (PowerShell 7, C++17 /W4 /WX, Rust 2021 -D warnings).
+// Shares the local loopback OpenAI mouth (:8888 / :8000), honors CS2/mouth pauses,
+// never touches host config or its own evaluators, and retains verified passing lessons.
+
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
+import { SYSTEMS_COURSES, SYSTEMS_PROGRAM, getSystemsCourse } from './systems-curriculum.mjs';
+import { evaluateSystemsCourse, SYSTEMS_EVALUATOR_VERSION } from './systems-eval.mjs';
+import { acquireRunLock, localEndpoint, readJson, writeJson } from './gym-core.mjs';
+
+const execute = promisify(execFile);
+const labRoot = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(labRoot, '..', '..');
+export const DEFAULT_SYSTEMS_WORK_DIR = path.join(labRoot, 'work', 'systems');
+
+function sha256(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+export async function readSystemsState(workDir = DEFAULT_SYSTEMS_WORK_DIR) {
+  const def = {
+    version: 1,
+    programId: SYSTEMS_PROGRAM.id,
+    evaluatorVersion: SYSTEMS_EVALUATOR_VERSION,
+    status: 'idle',
+    updatedAt: null,
+    active: null,
+    stats: { attempts: 0, passed: 0, failed: 0 },
+    courses: {},
+    lessons: [],
+    lastError: null,
+  };
+  const state = await readJson(path.join(workDir, 'state.json'), def);
+  state.courses ??= {};
+  state.lessons ??= [];
+  state.stats ??= { attempts: 0, passed: 0, failed: 0 };
+  return state;
+}
+
+export function systemsSummary(state) {
+  const courses = SYSTEMS_COURSES.map(c => {
+    const rec = state?.courses?.[c.id] ?? {};
+    const attempts = rec.attempts ?? 0;
+    const passed = rec.passed ?? 0;
+    const failed = rec.failed ?? 0;
+    return {
+      id: c.id,
+      track: c.track,
+      discipline: c.discipline,
+      level: c.level,
+      title: c.title,
+      fileName: c.fileName,
+      prerequisites: c.prerequisites,
+      status: rec.masteredAt ? 'mastered' : (attempts > 0 ? 'in_progress' : 'pending'),
+      masteredAt: rec.masteredAt ?? null,
+      attempts,
+      passed,
+      failed,
+      passRate: attempts > 0 ? passed / attempts : 0,
+      lastStage: rec.lastStage ?? null,
+      lastError: rec.lastError ?? null,
+    };
+  });
+  const masteredCount = courses.filter(c => c.status === 'mastered').length;
+  return {
+    programId: SYSTEMS_PROGRAM.id,
+    programTitle: SYSTEMS_PROGRAM.title,
+    status: state?.status ?? 'idle',
+    updatedAt: state?.updatedAt ?? null,
+    active: state?.active ?? null,
+    totalCourses: courses.length,
+    masteredCount,
+    programStatus: masteredCount === courses.length ? 'graduated' : 'enrolled',
+    stats: state?.stats ?? { attempts: 0, passed: 0, failed: 0 },
+    lessonCount: (state?.lessons ?? []).length,
+    courses,
+  };
+}
+
+export function pickNextCourse(state, trackFilter = 'all', explicitCourseId = null) {
+  if (explicitCourseId) return getSystemsCourse(explicitCourseId);
+  const pool = trackFilter === 'all'
+    ? SYSTEMS_COURSES
+    : SYSTEMS_COURSES.filter(c => c.track === trackFilter);
+  const mastered = new Set(
+    Object.entries(state.courses ?? {})
+      .filter(([, rec]) => Boolean(rec?.masteredAt))
+      .map(([id]) => id),
+  );
+  // First pick unmastered courses whose prerequisites are satisfied
+  for (const c of pool) {
+    if (mastered.has(c.id)) continue;
+    if (c.prerequisites.every(p => mastered.has(p))) return c;
+  }
+  // If all mastered, pick the course with lowest pass rate or fewest passes for reinforcement
+  const sorted = [...pool].sort((a, b) => {
+    const ra = state.courses?.[a.id]?.passed ?? 0;
+    const rb = state.courses?.[b.id]?.passed ?? 0;
+    return ra - rb;
+  });
+  return sorted[0] ?? null;
+}
+
+export function extractCodeBlock(raw) {
+  const text = String(raw ?? '').trim();
+  const fenced = text.match(/```(?:powershell|ps1|cpp|c\+\+|hpp|rust|rs|text)?\s*\r?\n([\s\S]*?)```/i);
+  if (fenced) return fenced[1].trim() + '\n';
+  return text + '\n';
+}
+
+async function cs2ShouldSleep() {
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await execute('tasklist.exe', ['/FI', 'IMAGENAME eq CS2.exe', '/NH'], {
+        timeout: 4000, windowsHide: true, maxBuffer: 8000,
+      });
+      if (/\bCS2\.exe\b/i.test(stdout)) return true;
+    } catch {}
+  }
+  const pauseFile = path.join(repoRoot, 'logs', 'cs2-pause.json');
+  try {
+    const raw = await fs.readFile(pauseFile, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.paused !== 'boolean') return true; // Fail closed on malformed pause file
+    if (parsed.paused) return true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return true; // Fail closed on unreadable/corrupt pause file
+  }
+  return false;
+}
+
+async function mouthShouldHold(endpoint) {
+  let port = '';
+  try { port = new URL(endpoint).port; } catch { return true; }
+  if (port !== '8000') return false;
+  const holdFile = path.join(repoRoot, 'logs', 'mouth-pause.txt');
+  try {
+    const raw = (await fs.readFile(holdFile, 'utf8')).trim().toLowerCase();
+    return raw === 'on' || raw === '1' || raw === 'true';
+  } catch (err) {
+    return err?.code !== 'ENOENT';
+  }
+}
+
+async function selectEndpoint(explicit) {
+  if (explicit) return localEndpoint(explicit);
+  for (const port of [8888, 8000]) {
+    const base = `http://127.0.0.1:${port}/v1`;
+    try {
+      const res = await fetch(`${base}/models`, { signal: AbortSignal.timeout(2000), redirect: 'error' });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.data) && data.data.some(m => typeof m.id === 'string')) return base;
+    } catch {}
+  }
+  return 'http://127.0.0.1:8888/v1';
+}
+
+async function discoverModel(endpoint, explicitModel) {
+  if (explicitModel) return explicitModel;
+  const res = await fetch(`${endpoint}/models`, { signal: AbortSignal.timeout(5000), redirect: 'error' });
+  if (!res.ok) throw new Error(`Model discovery failed: HTTP ${res.status}`);
+  const data = await res.json();
+  const id = data?.data?.[0]?.id;
+  if (!id) throw new Error('No model reported by /v1/models');
+  return id;
+}
+
+async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec }) {
+  const sameTrackLessons = lessons.filter(l => l.track === course.track).slice(-3);
+  const lessonHint = sameTrackLessons.length
+    ? `\nVerified passing idioms from your earlier ${course.discipline} lessons:\n` +
+      sameTrackLessons.map(l => `- ${l.courseId}: ${l.summary}`).join('\n')
+    : '';
+  const system = [
+    `You are a senior systems engineer solving a ${course.discipline} course inside GodBrain Systems & Script University.`,
+    `Output ONLY the complete file contents for ${course.fileName} inside a single fenced code block. Zero prose outside the code block.`,
+    `The verifier compiles/parses with strict warnings-as-errors and runs both a practice suite and a hidden transfer suite.`,
+    `Do not hardcode test inputs or call forbidden host/process/network APIs.`,
+  ].join(' ');
+  const userParts = [`Course: ${course.id} — ${course.title}\n\nSpecification:\n${course.brief}${lessonHint}`];
+  if (previousCode && feedback) {
+    userParts.push(`Previous attempt failed (${feedback.stage}):\n${feedback.detail}\n\nPrevious code:\n\`\`\`\n${previousCode}\n\`\`\`\nFix every compiler warning/error and failing test cleanly.`);
+  }
+  const headers = { 'Content-Type': 'application/json' };
+  if (process.env.GODBRAIN_GYM_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GODBRAIN_GYM_TOKEN}`;
+  }
+  const res = await fetch(`${endpoint}/chat/completions`, {
+    method: 'POST',
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutSec * 1000),
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: userParts.join('\n\n') },
+      ],
+      temperature: feedback ? 0.35 : 0.2,
+      max_tokens: maxTokens,
+      stream: false,
+      chat_template_kwargs: { enable_thinking: false },
+    }),
+  });
+  if (!res.ok) throw new Error(`Completion HTTP ${res.status}`);
+  const body = await res.json();
+  const content = body?.choices?.[0]?.message?.content;
+  if (typeof content !== 'string' || !content.trim()) throw new Error('Model returned empty completion');
+  return extractCodeBlock(content);
+}
+
+export async function runSystemsRound({
+  workDir = DEFAULT_SYSTEMS_WORK_DIR,
+  lockDir = path.dirname(workDir),
+  endpoint,
+  model,
+  track = 'all',
+  courseId = null,
+  maxAttempts = 4,
+  maxTokens = 3072,
+  timeoutSec = 180,
+  generator = generateCandidate,
+} = {}) {
+  await fs.mkdir(workDir, { recursive: true });
+  const releaseLock = await acquireRunLock(lockDir);
+  try {
+  const state = await readSystemsState(workDir);
+  const course = pickNextCourse(state, track, courseId);
+  if (!course) throw new Error(`No courses available for track '${track}'.`);
+
+  const rec = state.courses[course.id] ?? { attempts: 0, passed: 0, failed: 0, masteredAt: null };
+  let previousCode = null;
+  let feedback = null;
+  let passed = false;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (await cs2ShouldSleep()) {
+      state.status = 'cs2_paused';
+      state.active = null;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, skipped: 'cs2_paused', passed: false };
+    }
+    if (endpoint && await mouthShouldHold(endpoint)) {
+      state.status = 'mouth_paused';
+      state.active = null;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, skipped: 'mouth_paused', passed: false };
+    }
+
+    state.status = 'generating';
+    state.active = { courseId: course.id, track: course.track, title: course.title, attempt, feedback: feedback?.detail ?? '' };
+    state.updatedAt = new Date().toISOString();
+    await writeJson(path.join(workDir, 'state.json'), state);
+
+    let code;
+    let evalRes;
+    try {
+      code = await generator({
+        endpoint, model, course, feedback, previousCode, lessons: state.lessons, maxTokens, timeoutSec,
+      });
+
+      state.status = 'evaluating';
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+
+      evalRes = await evaluateSystemsCourse(course, code);
+    } catch (err) {
+      state.status = 'error';
+      state.active = null;
+      state.lastError = String(err?.message || err);
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, error: state.lastError, passed: false };
+    }
+    if (evalRes.infraError) {
+      state.status = 'infra_error';
+      state.active = null;
+      state.lastError = evalRes.splits.map(s => s.detail).join('; ');
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, infraError: true, detail: state.lastError, passed: false };
+    }
+
+    state.stats.attempts++;
+    rec.attempts++;
+    const lastSplit = evalRes.splits[evalRes.splits.length - 1];
+    rec.lastStage = lastSplit?.stage ?? null;
+
+    if (evalRes.passed) {
+      passed = true;
+      state.stats.passed++;
+      rec.passed++;
+      rec.lastError = null;
+      rec.masteredAt ??= new Date().toISOString();
+      const hash = sha256(code);
+      const lessonDir = path.join(workDir, 'lessons');
+      await fs.mkdir(lessonDir, { recursive: true });
+      const artifact = path.join(lessonDir, `${course.id}-${hash.slice(0, 12)}-${course.fileName}`);
+      await fs.writeFile(artifact, code, 'utf8');
+      if (!state.lessons.some(l => l.courseId === course.id && l.sourceHash === hash)) {
+        state.lessons.push({
+          courseId: course.id,
+          track: course.track,
+          discipline: course.discipline,
+          sourceHash: hash,
+          artifact,
+          at: new Date().toISOString(),
+          attemptsUsed: attempt,
+          summary: `Passed ${course.discipline} practice+transfer in ${attempt} attempt(s) (${code.split('\n').length} lines).`,
+        });
+      }
+      state.courses[course.id] = rec;
+      state.status = 'idle';
+      state.active = null;
+      state.lastError = null;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, passed: true, attempt, sourceHash: hash };
+    }
+
+    state.stats.failed++;
+    rec.failed++;
+    rec.lastError = `[${lastSplit.split}/${lastSplit.stage}] ${lastSplit.detail}`;
+    state.courses[course.id] = rec;
+    feedback = { stage: `${lastSplit.split}/${lastSplit.stage}`, detail: lastSplit.detail };
+    previousCode = code;
+    state.active.feedback = rec.lastError;
+    state.updatedAt = new Date().toISOString();
+    await writeJson(path.join(workDir, 'state.json'), state);
+  }
+
+  state.status = 'idle';
+  state.active = null;
+  state.updatedAt = new Date().toISOString();
+  await writeJson(path.join(workDir, 'state.json'), state);
+  return { courseId: course.id, passed, attempt: maxAttempts, lastError: rec.lastError };
+  } finally {
+    releaseLock();
+  }
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: {
+      continuous: { type: 'boolean', default: false },
+      endpoint: { type: 'string' },
+      model: { type: 'string' },
+      track: { type: 'string', default: 'all' },
+      course: { type: 'string' },
+      rounds: { type: 'string', default: '1' },
+      'max-attempts': { type: 'string', default: '4' },
+      'max-tokens': { type: 'string', default: '3072' },
+      'timeout-seconds': { type: 'string', default: '180' },
+      'interval-seconds': { type: 'string', default: '5' },
+      'work-dir': { type: 'string', default: DEFAULT_SYSTEMS_WORK_DIR },
+      json: { type: 'boolean', default: false },
+    },
+  });
+  const cmd = positionals[0] ?? 'status';
+  if (cmd === 'tasks') {
+    const out = SYSTEMS_COURSES.map(c => ({ id: c.id, track: c.track, level: c.level, title: c.title, file: c.fileName }));
+    console.log(values.json ? JSON.stringify(out, null, 2) : out.map(c => `[${c.track} L${c.level}] ${c.id} — ${c.title}`).join('\n'));
+    return;
+  }
+  if (cmd === 'status') {
+    const summary = systemsSummary(await readSystemsState(values['work-dir']));
+    if (values.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(`${summary.programTitle}: ${summary.masteredCount}/${summary.totalCourses} mastered | attempts=${summary.stats.attempts} passed=${summary.stats.passed} lessons=${summary.lessonCount} | status=${summary.status}`);
+      for (const c of summary.courses) {
+        console.log(`  [${c.track.padEnd(10)} L${c.level}] ${c.status.padEnd(11)} ${c.id} (${c.passed}/${c.attempts})`);
+      }
+    }
+    return;
+  }
+  if (cmd === 'lessons') {
+    const state = await readSystemsState(values['work-dir']);
+    console.log(JSON.stringify(state.lessons, null, 2));
+    return;
+  }
+  if (cmd === 'verify-refs') {
+    const pool = values.track === 'all' ? SYSTEMS_COURSES : SYSTEMS_COURSES.filter(c => c.track === values.track);
+    let failed = 0;
+    for (const c of pool) {
+      const res = await evaluateSystemsCourse(c, c.reference);
+      console.log(`${res.passed ? 'PASS' : 'FAIL'} [${c.track}] ${c.id}${res.passed ? '' : ' -> ' + JSON.stringify(res.splits)}`);
+      if (!res.passed) failed++;
+    }
+    if (failed > 0) process.exit(1);
+    return;
+  }
+  if (cmd === 'run') {
+    const rounds = Number(values.rounds);
+    const intervalMs = Number(values['interval-seconds']) * 1000;
+    let done = 0;
+    while (values.continuous || done < rounds) {
+      let res;
+      try {
+        const endpoint = await selectEndpoint(values.endpoint);
+        const model = await discoverModel(endpoint, values.model);
+        res = await runSystemsRound({
+          workDir: values['work-dir'],
+          endpoint,
+          model,
+          track: values.track,
+          courseId: values.course ?? null,
+          maxAttempts: Number(values['max-attempts']),
+          maxTokens: Number(values['max-tokens']),
+          timeoutSec: Number(values['timeout-seconds']),
+        });
+      } catch (err) {
+        res = { error: String(err?.message || err), passed: false };
+        if (!values.continuous) throw err;
+      }
+      console.log(JSON.stringify(res));
+      done++;
+      if (values.continuous || done < rounds) {
+        await new Promise(r => setTimeout(r, (res.skipped || res.error || res.infraError) ? 30000 : intervalMs));
+      }
+    }
+    return;
+  }
+  throw new Error(`Unknown command: ${cmd}. Use run, status, tasks, lessons, or verify-refs.`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err?.stack || String(err));
+    process.exit(1);
+  });
+}

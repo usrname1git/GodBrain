@@ -1262,7 +1262,13 @@ public static class NcIn {
 }
 
 function Start-Door([string]$File, [string[]]$Options = @()) {
-    Start-Process -FilePath $Pwsh -ArgumentList (@("-NoProfile", "-File", ('"' + $File + '"')) + $Options) -WindowStyle Normal | Out-Null
+    $info = [Diagnostics.ProcessStartInfo]::new($Pwsh)
+    $info.UseShellExecute = $false
+    $info.ArgumentList.Add("-NoProfile")
+    $info.ArgumentList.Add("-File")
+    $info.ArgumentList.Add($File)
+    foreach ($opt in $Options) { $info.ArgumentList.Add([string]$opt) }
+    [void][Diagnostics.Process]::Start($info)
 }
 
 function Stop-Door {
@@ -1386,6 +1392,13 @@ function Start-DeskListener([string]$Only) {
 }
 
 function Get-ModelPickFile {
+    $entry = Get-DeskModelCatalogEntry $script:modelPick
+    if ($entry -and $entry.launcher) {
+        $l = [string]$entry.launcher
+        if ([IO.Path]::IsPathRooted($l)) { return $l }
+        $root = if ($Repo) { $Repo } elseif ($script:DeskModelScriptsDir) { Split-Path $script:DeskModelScriptsDir -Parent } else { (Get-Location).Path }
+        return (Join-Path $root $l)
+    }
     switch ($script:modelPick) {
         "vl" { return $StartVl }
         "image" { return $StartImage }
@@ -1458,7 +1471,7 @@ function Stop-ImageDoor {
 }
 
 function Start-SelectedModel {
-    if ($script:modelPick -eq "image") {
+    if (Test-DeskImageModel $script:modelPick) {
         if (-not (Enable-DeskAfterCs2)) { return }
         Start-ImageDoor
         return
@@ -1478,7 +1491,7 @@ function Start-SelectedModel {
         }
         if (($script:modelPick -eq "27b" -and
             ($context -gt 40960 -or ($context -gt 10240 -and $profile.CacheQuant -ne "4"))) -or
-            ($script:modelPick -eq "uncensored" -and ($context -gt 10240 -or $profile.Mtp))) {
+            ($script:modelPick -eq "uncensored" -and (($context -gt 10240 -and $profile.CacheQuant -eq "fp16") -or $context -gt 65536 -or $profile.Mtp))) {
             if (-not (Confirm-Stop "Restart with ctx=$($profile.Context), KV=$($profile.CacheQuant), MTP=$($profile.Mtp), GPU budget=$($profile.Budget) GiB? Large-context fit depends on all these settings; an out-of-memory failure is possible even after another configuration passed. Stop the current model and apply this profile?" "Large context restart")) { return }
         }
     } catch {
@@ -2394,15 +2407,22 @@ $pageShare.Controls.Add($shareHint)
 
 Add-Head $pageModel "Model" 16
 $modelHint = New-Object System.Windows.Forms.Label
-$modelHint.Text = "Pick one. Status starts and stops it. One GPU slot."
+$modelHint.Text = "Dynamic from desk-models.json (installed on disk). Status starts/stops."
 $modelHint.ForeColor = $mute
-$modelHint.Location = New-Object System.Drawing.Point(100, 55)
-$modelHint.Size = New-Object System.Drawing.Size(($script:pageW - 120), 22)
+$modelHint.Location = New-Object System.Drawing.Point(84, 55)
+$modelHint.Size = New-Object System.Drawing.Size(($script:pageW - 104), 22)
 $pageModel.Controls.Add($modelHint)
 $script:modelButtons = @{}
+$script:modelCatalog = @()
+$script:modelCatalogGrid = [System.Windows.Forms.Panel]::new()
+$script:modelCatalogGrid.Location = [Drawing.Point]::new(16, 78)
+$script:modelCatalogGrid.Size = [Drawing.Size]::new(568, 96)
+$script:modelCatalogGrid.AutoScroll = $true
+$script:modelCatalogGrid.BackColor = $bg
+$pageModel.Controls.Add($script:modelCatalogGrid)
 function Set-ModelPick([string]$Name) {
-    if ($script:modelContext -and $script:modelPick -ne "image" -and -not $script:modelSettingsError) {
-        Save-DeskModelControls -MemoryOnly
+    if ($script:modelContext -and -not (Test-DeskImageModel $script:modelPick) -and -not $script:modelSettingsError -and $script:modelPick) {
+        try { Save-DeskModelControls -MemoryOnly } catch {}
     }
     $script:modelPick = $Name
     foreach ($key in @($script:modelButtons.Keys)) {
@@ -2410,7 +2430,7 @@ function Set-ModelPick([string]$Name) {
     }
     if ($script:modelContext) { Show-DeskModelControls }
 }
-function Add-ModelPick([string]$key, [string]$text, [int]$x, [int]$y, [int]$w) {
+function Add-ModelPick([string]$key, [string]$text, [int]$x, [int]$y, [int]$w, [System.Windows.Forms.Control]$Container = $script:modelCatalogGrid) {
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $text
     $b.Tag = $key
@@ -2421,20 +2441,50 @@ function Add-ModelPick([string]$key, [string]$text, [int]$x, [int]$y, [int]$w) {
         try { Set-ModelPick ([string]$sender.Tag) }
         catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message) }
     })
-    $pageModel.Controls.Add($b)
+    $Container.Controls.Add($b)
     $script:modelButtons[$key] = $b
 }
-Add-ModelPick "image" "Qwen-Image-2.1" 304 16 272
+function Rebuild-DeskModelButtons {
+    $script:modelCatalogGrid.Controls.Clear()
+    $script:modelButtons = @{}
+    $entries = @()
+    try { $entries = @(Read-DeskModelCatalog -InstalledOnly) } catch { $entries = @() }
+    $script:modelCatalog = $entries
+    $idx = 0
+    foreach ($entry in $entries) {
+        $col = $idx % 2
+        $row = [int][math]::Floor($idx / 2)
+        $x = if ($col -eq 0) { 4 } else { 288 }
+        $y = 2 + ($row * 44)
+        Add-ModelPick ([string]$entry.id) ([string]$entry.label) $x $y 272 $script:modelCatalogGrid
+        $idx++
+    }
+    if ($entries.Count -eq 0) {
+        $empty = [System.Windows.Forms.Label]::new()
+        $empty.Text = "No installed models found in desk-models.json."
+        $empty.ForeColor = $mute
+        $empty.Location = [Drawing.Point]::new(6, 10)
+        $empty.Size = [Drawing.Size]::new(540, 24)
+        $script:modelCatalogGrid.Controls.Add($empty)
+    }
+    if ($script:modelPick -and $script:modelButtons.ContainsKey($script:modelPick)) {
+        Set-ModelPick $script:modelPick
+    } elseif ($entries.Count -gt 0) {
+        Set-ModelPick ([string]$entries[0].id)
+    } else {
+        $script:modelPick = ""
+        if ($script:modelContext) { Show-DeskModelControls }
+    }
+}
 $exlHeading = [System.Windows.Forms.Label]::new()
 $exlHeading.Text = "EXL3"
 $exlHeading.Location = [Drawing.Point]::new(20, 55)
-$exlHeading.Size = [Drawing.Size]::new(72, 22)
+$exlHeading.Size = [Drawing.Size]::new(60, 22)
 $pageModel.Controls.Add($exlHeading)
-Add-ModelPick "27b" "Qwen3.8-27B" 20 80 272
-Add-ModelPick "vl" "Qwen3-VL-8B" 304 80 272
-Add-ModelPick "uncensored" "Qwen3.8-27B-Uncensored" 20 124 272
-Add-ModelPick "qfn" "Qwen3.8-Flash-Next" 304 124 272
-Set-ModelPick "27b"
+Add-Button $pageModel "Reload models" 392 16 184 {
+    Rebuild-DeskModelButtons
+} $false
+Rebuild-DeskModelButtons
 
 $script:modelSettingsPath = Join-Path $Repo "logs\desk-model-settings.json"
 $script:modelSettingsError = ""
@@ -2504,10 +2554,12 @@ $script:modelLive.Text = "Live settings pending status refresh..."
 $pageModel.Controls.Add($script:modelLive)
 function Save-DeskModelControls([switch]$MemoryOnly) {
     if ($script:modelSettingsError) { throw $script:modelSettingsError }
-    if ($script:modelPick -eq "image") { return }
+    if (Test-DeskImageModel $script:modelPick) { return }
+    $entry = Get-DeskModelCatalogEntry $script:modelPick
+    $supportsVision = if ($entry -and $entry.ContainsKey("supports_vision")) { [bool]$entry.supports_vision } else { $script:modelPick -eq "27b" }
     $profile = @{ Context = $script:modelContext.Text; CacheQuant = [string]$script:modelCache.SelectedItem
         Mtp = [bool]$script:modelMtp.Checked; Budget = $script:modelBudget.Text; CpuCache = $script:modelCpuCache.Text }
-    if ($script:modelPick -eq "27b") { $profile.Vision = [bool]$script:modelVision.Checked }
+    if ($supportsVision) { $profile.Vision = [bool]$script:modelVision.Checked }
     if ($script:modelPick -eq "qfn") { $profile.CpuExperts = $script:modelCpuCache.Text; $profile.CpuCache = "0" }
     [void](Get-DeskModelLaunchOptions $script:modelPick $profile)
     $script:modelProfiles[$script:modelPick] = $profile
@@ -2517,15 +2569,20 @@ function Save-DeskModelControls([switch]$MemoryOnly) {
     }
 }
 function Show-DeskModelControls {
-    $enabled = $script:modelPick -ne "image" -and -not $script:modelSettingsError
+    $entry = Get-DeskModelCatalogEntry $script:modelPick
+    $isImage = ($script:modelPick -eq "image") -or ($entry -and $entry.kind -ceq "image")
+    $enabled = (-not $isImage) -and (-not $script:modelSettingsError) -and (-not [string]::IsNullOrWhiteSpace($script:modelPick))
     foreach ($control in @($script:modelContext, $script:modelCache, $script:modelMtp, $script:modelBudget, $script:modelCpuCache, $script:modelVision)) {
         $control.Enabled = $enabled
     }
-    $script:modelMtp.Enabled = $enabled -and $script:modelPick -ne "vl"
-    $script:modelVision.Enabled = $enabled -and $script:modelPick -eq "27b"
+    $supportsMtp = if ($entry -and $entry.ContainsKey("supports_mtp")) { [bool]$entry.supports_mtp } else { $script:modelPick -ne "vl" }
+    $supportsVision = if ($entry -and $entry.ContainsKey("supports_vision")) { [bool]$entry.supports_vision } else { $script:modelPick -eq "27b" }
+    $supportsLarge = if ($entry -and $entry.ContainsKey("supports_large_preset")) { [bool]$entry.supports_large_preset } else { $script:modelPick -in @("27b", "uncensored") }
+    $script:modelMtp.Enabled = $enabled -and $supportsMtp
+    $script:modelVision.Enabled = $enabled -and $supportsVision
     $script:modelBudget.Enabled = $enabled -and $script:modelPick -ne "vl"
     foreach ($button in $pageModel.Controls) {
-        if ($button.Text -eq "Large text (~70k)") { $button.Enabled = $enabled -and $script:modelPick -in @("27b", "uncensored") }
+        if ($button.Text -eq "Large text (~70k)") { $button.Enabled = $enabled -and $supportsLarge }
         if ($button.Text -in @("Max context (kit)", "Quality preset")) {
             $button.Enabled = $enabled -and $script:modelPick -in @("27b", "qfn")
             $button.Text = if ($script:modelPick -eq "qfn") { "Quality preset" } else { "Max context (kit)" }
@@ -2541,7 +2598,7 @@ function Show-DeskModelControls {
         $script:modelMtp.Checked = [bool]$profile.Mtp
         $script:modelBudget.Text = [string]$profile.Budget
         $script:modelCpuCache.Text = if ($script:modelPick -eq "qfn") { [string]$profile.CpuExperts } elseif ($profile.ContainsKey("CpuCache")) { [string]$profile.CpuCache } else { "0" }
-        $script:modelVision.Checked = $script:modelPick -eq "27b" -and $profile.ContainsKey("Vision") -and [bool]$profile.Vision
+        $script:modelVision.Checked = $supportsVision -and $profile.ContainsKey("Vision") -and [bool]$profile.Vision
     } else { $script:modelVision.Checked = $false }
     $script:modelCpuLabel.Text = if ($script:modelPick -eq "qfn") { "CPU experts (400/416/432/448/464)" } else { "RAM prefix cache GiB (reuse only)" }
     $script:modelMtp.Text = if ($script:modelPick -eq "qfn") { "MTP enabled (draft window 3)" } else { "MTP enabled (draft window 4)" }
@@ -2554,7 +2611,9 @@ function Show-DeskModelControls {
     }
 }
 Add-Button $pageModel "Large text (~70k)" 20 370 168 {
-    if ($script:modelPick -notin @("27b", "uncensored") -or $script:modelSettingsError) { return }
+    $entry = Get-DeskModelCatalogEntry $script:modelPick
+    $supportsLarge = if ($entry -and $entry.ContainsKey("supports_large_preset")) { [bool]$entry.supports_large_preset } else { $script:modelPick -in @("27b", "uncensored") }
+    if (-not $supportsLarge -or $script:modelSettingsError) { return }
     $script:modelContext.Text = "71680"
     $script:modelCache.SelectedItem = "4"
     $script:modelMtp.Checked = $false

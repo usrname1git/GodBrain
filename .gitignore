@@ -47,3 +47,7 @@ api_log.txt
 LLM/colibri_LLM/temp/
 LLM/colibri-main.zip
 LLM/colibri_LLM/colibri-main.zip
+
+# Private operator X playbook / draft tooling (must never be committed)
+docs/X_Playbook.md
+scripts/New-XDraftFromResearch.ps1

@@ -629,7 +629,74 @@ static bool is_heading_loop(const std::string& text) {
     return verified >= 3 || headings >= 5;
 }
 
-// T-90AM/T-90AM/T-90AM... — same 6–32 char block three times in a row.
+static bool is_utf8_continuation(unsigned char b) {
+    return (b & 0xC0u) == 0x80u;
+}
+
+static size_t decode_utf8_cp(const std::string& text, size_t pos, uint32_t& cp) {
+    const unsigned char b0 = static_cast<unsigned char>(text[pos]);
+    if (b0 < 0x80u) {
+        cp = b0;
+        return 1;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+        if (is_utf8_continuation(b1)) {
+            cp = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) | (b1 & 0x3Fu);
+            return 2;
+        }
+    }
+    if ((b0 & 0xF0u) == 0xE0u && pos + 2 < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+        if (is_utf8_continuation(b1) && is_utf8_continuation(b2)) {
+            cp = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
+                 ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6) | (b2 & 0x3Fu);
+            return 3;
+        }
+    }
+    if ((b0 & 0xF8u) == 0xF0u && pos + 3 < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+        const unsigned char b3 = static_cast<unsigned char>(text[pos + 3]);
+        if (is_utf8_continuation(b1) && is_utf8_continuation(b2) &&
+            is_utf8_continuation(b3)) {
+            cp = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
+                 ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
+                 ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6) | (b3 & 0x3Fu);
+            return 4;
+        }
+    }
+    cp = 0xFFFDu;
+    return 1;
+}
+
+static bool is_decorative_codepoint(uint32_t cp) {
+    if (cp < 0x80u) return std::isalnum(static_cast<unsigned char>(cp)) == 0;
+    // Box Drawing (U+2500..U+257F), Block Elements (U+2580..U+259F),
+    // Geometric Shapes (U+25A0..U+25FF), Braille Patterns (U+2800..U+28FF).
+    return (cp >= 0x2500u && cp <= 0x25FFu) || (cp >= 0x2800u && cp <= 0x28FFu);
+}
+
+static bool is_decorative_unit(const std::string& text, size_t start, size_t len,
+                               size_t& codepoints) {
+    codepoints = 0;
+    size_t p = start;
+    const size_t end = start + len;
+    while (p < end) {
+        uint32_t cp = 0;
+        const size_t step = decode_utf8_cp(text, p, cp);
+        if (p + step > end) return false;
+        if (!is_decorative_codepoint(cp)) return false;
+        ++codepoints;
+        p += step;
+    }
+    return codepoints > 0;
+}
+
+// T-90AM/T-90AM/T-90AM... — same 6–32 byte block three times in a row.
+// Purely decorative/border units (box drawing, block elements, ASCII rules)
+// are allowed up to normal line widths so ASCII/Unicode art is not truncated.
 static bool find_ngram_loop(
     const std::string& text,
     size_t* at,
@@ -637,16 +704,25 @@ static bool find_ngram_loop(
     size_t* copies) {
     constexpr size_t kMin = 6;
     constexpr size_t kMax = 32;
+    constexpr size_t kDecorativeMaxCodepoints = 140;
     if (text.size() < kMin * 3) return false;
     for (size_t n = kMin; n <= kMax; ++n) {
         if (text.size() < n * 3) continue;
         for (size_t i = 0; i + n * 3 <= text.size(); ++i) {
+            if (is_utf8_continuation(static_cast<unsigned char>(text[i]))) continue;
+            if (i + n < text.size() &&
+                is_utf8_continuation(static_cast<unsigned char>(text[i + n]))) continue;
             if (text.compare(i, n, text, i + n, n) != 0) continue;
             if (text.compare(i, n, text, i + 2 * n, n) != 0) continue;
             size_t k = 3;
             while (i + (k + 1) * n <= text.size() &&
                    text.compare(i, n, text, i + k * n, n) == 0) {
                 ++k;
+            }
+            size_t unit_cps = 0;
+            if (is_decorative_unit(text, i, n, unit_cps) &&
+                k * unit_cps < kDecorativeMaxCodepoints) {
+                continue;
             }
             if (at) *at = i;
             if (unit) *unit = n;
@@ -658,8 +734,12 @@ static bool find_ngram_loop(
 }
 
 static bool is_ngram_loop(const std::string& text) {
-    const std::string t =
-        text.size() > 480 ? text.substr(text.size() - 480) : text;
+    size_t start = text.size() > 600 ? text.size() - 600 : 0;
+    while (start < text.size() &&
+           is_utf8_continuation(static_cast<unsigned char>(text[start]))) {
+        ++start;
+    }
+    const std::string t = start > 0 ? text.substr(start) : text;
     return find_ngram_loop(t, nullptr, nullptr, nullptr);
 }
 

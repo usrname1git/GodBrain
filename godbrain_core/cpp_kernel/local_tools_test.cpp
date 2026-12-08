@@ -1192,6 +1192,63 @@ int main() {
                        from_oai[0].path.find("Temp") != std::string::npos,
                    "calls_from_openai");
 
+    // Read-only nvidia-smi and nvcc --version host checks.
+    pass &= expect(local_tools::looks_like_host_inspect("check nvidia-smi and cuda driver"),
+                   "nvidia-smi/cuda triggers host inspect");
+    const std::vector<std::string> bad_nvsmi = {
+        "-pl 300", "-r", "-f C:\\Temp\\out.txt", "-l 1", "--loop=1",
+        "--lock-gpu-clocks=2500", "drain -p 0000:01:00.0 -m 1", "-q -f C:\\Temp\\x.txt"};
+    for (const auto& bad : bad_nvsmi) {
+        bool bad_ok = true;
+        const std::string res = local_tools::execute_calls(
+            local_tools::parse_tool_blocks(
+                "*** TOOL\nname: run_host\nexe: nvidia-smi\nargs: " + bad + "\n*** END\n"),
+            &bad_ok);
+        const std::string label = "nvidia-smi rejects mutating/loop/file flag: " + bad;
+        pass &= expect(!bad_ok && res.find("run_host nvidia-smi denied") != std::string::npos,
+                       label.c_str());
+    }
+    {
+        bool nvcc_bad_ok = true;
+        const std::string res = local_tools::execute_calls(
+            local_tools::parse_tool_blocks(
+                "*** TOOL\nname: run_host\nexe: nvcc\nargs: foo.cu -o foo.exe\n*** END\n"),
+            &nvcc_bad_ok);
+        pass &= expect(!nvcc_bad_ok && res.find("run_host nvcc denied") != std::string::npos,
+                       "nvcc rejects compile args");
+    }
+    {
+        local_tools::RequestScope ro_scope;
+        ro_scope.mode = local_tools::ToolMode::Research;
+        ro_scope.operator_text = "verify nvidia driver and cuda version";
+        const std::unordered_set<std::string> ro_allowed = {"run_host"};
+        bool ro_mut_ok = true;
+        const std::string ro_mut = local_tools::execute_calls(
+            local_tools::parse_tool_blocks(
+                "*** TOOL\nname: nvidia-smi\nargs: -pl 320\n*** END\n"),
+            &ro_mut_ok, &ro_allowed, "", nullptr, &ro_scope);
+        pass &= expect(!ro_mut_ok && ro_mut.find("denied") != std::string::npos,
+                       "read-only mode denies nvidia-smi -pl");
+        if (GetFileAttributesA("C:\\Windows\\System32\\nvidia-smi.exe") != INVALID_FILE_ATTRIBUTES) {
+            bool ro_smi_ok = false;
+            const std::string ro_smi = local_tools::execute_calls(
+                local_tools::parse_tool_blocks(
+                    "*** TOOL\nname: nvidia-smi\nargs: --query-gpu=name,driver_version --format=csv\n*** END\n"),
+                &ro_smi_ok, &ro_allowed, "", nullptr, &ro_scope);
+            pass &= expect(ro_smi_ok && ro_smi.find("run_host nvidia-smi") != std::string::npos &&
+                               ro_smi.find("exit=0") != std::string::npos,
+                           "read-only mode allows nvidia-smi query-gpu");
+        }
+        bool ro_nvcc_ok = false;
+        const std::string ro_nvcc = local_tools::execute_calls(
+            local_tools::parse_tool_blocks(
+                "*** TOOL\nname: run_host\nexe: nvcc\nargs: --version\n*** END\n"),
+            &ro_nvcc_ok, &ro_allowed, "", nullptr, &ro_scope);
+        pass &= expect(ro_nvcc.find("run_host nvcc denied") == std::string::npos &&
+                           ro_nvcc.find("request mode forbids") == std::string::npos,
+                       "read-only mode allows nvcc --version");
+    }
+
     if (!pass) return 1;
     std::cout << "local_tools_test ok" << std::endl;
     return 0;

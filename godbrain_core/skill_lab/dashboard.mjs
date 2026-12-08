@@ -10,6 +10,7 @@ import { checkBuilderDatabase } from './builder-db.mjs';
 import { syncSharedLessons } from './shared-lessons.mjs';
 import { masterySnapshot } from './scheduler.mjs';
 import { listUniversityTasks, readUniversity, universitySummary } from './course-factory.mjs';
+import { readSystemsState, systemsSummary } from './systems-gym.mjs';
 import { createProjectCatalogLoader, projectAssetRequest } from './project-assets.mjs';
 
 const RUN_ID = /^[0-9]{8}-[a-f0-9]{12}$/;
@@ -203,6 +204,7 @@ async function snapshot(workDir, trustedTasks) {
     builderDatabase: await readJson(path.join(workDir, 'builder-db-last.json'), null),
     tasks,
     university: universitySummary(universityState, tasks),
+    systemsUniversity: systemsSummary(await readSystemsState(path.join(path.dirname(workDir), 'systems'))),
     scheduler: state.scheduler ?? null,
     failures: [...failureCounts.entries()].map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count).slice(0, 12),

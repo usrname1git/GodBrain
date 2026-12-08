@@ -12,9 +12,91 @@ $computer = Get-CimInstance Win32_ComputerSystem
 $memoryModules = @(Get-CimInstance Win32_PhysicalMemory)
 $processor = Get-CimInstance Win32_Processor | Select-Object -First 1
 $board = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1
 $video = Get-CimInstance Win32_VideoController |
     Where-Object CurrentHorizontalResolution |
     Select-Object -First 1
+
+$buildText = "$($os.Version) | $($os.BuildNumber)"
+try {
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' `
+        -Name CurrentBuildNumber, UBR, DisplayVersion -ErrorAction SilentlyContinue
+    if ($cv -and $cv.CurrentBuildNumber) {
+        $buildText = if ($null -ne $cv.UBR) {
+            "$($cv.CurrentBuildNumber).$($cv.UBR)"
+        } else {
+            "$($cv.CurrentBuildNumber)"
+        }
+        if ($cv.DisplayVersion) {
+            $buildText += " ($($cv.DisplayVersion))"
+        }
+    }
+} catch {}
+
+$boardText = "$($board.Manufacturer) $($board.Product)".Trim()
+if ($bios -and $bios.SMBIOSBIOSVersion) {
+    $biosVer = $bios.SMBIOSBIOSVersion.Trim()
+    if ($biosVer) {
+        $boardText += " (BIOS $biosVer)"
+    }
+}
+
+$driveLabel = $null
+$driveText = $null
+try {
+    $sysDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+    $sysLetter = $sysDrive.TrimEnd(':')
+    $diskModel = $null
+    $diskSize = $null
+    $diskBus = $null
+
+    try {
+        $disk = Get-Partition -DriveLetter $sysLetter -ErrorAction Stop |
+            Get-Disk -ErrorAction Stop |
+            Select-Object -First 1
+        if ($disk) {
+            $diskModel = $disk.FriendlyName
+            $diskSize = $disk.Size
+            $diskBus = [string]$disk.BusType
+        }
+    } catch {}
+
+    if (-not $diskModel) {
+        $logicalDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$sysDrive'" -ErrorAction SilentlyContinue
+        $partition = if ($logicalDisk) {
+            Get-CimAssociatedInstance -InputObject $logicalDisk -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+        }
+        $cimDisk = if ($partition) {
+            Get-CimAssociatedInstance -InputObject $partition -ResultClassName Win32_DiskDrive -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+        }
+        if ($cimDisk) {
+            $diskModel = $cimDisk.Model
+            $diskSize = $cimDisk.Size
+            if ($cimDisk.PNPDeviceID -match 'NVME') {
+                $diskBus = 'NVMe'
+            }
+        }
+    }
+
+    if ($diskModel) {
+        $driveLabel = if ($diskBus -and $diskBus -ne 'Unknown') {
+            $diskBus.ToUpperInvariant()
+        } else {
+            'Drive'
+        }
+        $driveText = $diskModel.Trim()
+        if ($diskSize -and $diskSize -gt 0) {
+            $sizeText = if ($diskSize -ge 1e12) {
+                '{0:0.#} TB' -f ($diskSize / 1e12)
+            } else {
+                '{0:0} GB' -f ($diskSize / 1e9)
+            }
+            $driveText += " ($sizeText)"
+        }
+    }
+} catch {}
 
 $displayModeApiAvailable = $true
 if (-not ('SystemFlexDisplayMode' -as [type])) {
@@ -195,13 +277,16 @@ if ($useAnsi) {
 }
 & $writeRule
 & $writeRow 'OS' $os.Caption
-& $writeRow 'Build' "$($os.Version) | $($os.BuildNumber)"
+& $writeRow 'Build' $buildText
 & $writeRow 'Installed' $os.InstallDate.ToString('yyyy-MM-dd')
 & $writeRow 'Host' $env:COMPUTERNAME
 & $writeRow 'Privilege' $securityContext
-& $writeRow 'Board' "$($board.Manufacturer) $($board.Product)"
+& $writeRow 'Board' $boardText
 & $writeRow 'CPU' "$($processor.Name) | $($processor.NumberOfCores)C / $($processor.NumberOfLogicalProcessors)T"
 & $writeRow 'Memory' $memoryDetail
+if ($driveText) {
+    & $writeRow $driveLabel $driveText
+}
 & $writeRow 'GPU' $gpuName
 if ($gpuDetail) {
     & $writeRow 'Graphics' $gpuDetail
