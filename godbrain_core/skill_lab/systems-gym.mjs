@@ -109,10 +109,12 @@ export function extractCodeBlock(raw) {
   const text = String(raw ?? '').trim();
   const fenced = text.match(/```(?:powershell|ps1|cpp|c\+\+|hpp|rust|rs|text)?\s*\r?\n([\s\S]*?)```/i);
   if (fenced) return fenced[1].trim() + '\n';
+  const unclosed = text.match(/^```(?:powershell|ps1|cpp|c\+\+|hpp|rust|rs|text)?\s*\r?\n([\s\S]*)$/i);
+  if (unclosed) return unclosed[1].replace(/\r?\n?`{1,3}\s*$/, '').trim() + '\n';
   return text + '\n';
 }
 
-async function cs2ShouldSleep() {
+export async function cs2ShouldSleep() {
   if (process.platform === 'win32') {
     try {
       const { stdout } = await execute('tasklist.exe', ['/FI', 'IMAGENAME eq CS2.exe', '/NH'], {
@@ -141,7 +143,7 @@ function combineSignal(signal, timeoutMs) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-async function mouthShouldHold(endpoint) {
+export async function mouthShouldHold(endpoint) {
   let port = '';
   try { port = new URL(endpoint).port; } catch { return true; }
   if (port !== '8000') return false;
@@ -154,7 +156,7 @@ async function mouthShouldHold(endpoint) {
   }
 }
 
-async function selectEndpoint(explicit) {
+export async function selectEndpoint(explicit) {
   if (explicit) return localEndpoint(explicit);
   for (const port of [8888, 8000]) {
     const base = `http://127.0.0.1:${port}/v1`;
@@ -167,7 +169,7 @@ async function selectEndpoint(explicit) {
   return 'http://127.0.0.1:8888/v1';
 }
 
-async function discoverModel(endpoint, explicitModel, signal = null) {
+export async function discoverModel(endpoint, explicitModel, signal = null) {
   if (explicitModel) return explicitModel;
   const res = await fetch(`${endpoint}/models`, { signal: combineSignal(signal, 5000), redirect: 'error' });
   if (!res.ok) throw new Error(`Model discovery failed: HTTP ${res.status}`);
@@ -177,8 +179,8 @@ async function discoverModel(endpoint, explicitModel, signal = null) {
   return id;
 }
 
-async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec, signal = null }) {
-  const sameTrackLessons = lessons.filter(l => l.track === course.track).slice(-3);
+export async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec, temperature, signal = null }) {
+  const sameTrackLessons = (lessons ?? []).filter(l => l.track === course.track).slice(-3);
   const lessonHint = sameTrackLessons.length
     ? `\nVerified passing idioms from your earlier ${course.discipline} lessons:\n` +
       sameTrackLessons.map(l => `- ${l.courseId}: ${l.summary}`).join('\n')
@@ -187,11 +189,17 @@ async function generateCandidate({ endpoint, model, course, feedback, previousCo
     `You are a senior systems engineer solving a ${course.discipline} course inside GodBrain Systems & Script University.`,
     `Output ONLY the complete file contents for ${course.fileName} inside a single fenced code block. Zero prose outside the code block.`,
     `The verifier compiles/parses with strict warnings-as-errors and runs both a practice suite and a hidden transfer suite.`,
+    `Keep your implementation clean, self-contained, and concise so it completes well within the output token budget.`,
     `Do not hardcode test inputs or call forbidden host/process/network APIs.`,
   ].join(' ');
   const userParts = [`Course: ${course.id} — ${course.title}\n\nSpecification:\n${course.brief}${lessonHint}`];
-  if (previousCode && feedback) {
-    userParts.push(`Previous attempt failed (${feedback.stage}):\n${feedback.detail}\n\nPrevious code:\n\`\`\`\n${previousCode}\n\`\`\`\nFix every compiler warning/error and failing test cleanly.`);
+  if (feedback) {
+    if (previousCode) {
+      const clippedPrev = previousCode.length > 12288 ? `${previousCode.slice(0, 12288)}\n... [clipped]` : previousCode;
+      userParts.push(`Previous attempt failed (${feedback.stage}):\n${feedback.detail}\n\nPrevious code:\n\`\`\`\n${clippedPrev}\n\`\`\`\nFix every compiler warning/error and failing test cleanly.`);
+    } else {
+      userParts.push(`Previous attempt failed (${feedback.stage}):\n${feedback.detail}\nWrite a fresh, concise, complete implementation that satisfies every requirement cleanly.`);
+    }
   }
   const headers = { 'Content-Type': 'application/json' };
   if (process.env.GODBRAIN_GYM_TOKEN) {
@@ -208,7 +216,7 @@ async function generateCandidate({ endpoint, model, course, feedback, previousCo
         { role: 'system', content: system },
         { role: 'user', content: userParts.join('\n\n') },
       ],
-      temperature: feedback ? 0.35 : 0.2,
+      temperature: typeof temperature === 'number' ? temperature : (feedback ? 0.35 : 0.2),
       max_tokens: maxTokens,
       stream: false,
       chat_template_kwargs: { enable_thinking: false },
@@ -216,9 +224,14 @@ async function generateCandidate({ endpoint, model, course, feedback, previousCo
   });
   if (!res.ok) throw new Error(`Completion HTTP ${res.status}`);
   const body = await res.json();
-  const content = body?.choices?.[0]?.message?.content;
+  const choice = body?.choices?.[0];
+  const content = choice?.message?.content;
   if (typeof content !== 'string' || !content.trim()) throw new Error('Model returned empty completion');
-  return extractCodeBlock(content);
+  return {
+    code: extractCodeBlock(content),
+    truncated: choice?.finish_reason === 'length',
+    completionTokens: Number(body?.usage?.completion_tokens ?? 0) || 0,
+  };
 }
 
 export async function clearStaleSystemsActive(workDir = DEFAULT_SYSTEMS_WORK_DIR) {
@@ -242,7 +255,7 @@ export async function runSystemsRound({
   track = 'all',
   courseId = null,
   maxAttempts = 4,
-  maxTokens = 3072,
+  maxTokens = 6144,
   timeoutSec = 180,
   signal = null,
   shouldStop = async () => null,
@@ -318,11 +331,18 @@ export async function runSystemsRound({
     await writeJson(path.join(workDir, 'state.json'), state);
 
     let code;
+    let truncated = false;
     let evalRes;
     try {
-      code = await generator({
+      const generated = await generator({
         endpoint, model: resolvedModel, course, feedback, previousCode, lessons: state.lessons, maxTokens, timeoutSec, signal,
       });
+      if (typeof generated === 'string') {
+        code = generated;
+      } else {
+        code = generated?.code ?? '';
+        truncated = Boolean(generated?.truncated);
+      }
       if (signal?.aborted) {
         state.status = 'idle';
         state.active = null;
@@ -330,12 +350,24 @@ export async function runSystemsRound({
         await writeJson(path.join(workDir, 'state.json'), state);
         return { courseId: course.id, skipped: 'stopped', passed: false };
       }
+      if (truncated) {
+        evalRes = {
+          passed: false,
+          infraError: false,
+          splits: [{
+            split: 'generate',
+            stage: 'truncated',
+            passed: false,
+            detail: `Output hit max_tokens=${maxTokens} before finishing. Write a more concise, compact implementation without redundant helpers or verbose comments.`,
+          }],
+        };
+      } else {
+        state.status = 'evaluating';
+        state.updatedAt = new Date().toISOString();
+        await writeJson(path.join(workDir, 'state.json'), state);
 
-      state.status = 'evaluating';
-      state.updatedAt = new Date().toISOString();
-      await writeJson(path.join(workDir, 'state.json'), state);
-
-      evalRes = await evaluateSystemsCourse(course, code);
+        evalRes = await evaluateSystemsCourse(course, code);
+      }
     } catch (err) {
       if (signal?.aborted) {
         state.status = 'idle';
@@ -402,7 +434,7 @@ export async function runSystemsRound({
     rec.lastError = `[${lastSplit.split}/${lastSplit.stage}] ${lastSplit.detail}`;
     state.courses[course.id] = rec;
     feedback = { stage: `${lastSplit.split}/${lastSplit.stage}`, detail: lastSplit.detail };
-    previousCode = code;
+    previousCode = truncated ? null : code;
     state.active.feedback = rec.lastError;
     state.updatedAt = new Date().toISOString();
     await writeJson(path.join(workDir, 'state.json'), state);
@@ -430,7 +462,7 @@ async function main() {
       course: { type: 'string' },
       rounds: { type: 'string', default: '1' },
       'max-attempts': { type: 'string', default: '4' },
-      'max-tokens': { type: 'string', default: '3072' },
+      'max-tokens': { type: 'string', default: '6144' },
       'timeout-seconds': { type: 'string', default: '180' },
       'interval-seconds': { type: 'string', default: '5' },
       'work-dir': { type: 'string', default: DEFAULT_SYSTEMS_WORK_DIR },

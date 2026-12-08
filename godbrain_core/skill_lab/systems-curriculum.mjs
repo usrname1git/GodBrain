@@ -5,6 +5,7 @@
 import { POWERSHELL_ADVANCED_COURSES } from './systems-tracks-ps.mjs';
 import { CPP_ADVANCED_COURSES } from './systems-tracks-cpp.mjs';
 import { RUST_ADVANCED_COURSES } from './systems-tracks-rust.mjs';
+import { SYSTEMS_CAPSTONE_COURSES } from './systems-capstones.mjs';
 
 export const SYSTEMS_PROGRAM = {
   id: 'systems-script-university-v1',
@@ -1398,10 +1399,13 @@ fn main() {
 export const SYSTEMS_COURSES = [
   ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'powershell'),
   ...POWERSHELL_ADVANCED_COURSES,
+  ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'powershell'),
   ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'cpp'),
   ...CPP_ADVANCED_COURSES,
+  ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'cpp'),
   ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'rust'),
   ...RUST_ADVANCED_COURSES,
+  ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'rust'),
 ];
 
 export function getSystemsCourse(id) {

@@ -303,7 +303,7 @@ Passing exercises become local gym lessons without /verify; they grant no host a
           endpoint,
           model: values.model,
           maxAttempts: Number(values['max-attempts']),
-          maxTokens: Math.max(Number(values['max-tokens']), 3072),
+          maxTokens: Math.max(Number(values['max-tokens']), 6144),
           timeoutSec: Number(values['timeout-seconds']),
           signal,
           shouldStop: async () => {
