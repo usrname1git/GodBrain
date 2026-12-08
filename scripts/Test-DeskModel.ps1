@@ -160,7 +160,8 @@ try {
     Assert-Fails { Test-DeskModelLauncher $launcher @("-Unsupported", "value") }
     $launchers = @(
         (Join-Path $PSScriptRoot "Start-QwenVL.ps1"),
-        (Join-Path $PSScriptRoot "Start-QwenFlashNext.ps1")
+        (Join-Path $PSScriptRoot "Start-QwenFlashNext.ps1"),
+        (Join-Path $PSScriptRoot "Start-DeskExl3Model.ps1")
     )
     if ($InstalledLaunchers) {
         $launchers += @(
@@ -169,9 +170,41 @@ try {
         )
     }
     foreach ($file in $launchers) {
-        $model = if ($file -like "*FlashNext*") { "qfn" } elseif ($file -like "*VL*") { "vl" } elseif ($file -like "*Uncensored*") { "uncensored" } else { "27b" }
+        $model = if ($file -like "*FlashNext*") { "qfn" } elseif ($file -like "*VL*") { "vl" } elseif ($file -like "*DeskExl3Model*") { "qwen4" } elseif ($file -like "*Uncensored*") { "uncensored" } else { "27b" }
         Test-DeskModelLauncher $file (Get-DeskModelLaunchOptions $model (Get-DeskModelDefaults $model))
     }
+    # Dynamic JSON catalog tests (present vs missing directories)
+    $catDir = Join-Path $fixture "cat-models"
+    $presentDir = Join-Path $catDir "present-exl3"
+    [void][IO.Directory]::CreateDirectory($presentDir)
+    [IO.File]::WriteAllText((Join-Path $presentDir "config.json"), '{}')
+    $catPath = Join-Path $fixture "desk-models.json"
+    $catObj = @{
+        version = 1
+        models = @(
+            @{ id = "present"; label = "Present Model"; kind = "exl3"; model_dir = $presentDir; model_id = "present-exl3"; launcher = "scripts\Start-DeskExl3Model.ps1"; defaults = @{ Context = 32768; CacheQuant = "4"; Mtp = $false; Budget = 14.0; CpuCache = 2 } },
+            @{ id = "missing"; label = "Deleted Model"; kind = "exl3"; model_dir = (Join-Path $catDir "gone"); model_id = "gone-exl3"; launcher = "scripts\Start-DeskExl3Model.ps1"; defaults = @{ Context = 32768; CacheQuant = "4"; Mtp = $false; Budget = 14.0; CpuCache = 2 } }
+        )
+    }
+    [IO.File]::WriteAllText($catPath, ($catObj | ConvertTo-Json -Depth 6))
+    $allCat = @(Read-DeskModelCatalog -CatalogPath $catPath)
+    $onlyInstalled = @(Read-DeskModelCatalog -CatalogPath $catPath -InstalledOnly)
+    Assert ($allCat.Count -eq 2) "Expected 2 total catalog entries."
+    Assert ($onlyInstalled.Count -eq 1 -and $onlyInstalled[0].id -ceq "present") "InstalledOnly did not filter missing model directory."
+    $dynArgs = Get-DeskModelLaunchOptions "present" (Get-DeskModelDefaults "present" $catPath) $catPath
+    Assert ($dynArgs -contains "-ModelDir" -and $dynArgs -contains "-ModelId") "Dynamic EXL3 catalog entry did not forward -ModelDir/-ModelId."
+    # Reject launcher path traversal and malformed model_id
+    $badCatPath = Join-Path $fixture "bad-models.json"
+    [IO.File]::WriteAllText($badCatPath, (@{
+        version = 1
+        models = @(@{ id = "evil"; label = "Evil"; kind = "exl3"; model_dir = $presentDir; model_id = "ok-id"; launcher = "..\..\evil.ps1" })
+    } | ConvertTo-Json -Depth 6))
+    Assert-Fails { Read-DeskModelCatalog -CatalogPath $badCatPath }
+    [IO.File]::WriteAllText($badCatPath, (@{
+        version = 1
+        models = @(@{ id = "badid"; label = "BadId"; kind = "exl3"; model_dir = $presentDir; model_id = "bad id; rm -rf"; launcher = "scripts\Start-DeskExl3Model.ps1" })
+    } | ConvertTo-Json -Depth 6))
+    Assert-Fails { Read-DeskModelCatalog -CatalogPath $badCatPath }
     $reports = [Collections.Generic.List[string]]::new()
     $script:requests = @()
     function Invoke-RestMethod {

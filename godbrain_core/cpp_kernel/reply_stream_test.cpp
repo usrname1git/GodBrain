@@ -1742,6 +1742,41 @@ int main() {
         std::string loop = "PRIVATE_REASONING ";
         for (int i = 0; i < 80; ++i) loop += "check fixture. ";
         check(is_generation_loop(loop), "private loop fixture does not exercise the loop guard");
+        {
+            const std::string box =
+                "\xe2\x94\x8c"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x90\n"
+                "\xe2\x94\x82  M1ABRAMS SPEC   \xe2\x94\x82\n"
+                "\xe2\x94\x94"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x98";
+            check(!is_generation_loop(box) && sanitize_oracle_body(box) == box,
+                  "Unicode box-drawing border falsely tripped the ngram loop guard");
+            const std::string banner =
+                "#  \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x95\x97 "
+                "\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x95\x97\n"
+                "#  \xe2\x95\x9a\xe2\x95\x90\xe2\x95\x9d  \xe2\x95\x9a\xe2\x95\x90\xe2\x95\x9d   "
+                "\xe2\x95\x9a\xe2\x95\x90\xe2\x95\x9d   \xe2\x95\x9a\xe2\x95\x90\xe2\x95\x9d     "
+                "\xe2\x95\x9a\xe2\x95\x90\xe2\x95\x9d     \xe2\x95\x9a\xe2\x95\x90\xe2\x95\x9d";
+            check(!is_generation_loop(banner) && sanitize_oracle_body(banner) == banner,
+                  "ANSI Shadow block banner falsely tripped the ngram loop guard");
+            const std::string md_rule = "| Col A | Col B |\n|-------|-------|\n" + std::string(60, '=');
+            check(!is_generation_loop(md_rule),
+                  "Markdown table/rule separator falsely tripped the ngram loop guard");
+            check(is_generation_loop("T-90AM/T-90AM/T-90AM/T-90AM/"),
+                  "word repetition loop stopped triggering");
+            check(is_generation_loop("\xc3\xa5\xc3\xa4\xc3\xb6\xc3\xa5\xc3\xa4\xc3\xb6\xc3\xa5\xc3\xa4\xc3\xb6"),
+                  "non-ASCII prose loop stopped triggering");
+            std::string runaway_border;
+            for (int i = 0; i < 160; ++i) runaway_border += "\xe2\x94\x80";
+            check(is_generation_loop(runaway_border),
+                  "runaway 160-char Unicode border loop failed to abort");
+        }
         const auto loop_reply = run({completion(loop, "", "length")});
         check(loop_reply.answer.compare(0, 6, "Error:") == 0 &&
                   loop_reply.answer.find("output limit") == std::string::npos &&

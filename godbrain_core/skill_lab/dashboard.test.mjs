@@ -395,7 +395,13 @@ test('dashboard is loopback-only, reports state, accepts same-origin objectives 
   assert.ok(pageText.indexOf('New training objective') < pageText.indexOf('CLIENT WEB SITE BUILDER'));
   assert.match(pageText, /START GENERATION/);
   assert.match(pageText, /TEST MONGODB BACKEND/);
+  assert.match(pageText, /id="labNav"/);
+  assert.match(pageText, /data-tab="university"/);
+  assert.match(pageText, /data-tab="systems"/);
+  assert.match(pageText, /data-tab="builder"/);
+  assert.match(pageText, /data-tab="lessons"/);
   const script = await (await fetch(`${dashboard.origin}/dashboard.js`)).text();
+  assert.match(script, /setActiveTab/);
   assert.match(script, /startCampaign'\)\.addEventListener\('pointerup'/);
   assert.match(script, /if\(event\.key==='Enter'\) event\.preventDefault\(\)/);
   assert.match(script, /\/api\/training/);

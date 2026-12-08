@@ -743,8 +743,8 @@ Assert-Equal $script:imageStopped $true
 if ($ast.Extent.Text -match '\$rowImage|Stop-TextModel|Add-ModelPick "image" "Image"') {
     throw "The separate Image controls or old model label remain."
 }
-if ($ast.Extent.Text -notmatch 'Add-ModelPick "image" "Qwen-Image-2\.1"') {
-    throw "The named image model selection is missing."
+if ($ast.Extent.Text -notmatch 'Rebuild-DeskModelButtons') {
+    throw "Dynamic model catalog builder is missing."
 }
 
 $starter = [System.Management.Automation.Language.Parser]::ParseFile(
@@ -1278,6 +1278,21 @@ if ($UiSmoke) {
     }
     $ControlPanelHost = $true; $Status = $false; $StatusSnapshot = $false; $AskRequest = $null; $MonitorRequest = $null; $DisplayRequest = $null; $AirPlayRequest = $null
     $panelPath = "'" + (Join-Path $PSScriptRoot "Show-DeskMenu.ps1").Replace("'", "''") + "'"
+    $uiCatalogFixture = Join-Path ([IO.Path]::GetTempPath()) ("desk-ui-models-" + [guid]::NewGuid().ToString("N"))
+    $prevDeskModelsPath = $env:GODBRAIN_DESK_MODELS_PATH
+    [void][IO.Directory]::CreateDirectory((Join-Path $uiCatalogFixture "uncensored"))
+    [void][IO.Directory]::CreateDirectory((Join-Path $uiCatalogFixture "qwen4"))
+    [IO.File]::WriteAllText((Join-Path $uiCatalogFixture "uncensored\config.json"), '{}')
+    [IO.File]::WriteAllText((Join-Path $uiCatalogFixture "qwen4\config.json"), '{}')
+    $uiCatalogPath = Join-Path $uiCatalogFixture "desk-models.json"
+    [IO.File]::WriteAllText($uiCatalogPath, (@{
+        version = 1
+        models = @(
+            @{ id = "uncensored"; label = "Qwen3.8-27B-Uncensored"; kind = "exl3"; model_dir = (Join-Path $uiCatalogFixture "uncensored"); model_id = "qwen3.8-27b-uncensored-exl3-3.07bpw"; launcher = "scripts\Start-DeskExl3Model.ps1"; supports_mtp = $true; supports_vision = $false; supports_large_preset = $true; defaults = @{ Context = 65536; CacheQuant = "8,4"; Mtp = $false; Budget = 14.5; CpuCache = 4 } },
+            @{ id = "qwen4"; label = "Qwen4-35B-A3B (2.82bpw)"; kind = "exl3"; model_dir = (Join-Path $uiCatalogFixture "qwen4"); model_id = "qwen4-35b-a3b-exl3-2.82bpw"; launcher = "scripts\Start-DeskExl3Model.ps1"; supports_mtp = $true; supports_vision = $false; supports_large_preset = $true; defaults = @{ Context = 65536; CacheQuant = "4"; Mtp = $false; Budget = 14.5; CpuCache = 4 } }
+        )
+    } | ConvertTo-Json -Depth 6))
+    $env:GODBRAIN_DESK_MODELS_PATH = $uiCatalogPath
     try {
         . ([scriptblock]::Create(($source -join "`n").Replace('$PSScriptRoot', '$script:uiScriptsRoot').Replace('$PSCommandPath', $panelPath)))
         Assert-Equal $f.Text 'Command Center'
@@ -1427,21 +1442,19 @@ if ($UiSmoke) {
         $bitmap = New-Object System.Drawing.Bitmap($f.Width, $f.Height)
         try { $f.DrawToBitmap($bitmap, $f.ClientRectangle) } finally { $bitmap.Dispose() }
         Show-Page "Model"
-        Assert-Equal $script:modelButtons.Count 5
+        if ($script:modelButtons.Count -lt 1) { throw "Expected at least one dynamic catalog model button." }
+        if ($script:modelCatalogGrid.Bottom -gt $script:modelContext.Top) { throw "Model catalog grid collided with context box." }
         foreach ($entry in $script:modelButtons.GetEnumerator()) {
             $button = $entry.Value
             Assert-Equal $button.Width 272
             Assert-Equal $button.Height 34
-            if ($button.Right -gt $pageModel.Width -or $button.Bottom -ge $script:modelContext.Top) { throw "Model picker escaped its grid." }
+            if ($button.Right -gt $script:modelCatalogGrid.Width) { throw "Model picker escaped its grid." }
             if ([Windows.Forms.TextRenderer]::MeasureText($button.Text, $button.Font).Width + 12 -gt $button.Width) { throw "Model name is clipped: $($button.Text)" }
             foreach ($other in $script:modelButtons.Values) {
                 if ($other -ne $button -and $button.Bounds.IntersectsWith($other.Bounds)) { throw "Model buttons overlap." }
             }
         }
-        Assert-Equal $script:modelButtons["27b"].Text "Qwen3.8-27B"
-        Assert-Equal $script:modelButtons["vl"].Text "Qwen3-VL-8B"
         Assert-Equal $script:modelButtons["uncensored"].Text "Qwen3.8-27B-Uncensored"
-        Assert-Equal $script:modelButtons["qfn"].Text "Qwen3.8-Flash-Next"
         foreach ($control in @($script:modelContext, $script:modelCache, $script:modelMtp, $script:modelBudget, $script:modelCpuCache, $script:modelSettingsHint, $script:modelLive,
                 $script:modelReasoning, $script:modelReasoningStatus)) {
             if ($control.Parent -ne $pageModel -or $control.Bounds.Bottom -gt $pageModel.ClientSize.Height) {
@@ -2198,5 +2211,8 @@ public static class DisplayHotkeyFixtureMessage {
         if ($displayRunspace) { $displayRunspace.Dispose() }
         if ($script:ni) { $script:ni.Visible = $false; $script:ni.Dispose() }
         if ($f) { $f.Dispose() }
+        if ($null -eq $prevDeskModelsPath) { Remove-Item Env:GODBRAIN_DESK_MODELS_PATH -ErrorAction SilentlyContinue }
+        else { $env:GODBRAIN_DESK_MODELS_PATH = $prevDeskModelsPath }
+        if (Test-Path -LiteralPath $uiCatalogFixture) { Remove-Item -LiteralPath $uiCatalogFixture -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

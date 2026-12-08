@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "id": "uncensored",
+      "label": "Qwen3.8-27B-Uncensored",
+      "kind": "exl3",
+      "model_dir": "C:\\nvme\\Qwen3.8-27B-Uncensored-exl3-3.07bpw",
+      "model_id": "qwen3.8-27b-uncensored-exl3-3.07bpw",
+      "launcher": "scripts\\Start-DeskExl3Model.ps1",
+      "supports_mtp": true,
+      "supports_vision": false,
+      "supports_large_preset": true,
+      "defaults": {
+        "Context": 65536,
+        "CacheQuant": "8,4",
+        "Mtp": false,
+        "Budget": 14.5,
+        "CpuCache": 4
+      }
+    },
+    {
+      "id": "qwen4",
+      "label": "Qwen4-35B-A3B (2.82bpw)",
+      "kind": "exl3",
+      "model_dir": "C:\\nvme\\Qwen4-35B-A3B-EXL3-2.82bpw",
+      "model_id": "qwen4-35b-a3b-exl3-2.82bpw",
+      "launcher": "scripts\\Start-DeskExl3Model.ps1",
+      "supports_mtp": true,
+      "supports_vision": false,
+      "supports_large_preset": true,
+      "defaults": {
+        "Context": 65536,
+        "CacheQuant": "4",
+        "Mtp": false,
+        "Budget": 14.5,
+        "CpuCache": 4
+      }
+    }
+  ]
+}

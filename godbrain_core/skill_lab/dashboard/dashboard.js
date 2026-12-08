@@ -153,6 +153,20 @@ function render(data) {
     const when=course.cycle&&course.stage?`C${course.cycle} S${course.stage}`:`Level ${course.level}`;
     return `<div class="queue"><strong>${esc(course.title)}</strong><div class="meta">${when} · ${esc(course.discipline)} · ${esc(stamp)} · ${score}</div></div>`;
   }).join('')||'<p class="meta">The first course will be generated at the next scheduler selection.</p>';
+  const sysUni=data.systemsUniversity||{};
+  $('systemsStatus').textContent=sysUni.active
+    ?`Live · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`
+    :`${sysUni.status||'idle'} · ${sysUni.masteredCount||0}/${sysUni.totalCourses||0} mastered`;
+  $('systemsMetrics').innerHTML=[
+    ['Program',sysUni.programStatus==='graduated'?'Complete':'Enrolled'],
+    ['Courses',`${sysUni.masteredCount||0}/${sysUni.totalCourses||0}`],
+    ['Lessons',`${sysUni.lessonCount||0} (${sysUni.stats?.passed||0}/${sysUni.stats?.attempts||0} pass)`],
+  ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${b}</strong></div>`).join('');
+  $('systemsCourses').innerHTML=(sysUni.courses||[]).map(c=>{
+    const score=`${c.attempts||0} tries · ${c.passed||0} pass · ${c.failed||0} fail · ${pct(c.passRate)}`;
+    const errNote=c.lastError?`<div class="meta fail">${esc(c.lastError.slice(0,140))}</div>`:'';
+    return `<div class="queue"><strong>${esc(c.title)}</strong><div class="meta">L${c.level} · ${esc(c.discipline)} · ${esc(c.status)} · ${score}</div>${errNote}</div>`;
+  }).join('')||'<p class="meta">No systems courses loaded.</p>';
   const objectiveById=new Map((data.objectives||[]).map(objective=>[objective.id,objective]));
   const campaignCard=c=>{
     const caps=c.capabilities||[];
@@ -398,5 +412,24 @@ for(const [id,url] of [['testBuilderDatabase','/api/builder/database-check'],['s
     finally{button.disabled=false}
   });
 }
+const labTabs=[...document.querySelectorAll('#labNav [data-tab]')];
+const labPanels=[...document.querySelectorAll('[data-tab-panel]')];
+function setActiveTab(name,updateHash=true){
+  const valid=labTabs.some(t=>t.dataset.tab===name)?name:'all';
+  for(const tab of labTabs){
+    const active=tab.dataset.tab===valid;
+    tab.classList.toggle('is-active',active);
+    tab.setAttribute('aria-selected',String(active));
+  }
+  for(const panel of labPanels){
+    panel.hidden=valid!=='all'&&panel.dataset.tabPanel!==valid;
+  }
+  if(updateHash&&location.hash!==`#${valid}`) history.replaceState(null,'',`#${valid}`);
+}
+for(const tab of labTabs){
+  tab.addEventListener('click',()=>setActiveTab(tab.dataset.tab,true));
+}
+window.addEventListener('hashchange',()=>setActiveTab(location.hash.slice(1)||'all',false));
+setActiveTab(location.hash.slice(1)||'all',false);
 refresh();
 setInterval(refresh,2000);

@@ -1,4 +1,5 @@
 . (Join-Path $PSScriptRoot "GodBrain-SharedMemory.ps1")
+$script:DeskModelScriptsDir = $PSScriptRoot
 
 function Read-DeskReasoningPreference([string]$Path) {
     $value = if (Test-Path -LiteralPath $Path) {
@@ -33,7 +34,114 @@ function Assert-DeskReasoningCapability($Models, [string]$Model, [string]$Effort
     }
 }
 
-function Get-DeskModelDefaults([string]$Model) {
+function Get-DeskModelCatalogPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:GODBRAIN_DESK_MODELS_PATH)) {
+        return $env:GODBRAIN_DESK_MODELS_PATH
+    }
+    $scriptsDir = if ($script:DeskModelScriptsDir) { $script:DeskModelScriptsDir }
+                  elseif ($PSScriptRoot) { $PSScriptRoot }
+                  elseif ($Repo) { Join-Path $Repo "scripts" }
+                  else { (Get-Location).Path }
+    $repoRoot = Split-Path $scriptsDir -Parent
+    $override = Join-Path $repoRoot "logs\desk-models.json"
+    if (Test-Path -LiteralPath $override -PathType Leaf) { return $override }
+    return (Join-Path $scriptsDir "desk-models.json")
+}
+
+function Resolve-DeskCatalogLauncher([string]$Launcher) {
+    if ([string]::IsNullOrWhiteSpace($Launcher)) { return "" }
+    $scriptsDir = if ($script:DeskModelScriptsDir) { $script:DeskModelScriptsDir }
+                  elseif ($PSScriptRoot) { $PSScriptRoot }
+                  elseif ($Repo) { Join-Path $Repo "scripts" }
+                  else { (Get-Location).Path }
+    $repoRoot = [IO.Path]::GetFullPath((Split-Path $scriptsDir -Parent))
+    $allowedRoots = @(
+        ([IO.Path]::GetFullPath((Join-Path $repoRoot "scripts")).TrimEnd('\') + '\'),
+        'C:\nvme\Qwen3.8-27B-16gb\paper-godbrain\'
+    )
+    $candidate = if ([IO.Path]::IsPathRooted($Launcher)) { $Launcher } else { Join-Path $repoRoot $Launcher }
+    $full = [IO.Path]::GetFullPath($candidate)
+    if (-not $full.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Model catalog launcher must be a .ps1 script: $Launcher"
+    }
+    $permitted = $false
+    foreach ($root in $allowedRoots) {
+        if ($full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $permitted = $true; break }
+    }
+    if (-not $permitted) {
+        throw "Model catalog launcher escapes allowed scripts directories: $Launcher"
+    }
+    return $full
+}
+
+function Read-DeskModelCatalog {
+    param(
+        [string]$CatalogPath = (Get-DeskModelCatalogPath),
+        [switch]$InstalledOnly
+    )
+    if (-not (Test-Path -LiteralPath $CatalogPath -PathType Leaf)) { return @() }
+    $raw = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($raw.version -ne 1 -or $raw.models -isnot [System.Collections.IList]) {
+        throw "Invalid local model catalog: $CatalogPath"
+    }
+    $items = [System.Collections.Generic.List[hashtable]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $raw.models) {
+        if ($entry -isnot [System.Collections.IDictionary]) { throw "Invalid model catalog entry in $CatalogPath" }
+        $id = [string]$entry.id
+        $label = [string]$entry.label
+        $kind = if ($entry.ContainsKey("kind") -and $entry.kind) { [string]$entry.kind } else { "exl3" }
+        if ($id -notmatch '^[a-z0-9][a-z0-9._-]{0,63}$') { throw "Invalid model id '$id' in $CatalogPath" }
+        if ([string]::IsNullOrWhiteSpace($label)) { throw "Missing model label for '$id' in $CatalogPath" }
+        if ($kind -notin @("exl3", "image")) { throw "Unsupported model kind '$kind' for '$id' in $CatalogPath" }
+        if (-not $seen.Add($id)) { throw "Duplicate model id '$id' in $CatalogPath" }
+        $modelDir = if ($entry.ContainsKey("model_dir")) { [string]$entry.model_dir } else { "" }
+        $modelId = if ($entry.ContainsKey("model_id")) { [string]$entry.model_id } else { "" }
+        $launcher = if ($entry.ContainsKey("launcher") -and $entry.launcher) { Resolve-DeskCatalogLauncher ([string]$entry.launcher) } else { "" }
+        if ($launcher -match 'Start-DeskExl3Model\.ps1$') {
+            if ([string]::IsNullOrWhiteSpace($modelDir)) { throw "Missing model_dir for '$id' in $CatalogPath" }
+            if ($modelId -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$') { throw "Invalid model_id '$modelId' for '$id' in $CatalogPath" }
+        }
+        $exists = if ([string]::IsNullOrWhiteSpace($modelDir)) {
+            $true
+        } elseif ($kind -eq "exl3") {
+            Test-Path -LiteralPath (Join-Path $modelDir "config.json") -PathType Leaf
+        } else {
+            Test-Path -LiteralPath $modelDir -PathType Container
+        }
+        if ($InstalledOnly -and -not $exists -and -not [bool]$entry.always_show) { continue }
+        $item = @{}
+        foreach ($k in $entry.Keys) { $item[$k] = $entry[$k] }
+        $item.id = $id
+        $item.label = $label
+        $item.kind = $kind
+        if ($launcher) { $item.launcher = $launcher }
+        $item.installed = $exists
+        $items.Add($item)
+    }
+    return $items.ToArray()
+}
+
+function Get-DeskModelCatalogEntry([string]$Model, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
+    foreach ($entry in (Read-DeskModelCatalog -CatalogPath $CatalogPath)) {
+        if ($entry.id -ceq $Model) { return $entry }
+    }
+    return $null
+}
+
+function Test-DeskImageModel([string]$Id, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
+    if ($Id -eq "image") { return $true }
+    $entry = Get-DeskModelCatalogEntry $Id $CatalogPath
+    return ($null -ne $entry -and $entry.kind -ceq "image")
+}
+
+function Get-DeskModelDefaults([string]$Model, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
+    $entry = Get-DeskModelCatalogEntry $Model $CatalogPath
+    if ($entry -and $entry.ContainsKey("defaults") -and $entry.defaults -is [System.Collections.IDictionary]) {
+        $copy = @{}
+        foreach ($k in $entry.defaults.Keys) { $copy[$k] = $entry.defaults[$k] }
+        return $copy
+    }
     switch ($Model) {
         "27b" { return @{ Context = 36864; CacheQuant = "4"; Mtp = $true; Budget = 13.5; CpuCache = 0; Vision = $false } }
         "uncensored" { return @{ Context = 10240; CacheQuant = "fp16"; Mtp = $false; Budget = 13.5; CpuCache = 0 } }
@@ -43,8 +151,10 @@ function Get-DeskModelDefaults([string]$Model) {
     }
 }
 
-function Get-DeskModelLaunchOptions([string]$Model, $Profile) {
-    if ($Model -notin @("27b", "uncensored", "vl", "qfn")) { throw "Unsupported text model." }
+function Get-DeskModelLaunchOptions([string]$Model, $Profile, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
+    $entry = Get-DeskModelCatalogEntry $Model $CatalogPath
+    $isCatalogExl3 = ($null -ne $entry -and $entry.kind -ceq "exl3")
+    if (-not $isCatalogExl3 -and $Model -notin @("27b", "uncensored", "vl", "qfn")) { throw "Unsupported text model." }
     $context = 0
     if (-not [int]::TryParse([string]$Profile.Context, [ref]$context) -or
         $context -lt 256 -or $context -gt 262144 -or $context % 256) {
@@ -62,7 +172,9 @@ function Get-DeskModelLaunchOptions([string]$Model, $Profile) {
     if (-not $parsed -or
         $budget -lt 1 -or $budget -gt 64 -or [double]::IsNaN($budget) -or
         [double]::IsInfinity($budget)) { throw "Invalid GPU budget." }
-    if ($Model -eq "vl" -and $Profile.Mtp) { throw "This VL checkpoint has no supported MTP head." }
+    if (($Model -eq "vl" -or ($isCatalogExl3 -and $entry.ContainsKey("supports_mtp") -and -not [bool]$entry.supports_mtp)) -and $Profile.Mtp) {
+        throw "This checkpoint has no supported MTP head."
+    }
     $cpuCache = 0.0
     if ($Profile.ContainsKey("CpuCache")) {
         if (-not [double]::TryParse([string]$Profile.CpuCache, [Globalization.NumberStyles]::Float,
@@ -90,7 +202,7 @@ function Get-DeskModelLaunchOptions([string]$Model, $Profile) {
             $budget.ToString([Globalization.CultureInfo]::InvariantCulture))
         if ($Profile.Mtp) { $args += @("-NumDraftTokens", $(if ($Model -eq "qfn") { "3" } else { "4" })) }
     }
-    if ($Model -eq "27b") {
+    if ($Model -eq "27b" -or ($isCatalogExl3 -and [bool]$entry.supports_vision)) {
         $vision = $false
         if ($Profile.ContainsKey("Vision")) {
             if ($Profile.Vision -isnot [bool]) { throw "Vision must be true or false." }
@@ -99,6 +211,9 @@ function Get-DeskModelLaunchOptions([string]$Model, $Profile) {
         $args += @("-Vision", $(if ($vision) { "auto" } else { "off" }))
     }
     if ($Model -eq "qfn") { $args += @("-CpuExperts", [string]$experts) }
+    if ($isCatalogExl3 -and $entry.launcher -match 'Start-DeskExl3Model\.ps1$') {
+        $args += @("-ModelDir", [string]$entry.model_dir, "-ModelId", [string]$entry.model_id)
+    }
     return ,$args
 }
 
@@ -151,24 +266,38 @@ function Read-DeskQfnLaunchStatus {
     return $status
 }
 
+function Test-DeskModelKnown([string]$Model, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
+    if ($Model -in @("27b", "uncensored", "vl", "qfn")) { return $true }
+    $entry = Get-DeskModelCatalogEntry $Model $CatalogPath
+    return ($null -ne $entry -and $entry.kind -ceq "exl3")
+}
+
 function Read-DeskModelProfiles([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return @{} }
     $state = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable
     if ($state.version -ne 1 -or $state.profiles -isnot [System.Collections.IDictionary]) {
         throw "Invalid saved model settings: $Path"
     }
-    foreach ($model in $state.profiles.Keys) {
-        [void](Get-DeskModelLaunchOptions $model $state.profiles[$model])
+    $active = @{}
+    foreach ($model in @($state.profiles.Keys)) {
+        if (-not (Test-DeskModelKnown ([string]$model))) { continue }
+        [void](Get-DeskModelLaunchOptions ([string]$model) $state.profiles[$model])
+        $active[$model] = $state.profiles[$model]
     }
-    return $state.profiles
+    return $active
 }
 
 function Write-DeskModelProfiles([string]$Path, [hashtable]$Profiles) {
-    foreach ($model in $Profiles.Keys) { [void](Get-DeskModelLaunchOptions $model $Profiles[$model]) }
+    $active = @{}
+    foreach ($model in @($Profiles.Keys)) {
+        if (-not (Test-DeskModelKnown ([string]$model))) { continue }
+        [void](Get-DeskModelLaunchOptions ([string]$model) $Profiles[$model])
+        $active[$model] = $Profiles[$model]
+    }
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
     $temporary = $Path + "." + [guid]::NewGuid().ToString("N") + ".tmp"
     try {
-        [IO.File]::WriteAllText($temporary, (@{ version = 1; profiles = $Profiles } | ConvertTo-Json -Depth 5))
+        [IO.File]::WriteAllText($temporary, (@{ version = 1; profiles = $active } | ConvertTo-Json -Depth 5))
         [IO.File]::Move($temporary, $Path, $true)
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
@@ -305,12 +434,21 @@ function Get-DeskReviewRuntime {
     $models = Invoke-RestMethod "http://127.0.0.1:8888/v1/models" -TimeoutSec 3
     $model = [string]$models.data[0].id
     if ($model -cne $health.model) { throw "Model identity changed while planning review." }
-    $tokenizer = switch -Regex ($model) {
-        '^qwen3\.8-27b-uncensored' { Join-Path (Split-Path $Kit -Parent) "Qwen3.8-27B-Uncensored-exl3-3.07bpw\tokenizer.json"; break }
-        '^qwen3\.8-27b-exl3-3\.5bpw$' { Join-Path $Kit "models\Qwen3.8-27B-EXL3-3.5bpw\tokenizer.json"; break }
-        '^qwen3-vl-8b-exl3$' { Join-Path (Split-Path $Kit -Parent) "qwen3-vl-8b-exl3\tokenizer.json"; break }
-        '^qwen3\.8-flash-next-exl3-3\.05bpw$' { Join-Path (Split-Path $Kit -Parent) "Qwen3.8-Flash-Next-EXL3-3.05bpw\tokenizer.json"; break }
-        default { throw "No trusted local tokenizer mapping for the running model '$model'." }
+    $tokenizer = $null
+    foreach ($entry in (Read-DeskModelCatalog)) {
+        if ($entry.kind -ceq "exl3" -and $entry.model_id -ceq $model -and $entry.model_dir) {
+            $tokenizer = Join-Path $entry.model_dir "tokenizer.json"
+            break
+        }
+    }
+    if (-not $tokenizer) {
+        $tokenizer = switch -Regex ($model) {
+            '^qwen3\.8-27b-uncensored' { Join-Path (Split-Path $Kit -Parent) "Qwen3.8-27B-Uncensored-exl3-3.07bpw\tokenizer.json"; break }
+            '^qwen3\.8-27b-exl3-3\.5bpw$' { Join-Path $Kit "models\Qwen3.8-27B-EXL3-3.5bpw\tokenizer.json"; break }
+            '^qwen3-vl-8b-exl3$' { Join-Path (Split-Path $Kit -Parent) "qwen3-vl-8b-exl3\tokenizer.json"; break }
+            '^qwen3\.8-flash-next-exl3-3\.05bpw$' { Join-Path (Split-Path $Kit -Parent) "Qwen3.8-Flash-Next-EXL3-3.05bpw\tokenizer.json"; break }
+            default { throw "No trusted local tokenizer mapping for the running model '$model'." }
+        }
     }
     $output = [Math]::Max(1024, [Math]::Min(16384, ([int]$health.context_length - 4096) / 2))
     $preference = Read-DeskReasoningPreference (Join-Path $Repo "logs\thinking.txt")

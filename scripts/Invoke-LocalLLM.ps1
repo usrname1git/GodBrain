@@ -6,10 +6,40 @@ param(
     [ValidateSet("technical", "personal")][string]$Scope = "technical",
     [switch]$NoSharedMemory,
     [switch]$AllowExec,
+    [switch]$Ansi,
     [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "desk"
 )
 
 $ErrorActionPreference = "Stop"
+
+function Format-SafeAnsiSgr {
+    param([string]$Text, [bool]$Enable)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $esc = [char]27
+    # Strip any raw non-SGR terminal control sequences (OSC, DCS, APC, CSI cursor/erase/etc.)
+    # regardless of -Ansi so untrusted model bytes can never inject title/clipboard/terminal controls.
+    $clean = [regex]::Replace($Text, "\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "")
+    $clean = [regex]::Replace($clean, "\x1b(?:\[(?![0-9;]{0,24}m)[0-?]*[ -/]*[@-~]|[^\[])", "")
+    if (-not $Enable) {
+        return ([regex]::Replace($clean, "\x1b\[[0-9;]{0,24}m", ""))
+    }
+    # Render ONLY safe SGR color/style escapes (\x1b[...m, \033[...m, \u001b[...m, \e[...m, `e[...m).
+    $rendered = [regex]::Replace(
+        $clean,
+        '(?:\\x1b|\\033|\\u001b|\\e|`e)\[([0-9;]{0,24})m',
+        { param($m) "$esc[$($m.Groups[1].Value)m" }
+    )
+    if ($rendered.IndexOf($esc) -ge 0 -and -not $rendered.EndsWith("$esc[0m")) {
+        $rendered += "$esc[0m"
+    }
+    return $rendered
+}
+
+$hasCustomSystem = $PSBoundParameters.ContainsKey("SystemPrompt")
+$wantAnsi = $Ansi.IsPresent -or ((-not $hasCustomSystem) -and ($Prompt -match '(?i)\b(old\s*glory|ansi|colou?r(?:ed|s|ize)?)\b'))
+if ($wantAnsi -and (-not $hasCustomSystem) -and $Prompt -match '(?i)\b(ascii|banner|art|rtfm)\b') {
+    $SystemPrompt = "Output ONLY the requested colored ASCII/Unicode art directly using \x1b[38;2;R;G;Bm and \x1b[0m ANSI escapes. Do not write a script file, do not wrap in code fences, and do not add commentary."
+}
 . (Join-Path $PSScriptRoot "GodBrain-SharedMemory.ps1")
 if ($Prompt.Trim() -match '^(?i)/?index$') {
     $index = Update-GodBrainContextIndex
@@ -47,7 +77,7 @@ if (-not $NoSharedMemory -and $Prompt -notmatch '^\s*(?i)no tools\b') {
             throw "aai reported a failed or invalid tool receipt: $($result.response)"
         }
     }
-    return $result.response
+    return (Format-SafeAnsiSgr -Text $result.response -Enable $wantAnsi)
 }
 $uri = "http://127.0.0.1:8888"
 $health = Invoke-RestMethod -Uri "$uri/health" -TimeoutSec 3
@@ -84,4 +114,4 @@ $answer = $choice.message.content
 if ($choice.message.tool_calls -or $answer -isnot [string] -or [string]::IsNullOrWhiteSpace($answer)) {
     throw "Qwen returned no plain-text answer."
 }
-return $answer
+return (Format-SafeAnsiSgr -Text $answer -Enable $wantAnsi)

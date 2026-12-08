@@ -21,16 +21,24 @@
     </div>
   </header>
 
-  <main>
-    <section class="metrics" id="metrics"></section>
+  <nav class="lab-nav" id="labNav" role="tablist" aria-label="Creation Lab sections">
+    <button type="button" role="tab" class="lab-tab is-active" data-tab="all" aria-selected="true">All</button>
+    <button type="button" role="tab" class="lab-tab" data-tab="university" aria-selected="false">Frontend</button>
+    <button type="button" role="tab" class="lab-tab" data-tab="systems" aria-selected="false">Systems University</button>
+    <button type="button" role="tab" class="lab-tab" data-tab="builder" aria-selected="false">Web Builder &amp; Verifier</button>
+    <button type="button" role="tab" class="lab-tab" data-tab="lessons" aria-selected="false">Lessons &amp; Gallery</button>
+  </nav>
 
-    <section class="panel">
+  <main>
+    <section class="metrics" id="metrics" data-tab-panel="university"></section>
+
+    <section class="panel" data-tab-panel="university">
       <div class="panel-title"><div><p class="eyebrow">MASTERY LADDER · PREREQS THEN NEXT EXAM</p><h2>Frontend University</h2></div><span id="universityStatus"></span></div>
       <div id="universityMetrics" class="active"></div>
       <div id="universityCourses" class="university-courses"></div>
     </section>
 
-    <section class="grid two">
+    <section class="grid two" data-tab-panel="university">
       <article class="panel">
         <div class="panel-title"><h2>Live loop</h2><span id="phase"></span></div>
         <div id="active" class="active"></div>
@@ -58,7 +66,7 @@
       </article>
     </section>
 
-    <section class="panel coach-panel">
+    <section class="panel coach-panel" data-tab-panel="builder">
       <div class="panel-title">
         <div><p class="eyebrow">MANUAL GENERATION · SAVED VERSIONS</p><h2>CLIENT WEB SITE BUILDER</h2></div>
         <span>Start once. Browser-check the site. Regenerate only when you choose.</span>
@@ -98,23 +106,33 @@
       </details>
     </section>
 
-    <section class="grid three">
+    <section class="grid three" data-tab-panel="lessons">
       <article class="panel"><h2>Task mastery</h2><div id="tasks"></div></article>
       <article class="panel"><h2>Failure intelligence</h2><div id="failures"></div></article>
       <article class="panel"><h2>This session's generated sources</h2><div id="novelty"></div><h3>Active objective queue</h3><div id="objectives"></div></article>
     </section>
 
-    <section class="panel gallery-panel">
+    <section class="panel gallery-panel" data-tab-panel="lessons">
       <div class="panel-title"><div><p class="eyebrow">QUALIFIED SHOWCASE</p><h2>Creation Gallery</h2></div><span>Latest passing high-quality creation per named skill</span></div>
       <div id="gallery" class="gallery"></div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-tab-panel="builder">
       <div class="panel-title"><div><p class="eyebrow">CLIENT CONCEPT SET</p><h2>Alternative concepts</h2></div><span>Distinct staged builds under the same trusted contract</span></div>
       <div id="alternatives" class="alternatives"></div>
     </section>
 
-    <section class="panel"><h2>Recent event stream</h2><div id="events" class="events"></div></section>
+    <section class="panel" data-tab-panel="lessons"><h2>Recent event stream</h2><div id="events" class="events"></div></section>
+
+    <section class="panel" data-tab-panel="systems">
+      <div class="panel-title">
+        <div><p class="eyebrow">NATIVE COMPILER &amp; TEST VERIFIERS · POWERSHELL 7 · C++17 /W4 /WX · RUST 2021</p><h2>Systems &amp; Script University</h2></div>
+        <span id="systemsStatus"></span>
+      </div>
+      <div id="systemsMetrics" class="active"></div>
+      <div id="systemsCourses" class="university-courses"></div>
+      <p class="meta">Run from repo root: <code>.\scripts\Invoke-SystemsGym.ps1 -Rounds 3</code> or <code>-Continuous</code> (uses local <code>:8888</code> mouth, honors CS2 pause, never touches host config).</p>
+    </section>
   </main>
 
   <dialog id="previewDialog">

@@ -1104,7 +1104,7 @@ struct HostInvocation {
 HostInvocation host_invocation(const Call& call) {
     const std::string stem = strip_exe(call.exe.empty() ? call.path : call.exe);
     HostInvocation invocation{
-        stem.empty() ? first_word(call.args) : stem, trim(call.args)};
+        stem.empty() ? strip_exe(first_word(call.args)) : stem, trim(call.args)};
     const std::string word = first_word(invocation.args);
     if (word == invocation.host || word == invocation.host + ".exe") {
         invocation.args = trim(invocation.args.substr(word.size()));
@@ -1145,11 +1145,86 @@ bool sysint_banned(const std::string& base) {
 bool host_tool(const std::string& stem) {
     static const char* kHost[] = {
         "tasklist", "whoami", "hostname", "where", "systeminfo",
-        "netstat", "fltmc", "driverquery", "ipconfig", "sc", nullptr};
+        "netstat", "fltmc", "driverquery", "ipconfig", "sc",
+        "nvidia-smi", "nvcc", nullptr};
     for (int i = 0; kHost[i]; ++i) {
         if (stem == kHost[i]) return true;
     }
     return false;
+}
+
+bool safe_flag_value(const std::string& value, const char* extra) {
+    if (value.empty() || value.size() > 256) return false;
+    for (char ch : value) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (std::isalnum(u) || ch == '_') continue;
+        bool ok = false;
+        for (const char* p = extra; p && *p; ++p) {
+            if (ch == *p) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Strict read-only allowlist for nvidia-smi: no clock/power/reset mutations,
+// no -f/--filename file writes, and no -l/--loop continuous polling.
+bool nvidia_smi_args_read_only(const std::string& args) {
+    if (args_have_newline(args)) return false;
+    std::vector<std::string> tokens;
+    std::istringstream iss(args);
+    std::string tok;
+    while (iss >> tok) tokens.push_back(tok);
+    if (tokens.empty()) return true;
+    if (tokens.size() > 16) return false;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& t = tokens[i];
+        const std::string low = ascii_lower(t);
+        if (t == "-L" || low == "--list-gpus" || t == "-q" || low == "--query" ||
+            t == "-h" || low == "--help" || low == "--help-query-gpu" ||
+            low == "--help-query-compute-apps" || low == "--version") {
+            continue;
+        }
+        if (t == "-d" || low == "--display") {
+            if (i + 1 >= tokens.size() || !safe_flag_value(tokens[i + 1], ",")) return false;
+            ++i;
+            continue;
+        }
+        if (t == "-i" || low == "--id") {
+            if (i + 1 >= tokens.size() || !safe_flag_value(tokens[i + 1], ".:-")) return false;
+            ++i;
+            continue;
+        }
+        const size_t eq = t.find('=');
+        if (t.rfind("--", 0) == 0 && eq != std::string::npos) {
+            const std::string key = ascii_lower(t.substr(0, eq));
+            const std::string val = t.substr(eq + 1);
+            if (key == "--query-gpu" || key == "--query-compute-apps" ||
+                key == "--query-apps" || key == "--query-accounted-apps") {
+                if (!safe_flag_value(val, ".,")) return false;
+                continue;
+            }
+            if (key == "--format" || key == "--display") {
+                if (!safe_flag_value(val, ",")) return false;
+                continue;
+            }
+            if (key == "--id") {
+                if (!safe_flag_value(val, ".:-")) return false;
+                continue;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+bool nvcc_args_read_only(const std::string& args) {
+    if (args_have_newline(args)) return false;
+    const std::string t = trim(args);
+    return t == "--version" || t == "-V";
 }
 
 bool sysint_allowed(const std::string& base) {
@@ -1322,6 +1397,45 @@ std::string system32(const char* name) {
     UINT n = GetSystemDirectoryA(buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return std::string("C:\\Windows\\System32\\") + name;
     return std::string(buf) + "\\" + name;
+}
+
+std::string find_nvidia_smi() {
+    const std::string sys = system32("nvidia-smi.exe");
+    if (file_exists(sys)) return sys;
+    const std::string pf = env_path("ProgramFiles");
+    if (!pf.empty()) {
+        const std::string nvsmi = pf + "\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe";
+        if (file_exists(nvsmi)) return nvsmi;
+    }
+    return "";
+}
+
+std::string find_nvcc() {
+    const std::string pf = env_path("ProgramFiles");
+    const std::string cuda_root =
+        (pf.empty() ? std::string("C:\\Program Files") : pf) +
+        "\\NVIDIA GPU Computing Toolkit\\CUDA";
+    const std::string cuda_prefix = ascii_lower(cuda_root) + "\\";
+    const std::string on_path = find_on_path("nvcc");
+    if (!on_path.empty() && file_exists(on_path) &&
+        ascii_lower(on_path).rfind(cuda_prefix, 0) == 0) {
+        return on_path;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((cuda_root + "\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return "";
+    std::string best;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        const std::string name = fd.cFileName;
+        if (name == "." || name == "..") continue;
+        const std::string cand = cuda_root + "\\" + name + "\\bin\\nvcc.exe";
+        if (file_exists(cand) && (best.empty() || ascii_lower(name) > ascii_lower(best))) {
+            best = name;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return best.empty() ? "" : cuda_root + "\\" + best + "\\bin\\nvcc.exe";
 }
 
 std::string find_pwsh();
@@ -3601,23 +3715,47 @@ std::string execute_calls(const std::vector<Call>& calls, bool* all_ok,
             }
             const auto invocation = host_invocation(c);
             const auto& host = invocation.host;
-            static const char* kHost[] = {
-                "tasklist", "whoami", "hostname", "where", "systeminfo",
-                "netstat", "fltmc", "driverquery", "ipconfig", "sc", nullptr};
-            bool host_ok = false;
-            for (int i = 0; kHost[i]; ++i) {
-                if (host == kHost[i]) {
-                    host_ok = true;
-                    break;
-                }
-            }
-            if (!host_ok) {
+            if (!host_tool(host)) {
                 out << "run_host denied: " << host
                     << " (tasklist whoami hostname where systeminfo netstat "
-                       "fltmc driverquery ipconfig sc-query).\n";
+                       "fltmc driverquery ipconfig sc-query nvidia-smi nvcc).\n";
+                ok = false;
                 continue;
             }
             const auto& args = invocation.args;
+            if (host == "nvidia-smi") {
+                if (!nvidia_smi_args_read_only(args)) {
+                    out << "run_host nvidia-smi denied: read-only queries only "
+                           "(no args, -L, -q [-d SECTION], --query-gpu=... --format=csv, --version).\n";
+                    ok = false;
+                    continue;
+                }
+                const std::string exe = find_nvidia_smi();
+                if (exe.empty()) {
+                    out << "run_host nvidia-smi: nvidia-smi.exe not found\n";
+                    ok = false;
+                    continue;
+                }
+                out << "run_host " << host << " " << args << "\n"
+                    << runp(exe, args, kToolTimeoutMs) << "\n";
+                continue;
+            }
+            if (host == "nvcc") {
+                if (!nvcc_args_read_only(args)) {
+                    out << "run_host nvcc denied: --version or -V only.\n";
+                    ok = false;
+                    continue;
+                }
+                const std::string exe = find_nvcc();
+                if (exe.empty()) {
+                    out << "run_host nvcc: nvcc.exe not found\n";
+                    ok = false;
+                    continue;
+                }
+                out << "run_host " << host << " " << args << "\n"
+                    << runp(exe, args, kToolTimeoutMs) << "\n";
+                continue;
+            }
             if (host == "ipconfig") {
                 if (contains_ci(args, "/release") || contains_ci(args, "/renew")) {
                     out << "run_host denied: ipconfig /release /renew needs operator GO.\n";
@@ -3980,6 +4118,7 @@ bool looks_like_host_inspect(const std::string& msg) {
         "run_sysint", "handle64", "tcpvcon", "psping", "whois64", "pslist",
         "autoruns", "sysinternals", "wevtutil", "event log", "logman",
         "schtasks", "tasklist", "netstat", "fltmc", "ipconfig", "sc query",
+        "nvidia-smi", "nvcc", "cuda", "gpu driver", "vbios",
         "reg query", "reg.exe", "registry", "run_elevate", "minsudo",
         "run_pwsh", "run_python", "run_node", "run_host", "run_reg",
         "run_wevtutil", "run_logman", "run_schtasks", "run_strings",
@@ -4355,6 +4494,8 @@ bool research_call_allowed(const Call& call) {
     }
     if (host == "ipconfig") return word.empty() || word == "/all" || word == "/displaydns";
     if (host == "fltmc") return word.empty() || word == "filters" || word == "instances" || word == "volumes";
+    if (host == "nvidia-smi") return nvidia_smi_args_read_only(invocation.args);
+    if (host == "nvcc") return nvcc_args_read_only(invocation.args);
     return host == "tasklist" || host == "whoami" || host == "hostname" ||
            host == "where" || host == "systeminfo" || host == "netstat" || host == "driverquery";
 }
@@ -4667,10 +4808,13 @@ nlohmann::json openai_tool_defs(bool full) {
     tools.push_back(tool_fn(
         "run_host",
         "tasklist/whoami/hostname/where/systeminfo/netstat/fltmc/driverquery/"
-        "ipconfig-show/sc query. Service account: exe=sc args=qc SERVICE. "
+        "ipconfig-show/sc query/nvidia-smi (read-only)/nvcc (--version). "
+        "Service account: exe=sc args=qc SERVICE. "
         "Service state: exe=sc args=query SERVICE. Current identity: exe=whoami args=/user. "
+        "GPU/driver/CUDA: exe=nvidia-smi args=-q or --query-gpu=name,driver_version,vbios_version --format=csv; "
+        "CUDA toolkit: exe=nvcc args=--version. "
         "Arguments are passed to the named program, not a shell.",
-        {{"exe", {{"type", "string"}, {"description", "Image stem, e.g. tasklist."}}},
+        {{"exe", {{"type", "string"}, {"description", "Image stem, e.g. tasklist, nvidia-smi, nvcc."}}},
          {"args", args}},
         {"exe"}));
     tools.push_back(tool_fn(
