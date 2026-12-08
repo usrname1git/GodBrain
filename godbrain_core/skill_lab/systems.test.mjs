@@ -7,13 +7,18 @@ import { SYSTEMS_COURSES, getSystemsCourse } from './systems-curriculum.mjs';
 import { checkStaticSafety, evaluateSystemsCourse } from './systems-eval.mjs';
 import { extractCodeBlock, pickNextCourse, readSystemsState, runSystemsRound, systemsSummary } from './systems-gym.mjs';
 
-test('systems curriculum has 12 unique courses across PowerShell, C++17, and Rust', () => {
-  assert.equal(SYSTEMS_COURSES.length, 12);
+test('systems curriculum has 36 unique courses across PowerShell, C++17, and Rust (12 each)', () => {
+  assert.equal(SYSTEMS_COURSES.length, 36);
   const ids = new Set(SYSTEMS_COURSES.map(c => c.id));
-  assert.equal(ids.size, 12);
-  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'powershell').length, 4);
-  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'cpp').length, 4);
-  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'rust').length, 4);
+  assert.equal(ids.size, 36);
+  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'powershell').length, 12);
+  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'cpp').length, 12);
+  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'rust').length, 12);
+  for (const c of SYSTEMS_COURSES) {
+    for (const p of c.prerequisites) {
+      assert.ok(ids.has(p), `Missing prerequisite ${p} for ${c.id}`);
+    }
+  }
 });
 
 test('static safety gate rejects dangerous host/process/unsafe constructs', () => {
@@ -34,12 +39,17 @@ test('nonce verifier rejects hardcoded PASS:1 spoofing and top-level PowerShell 
   assert.equal(spoof.passed, false);
 });
 
-test('all 12 reference solutions pass real practice + transfer native verifiers', async () => {
-  for (const course of SYSTEMS_COURSES) {
-    const res = await evaluateSystemsCourse(course, course.reference);
-    assert.equal(res.passed, true, `${course.id} reference failed: ${JSON.stringify(res.splits)}`);
-    assert.equal(res.splits.length, 2);
-  }
+test('all 36 reference solutions pass real practice + transfer native verifiers', async () => {
+  const queue = [...SYSTEMS_COURSES];
+  const workers = Array.from({ length: 4 }, async () => {
+    while (queue.length > 0) {
+      const course = queue.shift();
+      const res = await evaluateSystemsCourse(course, course.reference);
+      assert.equal(res.passed, true, `${course.id} reference failed: ${JSON.stringify(res.splits)}`);
+      assert.equal(res.splits.length, 2);
+    }
+  });
+  await Promise.all(workers);
 });
 
 test('broken candidate fails compiler/test verifier and triggers retry before retaining verified lesson', async () => {

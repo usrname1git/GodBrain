@@ -444,7 +444,7 @@ try {
     if ($script:gymCrashLatched -and $state -and $state.pid -and
         (Test-GymProcessAlive ([int]$state.pid))) { Start-Gym }
     $gymBusy = $state -and @(
-        'generating', 'evaluating', 'consulting_tutor', 'learning'
+        'generating', 'evaluating', 'consulting_tutor', 'learning', 'systems_training'
     ) -contains [string]$state.status
     if ($pause.paused) {
         Start-Dashboard

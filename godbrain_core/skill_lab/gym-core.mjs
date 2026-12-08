@@ -990,6 +990,8 @@ export async function runPractice(options, dependencies) {
     keepRuns = 24, browserPath, token, teacherToken = token, timeoutMs = 180_000,
     tutorEvery = 2, externalSignal, maxTokens = 2400, pauseReason = async () => null,
     autoplayEnabled = async () => true, explicitTask = null,
+    hasAlternateWork = async () => false,
+    runAlternateTrack = async () => false,
     nextTask = async () => null, onObjectiveResult = async () => {},
     prepareState = async () => {}, onCheckpoint = async () => {},
     taskAlreadyComplete = async () => false,
@@ -1087,8 +1089,28 @@ export async function runPractice(options, dependencies) {
         state.status = 'paused';
         state.lastError = paused;
         await saveState(workDir, state);
-        await delay(Math.max(retryMs, 500), undefined, { signal });
+        const totalWait = Math.max(retryMs, 500);
+        const step = Math.min(totalWait, 1000);
+        for (let waited = 0; waited < totalWait; waited += step) {
+          await delay(Math.min(step, totalWait - waited), undefined, { signal });
+          if (!(await pauseReason())) break;
+        }
         continue;
+      }
+      if (!explicitTask) {
+        const alt = await runAlternateTrack({ state, signal, save: () => saveState(workDir, state) });
+        signal.throwIfAborted();
+        if (alt) {
+          if (alt === 'executed') roundCount++;
+          if (alt === 'switched' || await pauseReason()) continue;
+          if (alt === 'retry' || alt === 'skipped') {
+            if (alt === 'retry' && !continuous) break;
+            await delay(Math.max(retryMs, 500), undefined, { signal });
+            continue;
+          }
+          if (continuous || roundCount < rounds) await delay(intervalMs, undefined, { signal });
+          continue;
+        }
       }
       const autoplay = Boolean(explicitTask) || await autoplayEnabled();
       let queuedTask = null;
@@ -1110,7 +1132,12 @@ export async function runPractice(options, dependencies) {
             state.status = autoplay ? 'ladder_complete' : 'autoplay_off';
             state.lastError = null;
             await saveState(workDir, state);
-            await delay(Math.max(retryMs, 5000), undefined, { signal });
+            const totalWait = Math.max(retryMs, 5000);
+            const step = Math.min(totalWait, 1000);
+            for (let waited = 0; waited < totalWait; waited += step) {
+              await delay(Math.min(step, totalWait - waited), undefined, { signal });
+              if ((!explicitTask && await hasAlternateWork()) || (await pauseReason())) break;
+            }
             continue;
           }
           state.active = {

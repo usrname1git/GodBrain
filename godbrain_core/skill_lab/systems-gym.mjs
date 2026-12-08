@@ -126,11 +126,19 @@ async function cs2ShouldSleep() {
     const raw = await fs.readFile(pauseFile, 'utf8');
     const parsed = JSON.parse(raw);
     if (typeof parsed?.paused !== 'boolean') return true; // Fail closed on malformed pause file
-    if (parsed.paused) return true;
+    if (!parsed.paused || parsed.last_action === 'resume-now') return false;
+    const seen = Date.parse(parsed.last_seen || parsed.at || '');
+    if (!Number.isFinite(seen)) return true;
+    return (Date.now() - seen) < 10 * 60 * 1000;
   } catch (err) {
     if (err?.code !== 'ENOENT') return true; // Fail closed on unreadable/corrupt pause file
   }
   return false;
+}
+
+function combineSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 async function mouthShouldHold(endpoint) {
@@ -159,9 +167,9 @@ async function selectEndpoint(explicit) {
   return 'http://127.0.0.1:8888/v1';
 }
 
-async function discoverModel(endpoint, explicitModel) {
+async function discoverModel(endpoint, explicitModel, signal = null) {
   if (explicitModel) return explicitModel;
-  const res = await fetch(`${endpoint}/models`, { signal: AbortSignal.timeout(5000), redirect: 'error' });
+  const res = await fetch(`${endpoint}/models`, { signal: combineSignal(signal, 5000), redirect: 'error' });
   if (!res.ok) throw new Error(`Model discovery failed: HTTP ${res.status}`);
   const data = await res.json();
   const id = data?.data?.[0]?.id;
@@ -169,7 +177,7 @@ async function discoverModel(endpoint, explicitModel) {
   return id;
 }
 
-async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec }) {
+async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec, signal = null }) {
   const sameTrackLessons = lessons.filter(l => l.track === course.track).slice(-3);
   const lessonHint = sameTrackLessons.length
     ? `\nVerified passing idioms from your earlier ${course.discipline} lessons:\n` +
@@ -193,7 +201,7 @@ async function generateCandidate({ endpoint, model, course, feedback, previousCo
     method: 'POST',
     headers,
     redirect: 'error',
-    signal: AbortSignal.timeout(timeoutSec * 1000),
+    signal: combineSignal(signal, timeoutSec * 1000),
     body: JSON.stringify({
       model,
       messages: [
@@ -213,9 +221,22 @@ async function generateCandidate({ endpoint, model, course, feedback, previousCo
   return extractCodeBlock(content);
 }
 
+export async function clearStaleSystemsActive(workDir = DEFAULT_SYSTEMS_WORK_DIR) {
+  const statePath = path.join(workDir, 'state.json');
+  const state = await readJson(statePath, null);
+  if (!state) return;
+  if (state.active || ['generating', 'evaluating'].includes(state.status)) {
+    state.active = null;
+    state.status = 'idle';
+    state.updatedAt = new Date().toISOString();
+    await writeJson(statePath, state);
+  }
+}
+
 export async function runSystemsRound({
   workDir = DEFAULT_SYSTEMS_WORK_DIR,
   lockDir = path.dirname(workDir),
+  skipLock = false,
   endpoint,
   model,
   track = 'all',
@@ -223,14 +244,17 @@ export async function runSystemsRound({
   maxAttempts = 4,
   maxTokens = 3072,
   timeoutSec = 180,
+  signal = null,
+  shouldStop = async () => null,
   generator = generateCandidate,
 } = {}) {
   await fs.mkdir(workDir, { recursive: true });
-  const releaseLock = await acquireRunLock(lockDir);
+  const releaseLock = skipLock ? () => {} : await acquireRunLock(lockDir);
   try {
   const state = await readSystemsState(workDir);
   const course = pickNextCourse(state, track, courseId);
   if (!course) throw new Error(`No courses available for track '${track}'.`);
+  let resolvedModel = model;
 
   const rec = state.courses[course.id] ?? { attempts: 0, passed: 0, failed: 0, masteredAt: null };
   let previousCode = null;
@@ -238,6 +262,21 @@ export async function runSystemsRound({
   let passed = false;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      state.status = 'idle';
+      state.active = null;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, skipped: 'stopped', passed: false };
+    }
+    const stopReason = await shouldStop();
+    if (stopReason) {
+      state.status = stopReason === 'paused' ? 'paused' : 'idle';
+      state.active = null;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, skipped: stopReason, passed: false };
+    }
     if (await cs2ShouldSleep()) {
       state.status = 'cs2_paused';
       state.active = null;
@@ -253,6 +292,26 @@ export async function runSystemsRound({
       return { courseId: course.id, skipped: 'mouth_paused', passed: false };
     }
 
+    if (!resolvedModel && endpoint && generator === generateCandidate) {
+      try {
+        resolvedModel = await discoverModel(endpoint, model, signal);
+      } catch (err) {
+        if (signal?.aborted) {
+          state.status = 'idle';
+          state.active = null;
+          state.updatedAt = new Date().toISOString();
+          await writeJson(path.join(workDir, 'state.json'), state);
+          return { courseId: course.id, skipped: 'stopped', passed: false };
+        }
+        state.status = 'waiting_for_model';
+        state.active = null;
+        state.lastError = String(err?.message || err);
+        state.updatedAt = new Date().toISOString();
+        await writeJson(path.join(workDir, 'state.json'), state);
+        return { courseId: course.id, backendError: true, error: state.lastError, passed: false };
+      }
+    }
+
     state.status = 'generating';
     state.active = { courseId: course.id, track: course.track, title: course.title, attempt, feedback: feedback?.detail ?? '' };
     state.updatedAt = new Date().toISOString();
@@ -262,8 +321,15 @@ export async function runSystemsRound({
     let evalRes;
     try {
       code = await generator({
-        endpoint, model, course, feedback, previousCode, lessons: state.lessons, maxTokens, timeoutSec,
+        endpoint, model: resolvedModel, course, feedback, previousCode, lessons: state.lessons, maxTokens, timeoutSec, signal,
       });
+      if (signal?.aborted) {
+        state.status = 'idle';
+        state.active = null;
+        state.updatedAt = new Date().toISOString();
+        await writeJson(path.join(workDir, 'state.json'), state);
+        return { courseId: course.id, skipped: 'stopped', passed: false };
+      }
 
       state.status = 'evaluating';
       state.updatedAt = new Date().toISOString();
@@ -271,12 +337,19 @@ export async function runSystemsRound({
 
       evalRes = await evaluateSystemsCourse(course, code);
     } catch (err) {
-      state.status = 'error';
+      if (signal?.aborted) {
+        state.status = 'idle';
+        state.active = null;
+        state.updatedAt = new Date().toISOString();
+        await writeJson(path.join(workDir, 'state.json'), state);
+        return { courseId: course.id, skipped: 'stopped', passed: false };
+      }
+      state.status = 'waiting_for_model';
       state.active = null;
       state.lastError = String(err?.message || err);
       state.updatedAt = new Date().toISOString();
       await writeJson(path.join(workDir, 'state.json'), state);
-      return { courseId: course.id, error: state.lastError, passed: false };
+      return { courseId: course.id, backendError: true, error: state.lastError, passed: false };
     }
     if (evalRes.infraError) {
       state.status = 'infra_error';
@@ -418,7 +491,12 @@ async function main() {
           timeoutSec: Number(values['timeout-seconds']),
         });
       } catch (err) {
-        res = { error: String(err?.message || err), passed: false };
+        const msg = String(err?.message || err);
+        if (/Another gym worker owns this work area/i.test(msg)) {
+          console.error('Creation Lab worker is already running. Start/pause Systems University directly from the Systems University tab in http://127.0.0.1:4177/#systems.');
+          process.exit(1);
+        }
+        res = { error: msg, passed: false };
         if (!values.continuous) throw err;
       }
       console.log(JSON.stringify(res));

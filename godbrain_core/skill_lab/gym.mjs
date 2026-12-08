@@ -17,6 +17,7 @@ import {
 } from './course-factory.mjs';
 import { masterySnapshot, selectCurriculumTask } from './scheduler.mjs';
 import { getReference } from './references.mjs';
+import { clearStaleSystemsActive, runSystemsRound } from './systems-gym.mjs';
 
 const execute = promisify(execFile);
 const labRoot = path.dirname(fileURLToPath(import.meta.url));
@@ -281,8 +282,53 @@ Passing exercises become local gym lessons without /verify; they grant no host a
         return control.autoplay !== false;
       },
       prepareState: async state => {
+        await clearStaleSystemsActive(path.join(path.dirname(workDir), 'systems'));
         await advanceCampaigns(workDir, TASKS);
         await syncSharedLessons(workDir, state, { restore: true });
+      },
+      hasAlternateWork: async () => {
+        const control = await readJson(path.join(workDir, 'training-pause.json'), { activeTrack: 'frontend', paused: false });
+        return control.activeTrack === 'systems' && control.paused !== true;
+      },
+      runAlternateTrack: async ({ state, signal, save }) => {
+        const control = await readJson(path.join(workDir, 'training-pause.json'), { activeTrack: 'frontend' });
+        if (control.activeTrack !== 'systems') return false;
+        const systemsWorkDir = path.join(path.dirname(workDir), 'systems');
+        state.status = 'systems_training';
+        state.lastError = null;
+        await save();
+        const res = await runSystemsRound({
+          workDir: systemsWorkDir,
+          skipLock: true,
+          endpoint,
+          model: values.model,
+          maxAttempts: Number(values['max-attempts']),
+          maxTokens: Math.max(Number(values['max-tokens']), 3072),
+          timeoutSec: Number(values['timeout-seconds']),
+          signal,
+          shouldStop: async () => {
+            if (signal.aborted) return 'stopped';
+            const reason = await hostPauseReason(endpoint, workDir);
+            if (reason) return 'paused';
+            const current = await readJson(path.join(workDir, 'training-pause.json'), { activeTrack: 'frontend' });
+            if (current.activeTrack !== 'systems') return 'switched_track';
+            return null;
+          },
+        });
+        if (signal.aborted) return 'skipped';
+        const isPausedSkip = ['paused', 'cs2_paused', 'mouth_paused'].includes(res.skipped);
+        if (res.backendError || res.infraError || res.error) {
+          state.status = res.backendError ? 'waiting_for_model' : 'error';
+          state.lastError = res.error ?? res.detail ?? null;
+          await save();
+          console.log(`${new Date().toISOString()} [systems] ${res.courseId ?? '-'} ${res.backendError ? 'WAIT_MODEL' : 'ERROR'} | ${state.lastError ?? ''}`);
+          return 'retry';
+        }
+        state.status = isPausedSkip ? 'paused' : 'running';
+        state.lastError = isPausedSkip ? `Systems paused (${res.skipped}).` : null;
+        await save();
+        console.log(`${new Date().toISOString()} [systems] ${res.courseId ?? '-'} ${res.passed ? 'PASS' : (res.skipped || 'RETRY')}${res.attempt ? ` (attempt ${res.attempt})` : ''}`);
+        return res.skipped === 'switched_track' ? 'switched' : (res.skipped ? 'skipped' : 'executed');
       },
       nextTask: async () => {
         await advanceCampaigns(workDir, TASKS);
