@@ -16,6 +16,8 @@ const execute = promisify(execFile);
 const labRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(labRoot, '..', '..');
 export const DEFAULT_SYSTEMS_WORK_DIR = path.join(labRoot, 'work', 'systems');
+export const DEFAULT_MAX_COURSE_FAILS = 20;
+export const DEFAULT_TUTOR_EVERY = 4;
 
 function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -47,6 +49,7 @@ export function systemsSummary(state) {
     const attempts = rec.attempts ?? 0;
     const passed = rec.passed ?? 0;
     const failed = rec.failed ?? 0;
+    const consecutiveFailed = rec.consecutiveFailed ?? (rec.masteredAt ? 0 : failed);
     return {
       id: c.id,
       track: c.track,
@@ -55,17 +58,22 @@ export function systemsSummary(state) {
       title: c.title,
       fileName: c.fileName,
       prerequisites: c.prerequisites,
-      status: rec.masteredAt ? 'mastered' : (attempts > 0 ? 'in_progress' : 'pending'),
+      status: rec.masteredAt ? 'mastered' : (rec.blockedAt ? 'blocked' : (attempts > 0 ? 'in_progress' : 'pending')),
       masteredAt: rec.masteredAt ?? null,
+      blockedAt: rec.blockedAt ?? null,
       attempts,
       passed,
       failed,
+      consecutiveFailed,
       passRate: attempts > 0 ? passed / attempts : 0,
       lastStage: rec.lastStage ?? null,
       lastError: rec.lastError ?? null,
+      tutorDiagnosis: rec.tutorDiagnosis ?? null,
+      tutorAt: rec.tutorAt ?? null,
     };
   });
   const masteredCount = courses.filter(c => c.status === 'mastered').length;
+  const blockedCount = courses.filter(c => c.status === 'blocked').length;
   return {
     programId: SYSTEMS_PROGRAM.id,
     programTitle: SYSTEMS_PROGRAM.title,
@@ -74,7 +82,9 @@ export function systemsSummary(state) {
     active: state?.active ?? null,
     totalCourses: courses.length,
     masteredCount,
-    programStatus: masteredCount === courses.length ? 'graduated' : 'enrolled',
+    blockedCount,
+    maxCourseFails: DEFAULT_MAX_COURSE_FAILS,
+    programStatus: masteredCount === courses.length ? 'graduated' : (blockedCount > 0 && masteredCount + blockedCount === courses.length ? 'needs_review' : 'enrolled'),
     stats: state?.stats ?? { attempts: 0, passed: 0, failed: 0 },
     lessonCount: (state?.lessons ?? []).length,
     courses,
@@ -91,12 +101,20 @@ export function pickNextCourse(state, trackFilter = 'all', explicitCourseId = nu
       .filter(([, rec]) => Boolean(rec?.masteredAt))
       .map(([id]) => id),
   );
-  // First pick unmastered courses whose prerequisites are satisfied
-  for (const c of pool) {
-    if (mastered.has(c.id)) continue;
-    if (c.prerequisites.every(p => mastered.has(p))) return c;
+  // Pick unmastered, unblocked courses whose prerequisites are satisfied.
+  // Order by fewest attempts first so one struggling course cannot starve other tracks.
+  const eligible = pool.filter(c => {
+    if (mastered.has(c.id)) return false;
+    if (state.courses?.[c.id]?.blockedAt) return false;
+    return c.prerequisites.every(p => mastered.has(p));
+  });
+  if (eligible.length > 0) {
+    eligible.sort((a, b) => (state.courses?.[a.id]?.attempts ?? 0) - (state.courses?.[b.id]?.attempts ?? 0));
+    return eligible[0];
   }
-  // If all mastered, pick the course with lowest pass rate or fewest passes for reinforcement
+  // If any course in the pool is still unmastered (blocked or waiting on blocked prereqs), stop instead of burning GPU.
+  if (pool.some(c => !mastered.has(c.id))) return null;
+  // If all mastered, pick the course with fewest passes for reinforcement.
   const sorted = [...pool].sort((a, b) => {
     const ra = state.courses?.[a.id]?.passed ?? 0;
     const rb = state.courses?.[b.id]?.passed ?? 0;
@@ -221,7 +239,57 @@ export function extractLessonIdiom(course, code) {
   return body.length > 260 ? `${body.slice(0, 257)}...` : body;
 }
 
-export async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec, temperature, signal = null }) {
+export async function requestSystemsTutor({
+  endpoint, model, course, code, feedback, failCount, maxCourseFails, isFinalAutopsy = false, timeoutSec = 90, signal = null,
+}) {
+  const system = [
+    `You are a strict principal ${course.discipline} tutor diagnosing why a coding agent keeps failing a deterministic verifier.`,
+    `Do NOT rewrite the whole file. Respond in <= 6 short plain-text bullet points (<= 1100 characters):`,
+    `1. Root cause (exact compiler error/warning, missing symbol/namespace, or failing assertion).`,
+    `2. Concrete mistake the candidate code is repeating.`,
+    `3. Exact minimal fix needed.`,
+    isFinalAutopsy ? `4. This course hit the ${maxCourseFails}-fail cap (${failCount} fails): state clearly whether the course specification is ambiguous or if the model is struggling with a specific technique.` : '',
+  ].filter(Boolean).join(' ');
+  const clippedCode = code
+    ? (code.length > 6000 ? `${code.slice(0, 6000)}\n... [clipped]` : code)
+    : '(no code captured — output truncated or empty)';
+  const user = [
+    `Course: ${course.id} — ${course.title} (${course.discipline}, fail #${failCount}/${maxCourseFails})`,
+    `Specification:\n${course.brief}`,
+    `Latest verifier failure (${feedback?.stage ?? 'unknown'}):\n${feedback?.detail ?? '(none)'}`,
+    `Candidate ${course.fileName}:\n\`\`\`\n${clippedCode}\n\`\`\``,
+  ].join('\n\n');
+  const headers = { 'Content-Type': 'application/json' };
+  if (process.env.GODBRAIN_GYM_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GODBRAIN_GYM_TOKEN}`;
+  }
+  const res = await fetch(`${endpoint}/chat/completions`, {
+    method: 'POST',
+    headers,
+    redirect: 'error',
+    signal: combineSignal(signal, Math.min(timeoutSec, 90) * 1000),
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      temperature: 0.2,
+      max_tokens: 768,
+      stream: false,
+      chat_template_kwargs: { enable_thinking: false },
+    }),
+  });
+  if (!res.ok) throw new Error(`Tutor HTTP ${res.status}`);
+  const body = await res.json();
+  const content = String(body?.choices?.[0]?.message?.content ?? '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .trim();
+  if (!content) throw new Error('Tutor returned empty diagnosis');
+  return content.length > 1600 ? `${content.slice(0, 1597)}...` : content;
+}
+
+export async function generateCandidate({ endpoint, model, course, feedback, previousCode, tutorAdvice = null, lessons, maxTokens, timeoutSec, temperature, signal = null }) {
   const sameTrackLessons = selectTrackLessons(lessons, course.track, 3);
   const lessonHint = sameTrackLessons.length
     ? `\nVerified passing idioms from your earlier ${course.discipline} lessons:\n` +
@@ -235,6 +303,9 @@ export async function generateCandidate({ endpoint, model, course, feedback, pre
     `Do not hardcode test inputs or call forbidden host/process/network APIs.`,
   ].join(' ');
   const userParts = [`Course: ${course.id} — ${course.title}\n\nSpecification:\n${course.brief}${lessonHint}`];
+  if (tutorAdvice) {
+    userParts.push(`Tutor diagnosis of what went wrong in prior attempts:\n${tutorAdvice}\nAddress every point above directly.`);
+  }
   if (feedback) {
     if (previousCode) {
       const clippedPrev = previousCode.length > 12288 ? `${previousCode.slice(0, 12288)}\n... [clipped]` : previousCode;
@@ -280,7 +351,7 @@ export async function clearStaleSystemsActive(workDir = DEFAULT_SYSTEMS_WORK_DIR
   const statePath = path.join(workDir, 'state.json');
   const state = await readJson(statePath, null);
   if (!state) return;
-  if (state.active || ['generating', 'evaluating'].includes(state.status)) {
+  if (state.active || ['generating', 'evaluating', 'consulting_tutor'].includes(state.status)) {
     state.active = null;
     state.status = 'idle';
     state.updatedAt = new Date().toISOString();
@@ -297,23 +368,45 @@ export async function runSystemsRound({
   track = 'all',
   courseId = null,
   maxAttempts = 4,
+  maxCourseFails = DEFAULT_MAX_COURSE_FAILS,
+  tutorEvery = DEFAULT_TUTOR_EVERY,
   maxTokens = 6144,
   timeoutSec = 180,
   signal = null,
   shouldStop = async () => null,
   generator = generateCandidate,
+  tutor = null,
 } = {}) {
   await fs.mkdir(workDir, { recursive: true });
   const releaseLock = skipLock ? () => {} : await acquireRunLock(lockDir);
   try {
   const state = await readSystemsState(workDir);
   const course = pickNextCourse(state, track, courseId);
-  if (!course) throw new Error(`No courses available for track '${track}'.`);
+  if (!course) {
+    const blockedIds = Object.entries(state.courses ?? {})
+      .filter(([, r]) => Boolean(r?.blockedAt) && !r?.masteredAt)
+      .map(([id]) => id);
+    if (blockedIds.length > 0) {
+      state.status = 'needs_review';
+      state.active = null;
+      state.lastError = `All remaining courses hit the ${maxCourseFails}-fail cap (${blockedIds.join(', ')}); inspect tutor diagnoses.`;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: null, skipped: 'all_blocked', blockedCourses: blockedIds, passed: false };
+    }
+    throw new Error(`No courses available for track '${track}'.`);
+  }
   let resolvedModel = model;
+  const resolvedTutor = tutor ?? (generator === generateCandidate ? requestSystemsTutor : null);
 
-  const rec = state.courses[course.id] ?? { attempts: 0, passed: 0, failed: 0, masteredAt: null };
+  const rec = state.courses[course.id] ?? { attempts: 0, passed: 0, failed: 0, consecutiveFailed: 0, masteredAt: null };
+  if (courseId && rec.blockedAt) {
+    rec.blockedAt = null;
+    rec.consecutiveFailed = 0;
+  }
   let previousCode = null;
   let feedback = null;
+  let tutorAdvice = rec.tutorDiagnosis ?? null;
   let passed = false;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -368,7 +461,14 @@ export async function runSystemsRound({
     }
 
     state.status = 'generating';
-    state.active = { courseId: course.id, track: course.track, title: course.title, attempt, feedback: feedback?.detail ?? '' };
+    state.active = {
+      courseId: course.id,
+      track: course.track,
+      title: course.title,
+      attempt,
+      feedback: feedback?.detail ?? '',
+      advice: tutorAdvice ?? '',
+    };
     state.updatedAt = new Date().toISOString();
     await writeJson(path.join(workDir, 'state.json'), state);
 
@@ -377,7 +477,7 @@ export async function runSystemsRound({
     let evalRes;
     try {
       const generated = await generator({
-        endpoint, model: resolvedModel, course, feedback, previousCode, lessons: state.lessons, maxTokens, timeoutSec, signal,
+        endpoint, model: resolvedModel, course, feedback, previousCode, tutorAdvice, lessons: state.lessons, maxTokens, timeoutSec, signal,
       });
       if (typeof generated === 'string') {
         code = generated;
@@ -451,6 +551,8 @@ export async function runSystemsRound({
       passed = true;
       state.stats.passed++;
       rec.passed++;
+      rec.consecutiveFailed = 0;
+      rec.blockedAt = null;
       rec.lastError = null;
       rec.masteredAt ??= new Date().toISOString();
       const hash = sha256(code);
@@ -482,12 +584,67 @@ export async function runSystemsRound({
     }
 
     state.stats.failed++;
+    rec.consecutiveFailed = (rec.consecutiveFailed ?? (rec.masteredAt ? 0 : rec.failed)) + 1;
     rec.failed++;
     rec.lastError = `[${lastSplit.split}/${lastSplit.stage}] ${lastSplit.detail}`;
-    state.courses[course.id] = rec;
     feedback = { stage: `${lastSplit.split}/${lastSplit.stage}`, detail: lastSplit.detail };
     previousCode = truncated ? null : code;
     state.active.feedback = rec.lastError;
+
+    const hitCap = !rec.masteredAt && maxCourseFails > 0 && rec.consecutiveFailed >= maxCourseFails;
+    const periodicTutor = tutorEvery > 0 && (rec.consecutiveFailed % tutorEvery === 0);
+    if ((hitCap || periodicTutor) && resolvedTutor && !signal?.aborted) {
+      state.status = 'consulting_tutor';
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      try {
+        const diagnosis = await resolvedTutor({
+          endpoint,
+          model: resolvedModel,
+          course,
+          code: truncated ? null : code,
+          feedback,
+          failCount: rec.consecutiveFailed,
+          maxCourseFails,
+          isFinalAutopsy: hitCap,
+          timeoutSec,
+          signal,
+        });
+        if (typeof diagnosis === 'string' && diagnosis.trim()) {
+          rec.tutorDiagnosis = diagnosis.trim();
+          rec.tutorAt = new Date().toISOString();
+          tutorAdvice = rec.tutorDiagnosis;
+          state.active.advice = rec.tutorDiagnosis;
+        }
+      } catch (tutorErr) {
+        if (!rec.tutorDiagnosis) {
+          rec.tutorDiagnosis = `Tutor diagnosis unavailable: ${String(tutorErr?.message || tutorErr)}`;
+          rec.tutorAt = new Date().toISOString();
+        }
+        state.active.advice = rec.tutorDiagnosis;
+      }
+    }
+
+    if (hitCap) {
+      rec.blockedAt = new Date().toISOString();
+      state.courses[course.id] = rec;
+      state.status = 'idle';
+      state.active = null;
+      state.lastError = `${course.id} hit ${maxCourseFails}-fail cap (${rec.consecutiveFailed} fails); tutor diagnosis recorded.`;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return {
+        courseId: course.id,
+        passed: false,
+        blocked: true,
+        attempt,
+        fails: rec.consecutiveFailed,
+        lastError: rec.lastError,
+        tutorDiagnosis: rec.tutorDiagnosis ?? null,
+      };
+    }
+
+    state.courses[course.id] = rec;
     state.updatedAt = new Date().toISOString();
     await writeJson(path.join(workDir, 'state.json'), state);
   }
@@ -514,6 +671,7 @@ async function main() {
       course: { type: 'string' },
       rounds: { type: 'string', default: '1' },
       'max-attempts': { type: 'string', default: '4' },
+      'max-course-fails': { type: 'string', default: String(DEFAULT_MAX_COURSE_FAILS) },
       'max-tokens': { type: 'string', default: '6144' },
       'timeout-seconds': { type: 'string', default: '180' },
       'interval-seconds': { type: 'string', default: '5' },
@@ -571,6 +729,7 @@ async function main() {
           track: values.track,
           courseId: values.course ?? null,
           maxAttempts: Number(values['max-attempts']),
+          maxCourseFails: Number(values['max-course-fails']),
           maxTokens: Number(values['max-tokens']),
           timeoutSec: Number(values['timeout-seconds']),
         });

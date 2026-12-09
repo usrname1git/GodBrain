@@ -84,7 +84,9 @@ function renderSystemsCourses(sysUni) {
     const score = `${c.attempts||0} tries · ${c.passed||0} pass · ${c.failed||0} fail · ${pct(c.passRate)}`;
     const cleanErr = c.lastError ? String(c.lastError).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\s+/g,' ').trim() : '';
     const errNote = cleanErr ? `<div class="meta fail">${esc(cleanErr.slice(0,140))}</div>` : '';
-    return `<div class="queue"><strong>${esc(c.title)}</strong><div class="meta">L${c.level} · ${esc(c.discipline)} · ${esc(c.status)} · ${score}</div>${errNote}</div>`;
+    const diagText = c.tutorDiagnosis ? String(c.tutorDiagnosis).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').trim() : '';
+    const diagNote = diagText ? `<pre class="meta" style="margin:6px 0 0;max-height:140px">${esc(diagText.slice(0,500))}</pre>` : '';
+    return `<div class="queue"><strong>${esc(c.title)}</strong><div class="meta">L${c.level} · ${esc(c.discipline)} · ${esc(c.status)} · ${score}</div>${errNote}${diagNote}</div>`;
   }).join('') || '<p class="meta">No systems courses loaded.</p>';
 }
 
@@ -165,7 +167,13 @@ function render(data) {
     : data.trainingPaused
       ? (data.trainingStopQwen ? 'paused · model stops when idle' : 'paused and saved')
       : data.status === 'systems_training'
-        ? (sysUni.active ? `systems · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})` : 'systems training')
+        ? (sysUni.active
+            ? (sysUni.status === 'consulting_tutor'
+                ? `systems · tutor diagnosing ${sysUni.active.courseId}`
+                : `systems · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`)
+            : 'systems training')
+        : data.status === 'needs_review'
+          ? `systems · ${sysUni.blockedCount || 0} course(s) hit ${sysUni.maxCourseFails || 20}-fail cap`
         : data.status === 'autoplay_off'
           ? 'course autoplay off · waiting for manual work'
           : data.status === 'ladder_complete'
@@ -193,12 +201,33 @@ function render(data) {
     ? shared.ok===1?`${shared.database}: ${shared.stored} stored lessons · ${shared.compatible} compatible with this verifier · shared across models.`
       : `Shared memory pending: ${shared.error}. Local evidence is retained.`
     : `${data.storedLessonCount||0} local lesson records; shared-memory sync has not completed.`;
-  $('phase').textContent = data.status;
+  const stripAnsi = s => String(s ?? '').replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '').trim();
+  const sysActive = sysUni.active || null;
+  const latestBlocked = (sysUni.courses || [])
+    .filter(c => c.status === 'blocked')
+    .sort((a, b) => Date.parse(b.tutorAt || b.blockedAt || 0) - Date.parse(a.tutorAt || a.blockedAt || 0))[0] || null;
+  const showSystemsLive = !data.active && (data.status === 'systems_training' || data.status === 'needs_review' || data.trainingTrack === 'systems' || activeTab === 'systems');
+  $('phase').textContent = showSystemsLive && sysUni.status && sysUni.status !== 'idle'
+    ? `${data.status} · ${sysUni.status}`
+    : data.status;
   $('active').innerHTML = data.active ? [
     ['Task',data.active.taskId],['Attempt',data.active.attempt],['Mode',data.active.objectiveMode || 'curriculum'],
-  ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('') : '<p class="meta">Between exercises.</p>';
-  $('feedback').textContent = formatFeedback(data.active?.feedback) || 'No active failure.';
-  $('advice').textContent = data.active?.advice || 'No tutor pass active.';
+  ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('')
+    : showSystemsLive && sysActive ? [
+        ['Course',sysActive.courseId],['Attempt',sysActive.attempt],['Track',sysActive.track || 'systems'],
+      ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('')
+    : showSystemsLive && latestBlocked ? [
+        ['Blocked',latestBlocked.id],['Fails',`${latestBlocked.consecutiveFailed ?? latestBlocked.failed}/${sysUni.maxCourseFails || 20}`],['Status','needs tutor review'],
+      ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('')
+    : '<p class="meta">Between exercises.</p>';
+  const liveFeedback = data.active
+    ? formatFeedback(data.active.feedback)
+    : (showSystemsLive ? stripAnsi(sysActive?.feedback || latestBlocked?.lastError || '') : '');
+  const liveAdvice = data.active
+    ? data.active.advice
+    : (showSystemsLive ? stripAnsi(sysActive?.advice || latestBlocked?.tutorDiagnosis || '') : '');
+  $('feedback').textContent = liveFeedback || 'No active failure.';
+  $('advice').textContent = liveAdvice || 'No tutor pass active.';
   $('tasks').innerHTML = bars((data.tasks||[]).map(t=>({
     label:`${t.title||humanize(t.id)} · ${t.mastery||'learning'}`,
     value:t.passRate,
@@ -234,11 +263,11 @@ function render(data) {
     return `<div class="queue"><strong>${esc(course.title)}</strong><div class="meta">${when} · ${esc(course.discipline)} · ${esc(stamp)} · ${score}</div></div>`;
   }).join('')||'<p class="meta">The first course will be generated at the next scheduler selection.</p>';
   $('systemsStatus').textContent=sysUni.active
-    ?`Live · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`
-    :`${sysUni.status||'idle'} · ${sysUni.masteredCount||0}/${sysUni.totalCourses||0} mastered`;
+    ?(sysUni.status==='consulting_tutor'?`Tutor · ${sysUni.active.courseId}`:`Live · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`)
+    :`${sysUni.status||'idle'} · ${sysUni.masteredCount||0}/${sysUni.totalCourses||0} mastered${sysUni.blockedCount?` · ${sysUni.blockedCount} blocked`:''}`;
   $('systemsMetrics').innerHTML=[
-    ['Program',sysUni.programStatus==='graduated'?'Complete':'Enrolled'],
-    ['Courses',`${sysUni.masteredCount||0}/${sysUni.totalCourses||0}`],
+    ['Program',sysUni.programStatus==='graduated'?'Complete':(sysUni.programStatus==='needs_review'?'Needs review':'Enrolled')],
+    ['Courses',`${sysUni.masteredCount||0}/${sysUni.totalCourses||0}${sysUni.blockedCount?` (${sysUni.blockedCount} blocked)`:''}`],
     ['Lessons',`${sysUni.lessonCount||0} (${sysUni.stats?.passed||0}/${sysUni.stats?.attempts||0} pass)`],
   ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${b}</strong></div>`).join('');
   renderSystemsCourses(sysUni);

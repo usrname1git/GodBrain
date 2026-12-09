@@ -303,6 +303,7 @@ Passing exercises become local gym lessons without /verify; they grant no host a
           endpoint,
           model: values.model,
           maxAttempts: Number(values['max-attempts']),
+          maxCourseFails: 20,
           maxTokens: Math.max(Number(values['max-tokens']), 6144),
           timeoutSec: Number(values['timeout-seconds']),
           signal,
@@ -324,10 +325,13 @@ Passing exercises become local gym lessons without /verify; they grant no host a
           console.log(`${new Date().toISOString()} [systems] ${res.courseId ?? '-'} ${res.backendError ? 'WAIT_MODEL' : 'ERROR'} | ${state.lastError ?? ''}`);
           return 'retry';
         }
-        state.status = isPausedSkip ? 'paused' : 'running';
-        state.lastError = isPausedSkip ? `Systems paused (${res.skipped}).` : null;
+        state.status = isPausedSkip ? 'paused' : (res.skipped === 'all_blocked' ? 'needs_review' : 'running');
+        state.lastError = isPausedSkip
+          ? `Systems paused (${res.skipped}).`
+          : (res.skipped === 'all_blocked' ? 'Systems University: remaining courses hit 20-fail cap; inspect tutor diagnoses.' : null);
         await save();
-        console.log(`${new Date().toISOString()} [systems] ${res.courseId ?? '-'} ${res.passed ? 'PASS' : (res.skipped || 'RETRY')}${res.attempt ? ` (attempt ${res.attempt})` : ''}`);
+        const tag = res.passed ? 'PASS' : (res.blocked ? `BLOCKED(${res.fails} fails, tutor diagnosed)` : (res.skipped || 'RETRY'));
+        console.log(`${new Date().toISOString()} [systems] ${res.courseId ?? '-'} ${tag}${res.attempt ? ` (attempt ${res.attempt})` : ''}`);
         return res.skipped === 'switched_track' ? 'switched' : (res.skipped ? 'skipped' : 'executed');
       },
       nextTask: async () => {

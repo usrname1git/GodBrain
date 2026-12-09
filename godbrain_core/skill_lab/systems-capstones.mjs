@@ -231,6 +231,7 @@ Write-Output "PASS:${nonce}"
     prerequisites: ['cpp-wal-codec-v1'],
     brief: [
       'Degree Capstone Exam (Carmack track) — build a header-only C++17 precalculated text-LUT fixed-point DDA raycaster & wall texture mapper compiling under MSVC `/std:c++17 /EHsc /W4 /WX`.',
+      'IMPORTANT: Define `LutTables`, `RayFrame`, and all three functions (`serialize_lut_text`, `parse_lut_text`, `render_fixed_raycast`) in the global namespace (mark free functions `inline`, do NOT wrap them inside a namespace or class).',
       'Types:',
       '- `struct LutTables { uint32_t angle_steps = 0; uint32_t tex_size = 0; std::vector<int32_t> sin_q16; std::vector<int32_t> cos_q16; std::vector<uint32_t> texels; };`',
       '- `struct RayFrame { uint32_t width = 0; uint32_t height = 0; std::vector<uint32_t> rgb; uint64_t fnv1a_checksum = 0; uint32_t hit_columns = 0; };`',

@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { SYSTEMS_COURSES, getSystemsCourse } from './systems-curriculum.mjs';
 import { checkStaticSafety, evaluateSystemsCourse } from './systems-eval.mjs';
-import { cs2ShouldSleep, extractCodeBlock, extractLessonIdiom, pickNextCourse, readSystemsState, runSystemsRound, systemsSummary } from './systems-gym.mjs';
+import { cs2ShouldSleep, DEFAULT_MAX_COURSE_FAILS, extractCodeBlock, extractLessonIdiom, pickNextCourse, readSystemsState, runSystemsRound, systemsSummary } from './systems-gym.mjs';
 import { compareBenchmarkReports, HELD_OUT_BENCHMARK_TASKS, runSystemsBenchmark } from './systems-bench.mjs';
 import { runPractice } from './gym-core.mjs';
 
@@ -259,6 +259,71 @@ test('broken candidate fails compiler/test verifier and triggers retry before re
     const next = pickNextCourse(state, 'powershell');
     assert.equal(next.id, 'ps-latency-percentiles-v1');
     assert.equal(extractCodeBlock('```rust\npub fn x() {}\n```'), 'pub fn x() {}\n');
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('maxCourseFails cap (default 20) invokes tutor diagnosis, blocks stuck course, and rotates fairly across tracks', async () => {
+  assert.equal(DEFAULT_MAX_COURSE_FAILS, 20);
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-sysgym-cap-'));
+  try {
+    const course = getSystemsCourse('ps-kv-config-parser-v1');
+    const tutorCalls = [];
+    const adviceSeen = [];
+    const res = await runSystemsRound({
+      workDir,
+      lockDir: workDir,
+      endpoint: 'http://127.0.0.1:8888/v1',
+      model: 'mock-model',
+      courseId: course.id,
+      maxAttempts: 5,
+      maxCourseFails: 3,
+      tutorEvery: 2,
+      generator: async ({ tutorAdvice }) => {
+        adviceSeen.push(tutorAdvice);
+        return 'function Parse-StrictConfig { param([string]$Text) return @{} }\n';
+      },
+      tutor: async ({ failCount, isFinalAutopsy }) => {
+        tutorCalls.push({ failCount, isFinalAutopsy });
+        return isFinalAutopsy
+          ? 'AUTOPSY: Candidate returns empty hashtable instead of parsing key=value lines.'
+          : 'HINT: Parse each line on = and throw on invalid syntax.';
+      },
+    });
+    assert.equal(res.passed, false);
+    assert.equal(res.blocked, true);
+    assert.equal(res.fails, 3);
+    assert.equal(res.attempt, 3, 'Must stop immediately on hitting maxCourseFails instead of running remaining attempts');
+    assert.deepEqual(tutorCalls, [
+      { failCount: 2, isFinalAutopsy: false },
+      { failCount: 3, isFinalAutopsy: true },
+    ]);
+    assert.equal(adviceSeen[0], null);
+    assert.equal(adviceSeen[1], null);
+    assert.match(adviceSeen[2], /HINT:/);
+    const state = await readSystemsState(workDir);
+    assert.ok(state.courses[course.id].blockedAt);
+    assert.match(state.courses[course.id].tutorDiagnosis, /AUTOPSY:/);
+    const summary = systemsSummary(state);
+    assert.equal(summary.blockedCount, 1);
+    assert.equal(summary.courses.find(c => c.id === course.id).status, 'blocked');
+    // pickNextCourse on 'powershell' track must return null (not loop on blocked course or unmastered prereqs)
+    assert.equal(pickNextCourse(state, 'powershell'), null);
+    // pickNextCourse on 'all' must rotate to another unblocked track (cpp or rust) instead of starving
+    const nextAll = pickNextCourse(state, 'all');
+    assert.ok(nextAll && nextAll.track !== 'powershell');
+    // And runSystemsRound on a fully-blocked track must stop cleanly with skipped='all_blocked'
+    const stopped = await runSystemsRound({
+      workDir,
+      lockDir: workDir,
+      endpoint: 'http://127.0.0.1:8888/v1',
+      model: 'mock-model',
+      track: 'powershell',
+      generator: async () => { throw new Error('must not generate when all remaining courses are blocked'); },
+    });
+    assert.equal(stopped.skipped, 'all_blocked');
+    assert.equal((await readSystemsState(workDir)).status, 'needs_review');
   } finally {
     await fs.rm(workDir, { recursive: true, force: true });
   }
