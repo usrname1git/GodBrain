@@ -33,10 +33,10 @@ const VCVARS_CANDIDATES = [
 ];
 
 const CPP_ALLOWED_HEADERS = new Set([
-  'algorithm', 'array', 'bitset', 'cctype', 'cerrno', 'charconv', 'cmath', 'cstddef',
+  'algorithm', 'array', 'atomic', 'bitset', 'cctype', 'cerrno', 'charconv', 'cmath', 'cstddef',
   'cstdint', 'cstring', 'functional', 'iomanip', 'iterator', 'limits', 'list', 'map', 'memory',
-  'numeric', 'optional', 'queue', 'set', 'sstream', 'stack', 'stdexcept', 'string',
-  'string_view', 'tuple', 'type_traits', 'unordered_map', 'unordered_set', 'utility', 'variant', 'vector',
+  'new', 'numeric', 'optional', 'queue', 'set', 'sstream', 'stack', 'stdexcept', 'string',
+  'string_view', 'thread', 'tuple', 'type_traits', 'unordered_map', 'unordered_set', 'utility', 'variant', 'vector',
 ]);
 
 async function firstExisting(candidates) {
@@ -137,10 +137,35 @@ function clipOutput(text, max = 1600) {
   return s.length > max ? `${s.slice(0, max)}...` : s;
 }
 
-function sanitizedChildEnv(dir, includeToolchain = false) {
+let cachedAsanBinDir;
+async function resolveAsanBinDir(vcvarsPath) {
+  if (cachedAsanBinDir !== undefined) return cachedAsanBinDir;
+  try {
+    // vcvars64.bat lives at <VS>\VC\Auxiliary\Build\vcvars64.bat; MSVC tools at <VS>\VC\Tools\MSVC\<ver>\bin\Hostx64\x64
+    const vcDir = path.resolve(path.dirname(vcvarsPath), '..', '..');
+    const msvcRoot = path.join(vcDir, 'Tools', 'MSVC');
+    const versions = (await fs.readdir(msvcRoot)).sort().reverse();
+    for (const ver of versions) {
+      const binDir = path.join(msvcRoot, ver, 'bin', 'Hostx64', 'x64');
+      try {
+        await fs.access(path.join(binDir, 'clang_rt.asan_dynamic-x86_64.dll'));
+        cachedAsanBinDir = binDir;
+        return binDir;
+      } catch {}
+    }
+  } catch {}
+  cachedAsanBinDir = null;
+  return null;
+}
+
+function sanitizedChildEnv(dir, includeToolchain = false, extraPathDir = null) {
   const env = {};
   for (const key of ['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'ComSpec', 'WINDIR', 'windir', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PATHEXT']) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  if (extraPathDir) {
+    const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
+    env[pathKey] = env[pathKey] ? `${extraPathDir};${env[pathKey]}` : extraPathDir;
   }
   env.NO_COLOR = '1';
   env.TEMP = dir;
@@ -154,11 +179,11 @@ function sanitizedChildEnv(dir, includeToolchain = false) {
   return env;
 }
 
-async function runBounded(exe, args, cwd, timeoutMs = 20000, includeToolchain = false) {
+async function runBounded(exe, args, cwd, timeoutMs = 20000, includeToolchain = false, extraPathDir = null) {
   try {
     const { stdout, stderr } = await execute(exe, args, {
       cwd,
-      env: sanitizedChildEnv(cwd, includeToolchain),
+      env: sanitizedChildEnv(cwd, includeToolchain, extraPathDir),
       timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 512 * 1024,
@@ -235,8 +260,18 @@ async function evalCpp(course, code, seed, nonce, dir) {
   await fs.writeFile(solPath, code, 'utf8');
   await fs.writeFile(mainPath, course.harness(seed, nonce), 'utf8');
 
+  const asanBinDir = course.asan ? await resolveAsanBinDir(vcvars) : null;
+  if (course.asan && !asanBinDir) {
+    return {
+      passed: false,
+      stage: 'infra',
+      infraError: true,
+      detail: 'MSVC AddressSanitizer runtime (clang_rt.asan_dynamic-x86_64.dll) not found',
+    };
+  }
+  const asanFlags = course.asan ? '/Zi /fsanitize=address ' : '';
   const buildBat = path.join(dir, 'build.cmd');
-  const batBody = `@echo off\r\ncall "${vcvars}" >nul\r\ncd /d "${dir}"\r\ncl /nologo /std:c++17 /EHsc /W4 /WX /Fe:"${outExe}" "${mainPath}"\r\n`;
+  const batBody = `@echo off\r\ncall "${vcvars}" >nul\r\ncd /d "${dir}"\r\ncl /nologo /std:c++17 /EHsc /W4 /WX ${asanFlags}/Fe:"${outExe}" "${mainPath}"\r\n`;
   await fs.writeFile(buildBat, batBody, 'utf8');
   const compiled = await runBounded('cmd.exe', ['/d', '/c', buildBat], dir, 60000);
   if (!compiled.ok) {
@@ -247,7 +282,7 @@ async function evalCpp(course, code, seed, nonce, dir) {
     };
   }
 
-  const ran = await runBounded(outExe, [], dir, 10000);
+  const ran = await runBounded(outExe, [], dir, 15000, false, asanBinDir);
   const passed = ran.ok && hasExactPassLine(ran.stdout, nonce);
   return {
     passed,

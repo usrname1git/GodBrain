@@ -71,15 +71,20 @@ function renderSystemsCourses(sysUni) {
     all: all.length,
     powershell: all.filter(c => c.track === 'powershell').length,
     cpp: all.filter(c => c.track === 'cpp').length,
+    'cpp-specialist': all.filter(c => c.specialist).length,
     rust: all.filter(c => c.track === 'rust').length,
   };
   for (const btn of document.querySelectorAll('#systemsTrackFilters [data-systems-track]')) {
     const key = btn.dataset.systemsTrack;
-    const label = { all: 'All tracks', powershell: 'PowerShell 7', cpp: 'C++17 /W4 /WX', rust: 'Rust 2021' }[key] || key;
+    const label = { all: 'All tracks', powershell: 'PowerShell 7', cpp: 'C++17 /W4 /WX', 'cpp-specialist': 'C++ Specialist (ASan)', rust: 'Rust 2021' }[key] || key;
     btn.textContent = `${label} (${counts[key] ?? 0})`;
     btn.classList.toggle('is-active', key === systemsTrackFilter);
   }
-  const filtered = systemsTrackFilter === 'all' ? all : all.filter(c => c.track === systemsTrackFilter);
+  const filtered = systemsTrackFilter === 'all'
+    ? all
+    : systemsTrackFilter === 'cpp-specialist'
+      ? all.filter(c => c.specialist)
+      : all.filter(c => c.track === systemsTrackFilter);
   $('systemsCourses').innerHTML = filtered.map(c => {
     const score = `${c.attempts||0} tries · ${c.passed||0} pass · ${c.failed||0} fail · ${pct(c.passRate)}`;
     const cleanErr = c.lastError ? String(c.lastError).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\s+/g,' ').trim() : '';

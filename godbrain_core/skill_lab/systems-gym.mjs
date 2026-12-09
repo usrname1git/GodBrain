@@ -55,6 +55,8 @@ export function systemsSummary(state) {
       track: c.track,
       discipline: c.discipline,
       level: c.level,
+      specialist: Boolean(c.specialist),
+      asan: Boolean(c.asan),
       title: c.title,
       fileName: c.fileName,
       prerequisites: c.prerequisites,

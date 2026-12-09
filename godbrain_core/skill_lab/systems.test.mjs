@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,15 +9,18 @@ import { checkStaticSafety, evaluateSystemsCourse } from './systems-eval.mjs';
 import { cs2ShouldSleep, DEFAULT_MAX_COURSE_FAILS, extractCodeBlock, extractLessonIdiom, pickNextCourse, readSystemsState, runSystemsRound, systemsSummary } from './systems-gym.mjs';
 import { compareBenchmarkReports, HELD_OUT_BENCHMARK_TASKS, runSystemsBenchmark } from './systems-bench.mjs';
 import { runPractice } from './gym-core.mjs';
+import { parseClangTidyDiagnostics, parseMsvcDiagnostics, renderAuditMarkdown } from './cpp-audit.mjs';
+import { exportSpecialistDataset } from './export-training-data.mjs';
 
-test('systems curriculum has 39 unique courses across PowerShell, C++17, and Rust (12 + L13 capstone each)', () => {
-  assert.equal(SYSTEMS_COURSES.length, 39);
+test('systems curriculum has 47 unique courses (39 core L1-L13 + 8 L14 C++ Specialist ASan)', () => {
+  assert.equal(SYSTEMS_COURSES.length, 47);
   const ids = new Set(SYSTEMS_COURSES.map(c => c.id));
-  assert.equal(ids.size, 39);
+  assert.equal(ids.size, 47);
   assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'powershell').length, 13);
-  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'cpp').length, 13);
+  assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'cpp').length, 21);
   assert.equal(SYSTEMS_COURSES.filter(c => c.track === 'rust').length, 13);
   assert.equal(SYSTEMS_COURSES.filter(c => c.capstone).length, 3);
+  assert.equal(SYSTEMS_COURSES.filter(c => c.specialist && c.asan).length, 8);
   for (const c of SYSTEMS_COURSES) {
     for (const p of c.prerequisites) {
       assert.ok(ids.has(p), `Missing prerequisite ${p} for ${c.id}`);
@@ -46,7 +50,7 @@ test('nonce verifier rejects hardcoded PASS:1 spoofing and top-level PowerShell 
   assert.equal(spoof.passed, false);
 });
 
-test('all 39 curriculum + 6 held-out benchmark reference solutions pass real practice + transfer native verifiers', async () => {
+test('all 47 curriculum (incl. 8 ASan C++ specialist) + 6 held-out benchmark reference solutions pass native verifiers', async () => {
   const queue = [...SYSTEMS_COURSES, ...HELD_OUT_BENCHMARK_TASKS];
   const concurrency = process.env.CI ? 1 : 4;
   const workers = Array.from({ length: concurrency }, async () => {
@@ -395,23 +399,13 @@ test('abort-run.json immediately aborts an in-flight alternate-track run without
 test('systemsSummary reports needs_review when blocked prerequisites stall all tracks, and abort during tutor does not poison tutorDiagnosis', async () => {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-sys-tutor-abort-'));
   try {
-    // Blocking the 3 root courses halts all downstream prerequisites -> programStatus must be needs_review.
-    const stalledState = {
-      courses: {
-        'ps-kv-config-parser-v1': { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' },
-        'cpp-ini-parser-v1': { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' },
-        'rust-semver-matcher-v1': { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' },
-      },
-      lessons: [],
-      stats: { attempts: 60, passed: 0, failed: 60 },
-    };
+    const stalledState = { courses: {}, lessons: [], stats: { attempts: 60, passed: 0, failed: 60 } };
     const rootIds = SYSTEMS_COURSES.filter(c => c.prerequisites.length === 0).map(c => c.id);
     for (const id of rootIds) {
       stalledState.courses[id] = { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' };
     }
     assert.equal(systemsSummary(stalledState).programStatus, 'needs_review');
 
-    // Aborting while consulting_tutor on hitCap must not persist abort text as tutorDiagnosis or mark blockedAt.
     const controller = new AbortController();
     const course = getSystemsCourse('ps-kv-config-parser-v1');
     const abortedRes = await runSystemsRound({
@@ -434,6 +428,73 @@ test('systemsSummary reports needs_review when blocked prerequisites stall all t
     const saved = await readSystemsState(workDir);
     assert.equal(saved.courses[course.id].blockedAt ?? null, null);
     assert.equal(saved.courses[course.id].tutorDiagnosis ?? null, null);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Layer 1 cpp-audit parsers filter to repo root and deduplicate MSVC/clang-tidy findings', () => {
+  const fakeRoot = 'C:\\Repo\\GodBrain';
+  const msvcOut = [
+    'C:\\Repo\\GodBrain\\godbrain_core\\cpp_kernel\\local_tools.cpp(412): warning C6387: handle could be 0',
+    'C:\\Repo\\GodBrain\\godbrain_core\\cpp_kernel\\local_tools.cpp(412): warning C6387: handle could be 0',
+    'C:\\Program Files\\Windows Kits\\10\\Include\\um\\winbase.h(99): warning C28251: external SDK noise',
+  ].join('\r\n');
+  const msvcFindings = parseMsvcDiagnostics(msvcOut, fakeRoot);
+  assert.equal(msvcFindings.length, 1);
+  assert.equal(msvcFindings[0].file, 'godbrain_core/cpp_kernel/local_tools.cpp');
+  assert.equal(msvcFindings[0].code, 'C6387');
+
+  const tidyOut = 'C:\\Repo\\GodBrain\\godbrain_core\\cpp_kernel\\priv_exec.h:88:12: warning: integer overflow [bugprone-narrowing-conversions]\n';
+  const tidyFindings = parseClangTidyDiagnostics(tidyOut, fakeRoot);
+  assert.equal(tidyFindings.length, 1);
+  assert.equal(tidyFindings[0].code, 'bugprone-narrowing-conversions');
+
+  const md = renderAuditMarkdown({
+    generatedAt: '2026-12-09T04:00:00Z',
+    msvcAnalyze: { filesChecked: ['local_tools.cpp'], findings: msvcFindings },
+    asanTests: { results: [{ test: 'local_path_test.cpp', stage: 'passed', passed: true, detail: 'PASS' }] },
+    clangTidy: { findings: tidyFindings },
+    localTriage: [],
+  });
+  assert.match(md, /C6387/);
+  assert.match(md, /bugprone-narrowing-conversions/);
+});
+
+test('Layer 3 exportSpecialistDataset verifies SHA-256 hashes and rejects tampered lesson files', async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-ds-exp-'));
+  const outDir = path.join(workDir, 'out');
+  try {
+    const c = getSystemsCourse('cpp-spec-raii-handle-guard-v1');
+    const c2 = getSystemsCourse('cpp-spec-path-jail-toctou-v1');
+    const goodArt = path.join(workDir, 'good.hpp');
+    const badArt = path.join(workDir, 'tampered.hpp');
+    await fs.writeFile(goodArt, c.reference, 'utf8');
+    await fs.writeFile(badArt, '// tampered contents', 'utf8');
+    const goodHash = createHash('sha256').update(c.reference, 'utf8').digest('hex');
+    await fs.writeFile(path.join(workDir, 'state.json'), JSON.stringify({
+      version: 1,
+      courses: { [c.id]: { attempts: 3, passed: 1, failed: 2, lastError: '[practice/compile] warning C4100' } },
+      lessons: [
+        { courseId: c.id, track: 'cpp', sourceHash: goodHash, artifact: goodArt },
+        { courseId: c2.id, track: 'cpp', sourceHash: '0'.repeat(64), artifact: badArt },
+      ],
+    }), 'utf8');
+    const manifest = await exportSpecialistDataset({
+      systemsWorkDir: workDir,
+      outDir,
+      track: 'cpp',
+      includeReferences: true,
+    });
+    assert.equal(manifest.byTrack.cpp, 21);
+    assert.equal(manifest.bySource.verified_lesson, 1);
+    assert.equal(manifest.hashMismatches, 1);
+    assert.ok(manifest.dpoCount >= 1);
+    const sftLines = (await fs.readFile(manifest.files.sft.path, 'utf8')).trim().split('\n');
+    assert.equal(sftLines.length, 21);
+    const first = JSON.parse(sftLines[0]);
+    assert.equal(first.messages.length, 3);
+    assert.equal(first.messages[2].role, 'assistant');
   } finally {
     await fs.rm(workDir, { recursive: true, force: true });
   }
