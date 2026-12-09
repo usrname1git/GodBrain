@@ -487,6 +487,30 @@ test('dashboard is loopback-only, reports state, accepts same-origin objectives 
   assert.equal(autoplayBody.autoplay, false);
   assert.equal(autoplayBody.paused, true);
   assert.equal((await (await fetch(`${dashboard.origin}/api/snapshot`)).json()).trainingAutoplay, false);
+  const badTrack = await fetch(`${dashboard.origin}/api/training`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: dashboard.origin },
+    body: JSON.stringify({ activeTrack: 'bogus' }),
+  });
+  assert.equal(badTrack.status, 400);
+  const systemsOn = await fetch(`${dashboard.origin}/api/training`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: dashboard.origin },
+    body: JSON.stringify({ paused: false, activeTrack: 'systems' }),
+  });
+  assert.equal(systemsOn.status, 200);
+  const systemsBody = await systemsOn.json();
+  assert.equal(systemsBody.paused, false);
+  assert.equal(systemsBody.activeTrack, 'systems');
+  assert.equal((await (await fetch(`${dashboard.origin}/api/snapshot`)).json()).trainingTrack, 'systems');
+  const abortRes = await fetch(`${dashboard.origin}/api/training`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: dashboard.origin },
+    body: JSON.stringify({ paused: true, abortNow: true }),
+  });
+  assert.equal(abortRes.status, 200);
+  const abortBody = await abortRes.json();
+  assert.equal(abortBody.paused, true);
+  assert.equal(abortBody.aborted, true);
+  assert.equal(abortBody.reason, 'operator_dashboard_abort_now');
+  assert.ok(JSON.parse(await fs.readFile(path.join(workDir, 'abort-run.json'), 'utf8')).requestedAt);
   assert.equal((await fetch(`${dashboard.origin}/artifacts/../../state.json/practice/desktop.png`)).status, 404);
 });
 

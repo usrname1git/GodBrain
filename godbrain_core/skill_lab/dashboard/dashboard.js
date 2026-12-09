@@ -8,6 +8,9 @@ const previewActions = (preview,title,label='OPEN SAVED WEBSITE') => preview?.ur
   ? `<div class="preview-actions"><button data-preview="${esc(preview.url)}" data-title="${esc(title)}">${esc(label)}</button><a class="preview-tab" href="${esc(preview.url)}" target="_blank" rel="noopener">OPEN IN NEW TAB</a></div>`
   : preview?.error ? `<p class="fail">${esc(preview.error)}</p>` : '';
 let contractsLoaded = false;
+let activeTab = 'all';
+let systemsTrackFilter = 'all';
+let lastState = null;
 const coachFeatures = [
   ['catalog','Catalog'],['search-filter-sort','Search / filter / sort'],['contact-form','Contact form'],
   ['registration','Registration'],['account-settings','Account settings'],['workflow','Workflow'],
@@ -62,40 +65,127 @@ function bars(rows, bad = false) {
   return rows.map(row => `<div class="bar-row ${bad ? 'bad' : ''}"><span>${esc(row.label)}</span><div class="bar"><i style="width:${Math.max(2,row.value/max*100)}%"></i></div><strong>${esc(row.display ?? row.value)}</strong></div>`).join('');
 }
 
+function renderSystemsCourses(sysUni) {
+  const all = sysUni.courses || [];
+  const counts = {
+    all: all.length,
+    powershell: all.filter(c => c.track === 'powershell').length,
+    cpp: all.filter(c => c.track === 'cpp').length,
+    rust: all.filter(c => c.track === 'rust').length,
+  };
+  for (const btn of document.querySelectorAll('#systemsTrackFilters [data-systems-track]')) {
+    const key = btn.dataset.systemsTrack;
+    const label = { all: 'All tracks', powershell: 'PowerShell 7', cpp: 'C++17 /W4 /WX', rust: 'Rust 2021' }[key] || key;
+    btn.textContent = `${label} (${counts[key] ?? 0})`;
+    btn.classList.toggle('is-active', key === systemsTrackFilter);
+  }
+  const filtered = systemsTrackFilter === 'all' ? all : all.filter(c => c.track === systemsTrackFilter);
+  $('systemsCourses').innerHTML = filtered.map(c => {
+    const score = `${c.attempts||0} tries · ${c.passed||0} pass · ${c.failed||0} fail · ${pct(c.passRate)}`;
+    const cleanErr = c.lastError ? String(c.lastError).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\s+/g,' ').trim() : '';
+    const errNote = cleanErr ? `<div class="meta fail">${esc(cleanErr.slice(0,140))}</div>` : '';
+    const diagText = c.tutorDiagnosis ? String(c.tutorDiagnosis).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').trim() : '';
+    const diagNote = diagText ? `<pre class="meta" style="margin:6px 0 0;max-height:140px">${esc(diagText.slice(0,500))}</pre>` : '';
+    return `<div class="queue"><strong>${esc(c.title)}</strong><div class="meta">L${c.level} · ${esc(c.discipline)} · ${esc(c.status)} · ${score}</div>${errNote}${diagNote}</div>`;
+  }).join('') || '<p class="meta">No systems courses loaded.</p>';
+}
+
 function examinerStale(course) {
   return (course.recentAttempts || 0) >= 8 && (course.recentPassRate || 0) < 1;
 }
 
+function syncTrainingControls(data) {
+  if (!data) return;
+  const activeTrack = data.trainingTrack === 'systems' ? 'systems' : 'frontend';
+  const tabTrack = activeTab === 'systems' ? 'systems' : 'frontend';
+  const live = ['generating','evaluating','learning','consulting_tutor','systems_training'].includes(data.status);
+  const armed = Boolean(data.trainingPaused && live);
+  const switchingToFrontend = !data.trainingPaused && data.status === 'systems_training' && activeTrack === 'frontend';
+  const switchingToSystems = !data.trainingPaused && ['generating','evaluating','learning','consulting_tutor'].includes(data.status) && activeTrack === 'systems';
+  const toggleBtn = $('trainingToggle');
+  if (armed) {
+    toggleBtn.textContent = 'PAUSE ARMED — WAIT';
+    toggleBtn.dataset.action = 'armed';
+    toggleBtn.dataset.targetTrack = activeTrack;
+  } else if (switchingToFrontend) {
+    toggleBtn.textContent = 'SWITCHING TO FRONTEND — WAIT';
+    toggleBtn.dataset.action = 'armed';
+    toggleBtn.dataset.targetTrack = 'frontend';
+  } else if (switchingToSystems) {
+    toggleBtn.textContent = 'SWITCHING TO SYSTEMS — WAIT';
+    toggleBtn.dataset.action = 'armed';
+    toggleBtn.dataset.targetTrack = 'systems';
+  } else if (tabTrack === 'systems') {
+    if (!data.trainingPaused && activeTrack === 'systems') {
+      toggleBtn.textContent = 'PAUSE & SAVE SYSTEMS';
+      toggleBtn.dataset.action = 'pause';
+      toggleBtn.dataset.targetTrack = 'systems';
+    } else if (!data.trainingPaused) {
+      toggleBtn.textContent = 'SWITCH TO SYSTEMS';
+      toggleBtn.dataset.action = 'start';
+      toggleBtn.dataset.targetTrack = 'systems';
+    } else {
+      toggleBtn.textContent = 'START SYSTEMS TRAINING';
+      toggleBtn.dataset.action = 'start';
+      toggleBtn.dataset.targetTrack = 'systems';
+    }
+  } else {
+    if (!data.trainingPaused && activeTrack === 'systems') {
+      toggleBtn.textContent = 'SWITCH TO FRONTEND';
+      toggleBtn.dataset.action = 'start';
+      toggleBtn.dataset.targetTrack = 'frontend';
+    } else if (data.trainingPaused) {
+      toggleBtn.textContent = activeTab === 'university' ? 'START FRONTEND TRAINING' : 'RESUME SAVED WORK';
+      toggleBtn.dataset.action = 'start';
+      toggleBtn.dataset.targetTrack = 'frontend';
+    } else {
+      toggleBtn.textContent = activeTab === 'university' ? 'PAUSE & SAVE FRONTEND' : 'PAUSE & SAVE WORK';
+      toggleBtn.dataset.action = 'pause';
+      toggleBtn.dataset.targetTrack = 'frontend';
+    }
+  }
+  toggleBtn.dataset.paused = String(Boolean(data.trainingPaused));
+  toggleBtn.dataset.armed = String(armed || switchingToFrontend || switchingToSystems);
+  const abortBtn = $('trainingAbortNow');
+  if (abortBtn) abortBtn.hidden = !live;
+  const stopBtn = $('trainingStopQwen');
+  stopBtn.hidden = Boolean(data.trainingPaused && data.trainingStopQwen);
+  stopBtn.textContent = data.trainingPaused ? 'STOP MODEL (WHEN IDLE)' : 'PAUSE, SAVE & STOP MODEL';
+  const autoplayOn = data.trainingAutoplay !== false;
+  $('autoplayToggle').textContent = autoplayOn ? 'COURSE AUTOPLAY ON' : 'COURSE AUTOPLAY OFF';
+  $('autoplayToggle').classList.toggle('is-off', !autoplayOn);
+  $('autoplayToggle').dataset.on = String(autoplayOn);
+}
+
 function render(data) {
+  lastState = data;
   const university=data.university||{};
+  const sysUni=data.systemsUniversity||{};
   const staleCourses=(university.courses||[]).filter(examinerStale);
-  const live=['generating','evaluating','learning','consulting_tutor'].includes(data.status);
+  const live=['generating','evaluating','learning','consulting_tutor','systems_training'].includes(data.status);
   const armed=Boolean(data.trainingPaused && live);
   $('status').textContent = armed
-    ? (data.trainingStopQwen ? 'pause armed · Qwen stops after this generate' : 'pause armed · finishing this generate')
+    ? (data.trainingStopQwen ? 'pause armed · model stops after this generate' : 'pause armed · finishing this generate')
     : data.trainingPaused
-      ? (data.trainingStopQwen ? 'paused · Qwen stops when idle' : 'paused and saved')
-      : data.status === 'autoplay_off'
-        ? 'course autoplay off · waiting for manual work'
-        : data.status === 'ladder_complete'
-          ? (staleCourses.length
-              ? `idle · ${staleCourses.length} courses under 100%`
-              : 'ladder complete · all sampled courses 100%')
-          : data.status;
+      ? (data.trainingStopQwen ? 'paused · model stops when idle' : 'paused and saved')
+      : data.status === 'systems_training'
+        ? (sysUni.active
+            ? (sysUni.status === 'consulting_tutor'
+                ? `systems · tutor diagnosing ${sysUni.active.courseId}`
+                : `systems · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`)
+            : 'systems training')
+        : data.status === 'needs_review'
+          ? `systems · ${sysUni.blockedCount || 0} course(s) hit ${sysUni.maxCourseFails || 20}-fail cap`
+        : data.status === 'autoplay_off'
+          ? 'course autoplay off · waiting for manual work'
+          : data.status === 'ladder_complete'
+            ? (staleCourses.length
+                ? `idle · ${staleCourses.length} courses under 100%`
+                : 'ladder complete · all sampled courses 100%')
+            : data.status;
   $('updated').textContent = data.updatedAt ? new Date(data.updatedAt).toLocaleTimeString() : '';
   $('liveDot').style.background = !data.trainingPaused && live ? 'var(--green)' : 'var(--amber)';
-  $('trainingToggle').textContent = armed
-    ? 'PAUSE ARMED — WAIT'
-    : data.trainingPaused ? 'RESUME SAVED WORK' : 'PAUSE & SAVE WORK';
-  $('trainingToggle').dataset.paused=String(Boolean(data.trainingPaused));
-  $('trainingToggle').dataset.armed=String(armed);
-  const stopBtn=$('trainingStopQwen');
-  stopBtn.hidden=Boolean(data.trainingPaused && data.trainingStopQwen);
-  stopBtn.textContent=data.trainingPaused?'STOP QWEN (WHEN IDLE)':'PAUSE, SAVE & STOP QWEN';
-  const autoplayOn=data.trainingAutoplay!==false;
-  $('autoplayToggle').textContent=autoplayOn?'COURSE AUTOPLAY ON':'COURSE AUTOPLAY OFF';
-  $('autoplayToggle').classList.toggle('is-off',!autoplayOn);
-  $('autoplayToggle').dataset.on=String(autoplayOn);
+  syncTrainingControls(data);
   const lifetime = data.lifetime || {};
   const session = data.session || {};
   $('metrics').innerHTML = [
@@ -113,12 +203,33 @@ function render(data) {
     ? shared.ok===1?`${shared.database}: ${shared.stored} stored lessons · ${shared.compatible} compatible with this verifier · shared across models.`
       : `Shared memory pending: ${shared.error}. Local evidence is retained.`
     : `${data.storedLessonCount||0} local lesson records; shared-memory sync has not completed.`;
-  $('phase').textContent = data.status;
+  const stripAnsi = s => String(s ?? '').replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '').trim();
+  const sysActive = sysUni.active || null;
+  const latestBlocked = (sysUni.courses || [])
+    .filter(c => c.status === 'blocked')
+    .sort((a, b) => Date.parse(b.tutorAt || b.blockedAt || 0) - Date.parse(a.tutorAt || a.blockedAt || 0))[0] || null;
+  const showSystemsLive = !data.active && (data.status === 'systems_training' || data.status === 'needs_review' || data.trainingTrack === 'systems' || activeTab === 'systems');
+  $('phase').textContent = showSystemsLive && sysUni.status && sysUni.status !== 'idle'
+    ? `${data.status} · ${sysUni.status}`
+    : data.status;
   $('active').innerHTML = data.active ? [
     ['Task',data.active.taskId],['Attempt',data.active.attempt],['Mode',data.active.objectiveMode || 'curriculum'],
-  ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('') : '<p class="meta">Between exercises.</p>';
-  $('feedback').textContent = formatFeedback(data.active?.feedback) || 'No active failure.';
-  $('advice').textContent = data.active?.advice || 'No tutor pass active.';
+  ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('')
+    : showSystemsLive && sysActive ? [
+        ['Course',sysActive.courseId],['Attempt',sysActive.attempt],['Track',sysActive.track || 'systems'],
+      ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('')
+    : showSystemsLive && latestBlocked ? [
+        ['Blocked',latestBlocked.id],['Fails',`${latestBlocked.consecutiveFailed ?? latestBlocked.failed}/${sysUni.maxCourseFails || 20}`],['Status','needs tutor review'],
+      ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${esc(b)}</strong></div>`).join('')
+    : '<p class="meta">Between exercises.</p>';
+  const liveFeedback = data.active
+    ? formatFeedback(data.active.feedback)
+    : (showSystemsLive ? stripAnsi(sysActive?.feedback || latestBlocked?.lastError || '') : '');
+  const liveAdvice = data.active
+    ? data.active.advice
+    : (showSystemsLive ? stripAnsi(sysActive?.advice || latestBlocked?.tutorDiagnosis || '') : '');
+  $('feedback').textContent = liveFeedback || 'No active failure.';
+  $('advice').textContent = liveAdvice || 'No tutor pass active.';
   $('tasks').innerHTML = bars((data.tasks||[]).map(t=>({
     label:`${t.title||humanize(t.id)} · ${t.mastery||'learning'}`,
     value:t.passRate,
@@ -153,20 +264,15 @@ function render(data) {
     const when=course.cycle&&course.stage?`C${course.cycle} S${course.stage}`:`Level ${course.level}`;
     return `<div class="queue"><strong>${esc(course.title)}</strong><div class="meta">${when} · ${esc(course.discipline)} · ${esc(stamp)} · ${score}</div></div>`;
   }).join('')||'<p class="meta">The first course will be generated at the next scheduler selection.</p>';
-  const sysUni=data.systemsUniversity||{};
   $('systemsStatus').textContent=sysUni.active
-    ?`Live · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`
-    :`${sysUni.status||'idle'} · ${sysUni.masteredCount||0}/${sysUni.totalCourses||0} mastered`;
+    ?(sysUni.status==='consulting_tutor'?`Tutor · ${sysUni.active.courseId}`:`Live · ${sysUni.active.courseId} (attempt ${sysUni.active.attempt})`)
+    :`${sysUni.status||'idle'} · ${sysUni.masteredCount||0}/${sysUni.totalCourses||0} mastered${sysUni.blockedCount?` · ${sysUni.blockedCount} blocked`:''}`;
   $('systemsMetrics').innerHTML=[
-    ['Program',sysUni.programStatus==='graduated'?'Complete':'Enrolled'],
-    ['Courses',`${sysUni.masteredCount||0}/${sysUni.totalCourses||0}`],
+    ['Program',sysUni.programStatus==='graduated'?'Complete':(sysUni.programStatus==='needs_review'?'Needs review':'Enrolled')],
+    ['Courses',`${sysUni.masteredCount||0}/${sysUni.totalCourses||0}${sysUni.blockedCount?` (${sysUni.blockedCount} blocked)`:''}`],
     ['Lessons',`${sysUni.lessonCount||0} (${sysUni.stats?.passed||0}/${sysUni.stats?.attempts||0} pass)`],
   ].map(([a,b])=>`<div class="pill"><small class="meta">${a}</small><strong>${b}</strong></div>`).join('');
-  $('systemsCourses').innerHTML=(sysUni.courses||[]).map(c=>{
-    const score=`${c.attempts||0} tries · ${c.passed||0} pass · ${c.failed||0} fail · ${pct(c.passRate)}`;
-    const errNote=c.lastError?`<div class="meta fail">${esc(c.lastError.slice(0,140))}</div>`:'';
-    return `<div class="queue"><strong>${esc(c.title)}</strong><div class="meta">L${c.level} · ${esc(c.discipline)} · ${esc(c.status)} · ${score}</div>${errNote}</div>`;
-  }).join('')||'<p class="meta">No systems courses loaded.</p>';
+  renderSystemsCourses(sysUni);
   const objectiveById=new Map((data.objectives||[]).map(objective=>[objective.id,objective]));
   const campaignCard=c=>{
     const caps=c.capabilities||[];
@@ -248,6 +354,7 @@ async function refresh() {
   } catch(error) {
     $('status').textContent='Dashboard error';
     $('updated').textContent=error.message;
+    $('liveDot').style.background='var(--red)';
   }
 }
 
@@ -263,15 +370,29 @@ $('trainingToggle').addEventListener('click',async()=>{
   const button=$('trainingToggle');
   if(button.disabled)return;
   if(button.dataset.armed==='true'){
-    $('updated').textContent='Pause is armed. Wait until this generate finishes.';
+    $('updated').textContent='Transition armed. Wait until this generate finishes.';
     return;
   }
   button.disabled=true;
-  const paused=button.dataset.paused!=='true';
+  const paused=button.dataset.action!=='start';
+  const activeTrack=button.dataset.targetTrack||(activeTab==='systems'?'systems':'frontend');
   try{
-    await postTraining({paused,stopQwen:false});
+    await postTraining({paused,stopQwen:false,activeTrack});
   }catch(error){
     $('updated').textContent=`Control failed: ${error.message}`;
+  }finally{
+    button.disabled=false;
+  }
+});
+$('trainingAbortNow')?.addEventListener('click',async()=>{
+  const button=$('trainingAbortNow');
+  if(button.disabled)return;
+  button.disabled=true;
+  $('updated').textContent='Aborting active run...';
+  try{
+    await postTraining({paused:true,stopQwen:false,abortNow:true});
+  }catch(error){
+    $('updated').textContent=`Stop failed: ${error.message}`;
   }finally{
     button.disabled=false;
   }
@@ -416,6 +537,7 @@ const labTabs=[...document.querySelectorAll('#labNav [data-tab]')];
 const labPanels=[...document.querySelectorAll('[data-tab-panel]')];
 function setActiveTab(name,updateHash=true){
   const valid=labTabs.some(t=>t.dataset.tab===name)?name:'all';
+  activeTab=valid;
   for(const tab of labTabs){
     const active=tab.dataset.tab===valid;
     tab.classList.toggle('is-active',active);
@@ -424,10 +546,17 @@ function setActiveTab(name,updateHash=true){
   for(const panel of labPanels){
     panel.hidden=valid!=='all'&&panel.dataset.tabPanel!==valid;
   }
+  if(lastState) syncTrainingControls(lastState);
   if(updateHash&&location.hash!==`#${valid}`) history.replaceState(null,'',`#${valid}`);
 }
 for(const tab of labTabs){
   tab.addEventListener('click',()=>setActiveTab(tab.dataset.tab,true));
+}
+for(const btn of document.querySelectorAll('#systemsTrackFilters [data-systems-track]')){
+  btn.addEventListener('click',()=>{
+    systemsTrackFilter=btn.dataset.systemsTrack||'all';
+    if(lastState) renderSystemsCourses(lastState.systemsUniversity||{});
+  });
 }
 window.addEventListener('hashchange',()=>setActiveTab(location.hash.slice(1)||'all',false));
 setActiveTab(location.hash.slice(1)||'all',false);

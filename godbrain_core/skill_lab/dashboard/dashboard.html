@@ -3,19 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GodBrain Frontend Gym</title>
+  <title>GodBrain Creation Lab</title>
   <link rel="stylesheet" href="/dashboard.css">
 </head>
 <body>
   <header>
     <div>
-      <p class="eyebrow">GODBRAIN / AUTONOMOUS FRONTEND GYM</p>
+      <p class="eyebrow">GODBRAIN / AUTONOMOUS ENGINEERING &amp; FRONTEND GYM</p>
       <h1>Creation Lab</h1>
-      <p class="sub">Watch Qwen practice, repair, transfer, and retain browser-qualified interfaces.</p>
+      <p class="sub">Watch your local model practice, repair, transfer, and retain verified code &amp; interfaces.</p>
     </div>
     <div class="header-actions">
-      <button id="trainingToggle" type="button">PAUSE &amp; SAVE TRAINING</button>
-      <button id="trainingStopQwen" type="button">PAUSE, SAVE &amp; STOP QWEN</button>
+      <button id="trainingToggle" type="button" data-action="pause">PAUSE &amp; SAVE TRAINING</button>
+      <button id="trainingAbortNow" type="button" hidden>STOP NOW</button>
+      <button id="trainingStopQwen" type="button">PAUSE, SAVE &amp; STOP MODEL</button>
       <button id="autoplayToggle" type="button">AUTOPLAY ON</button>
       <div class="live"><span id="liveDot"></span><strong id="status">Connecting</strong><small id="updated"></small></div>
     </div>
@@ -55,7 +56,7 @@
             <select id="mode"><option value="explore">Explore</option><option value="qualify">Qualify</option></select>
           </label>
           <label>Title<input id="title" required maxlength="120" placeholder="Architecture graph workspace"></label>
-          <label class="wide">What should Qwen create?
+          <label class="wide">What should the model create?
             <textarea id="prompt" required maxlength="1200" placeholder="Build an AppGraph-style dark architecture workspace with a graph canvas, inspector, search, analytics, and responsive drawers."></textarea>
           </label>
           <label class="wide">Style reference<input id="styleReference" maxlength="1200" placeholder="https://github.com/hi77x/appgraph"></label>
@@ -130,8 +131,14 @@
         <span id="systemsStatus"></span>
       </div>
       <div id="systemsMetrics" class="active"></div>
+      <div id="systemsTrackFilters" class="track-filters" role="group" aria-label="Systems track filter">
+        <button type="button" class="lab-tab is-active" data-systems-track="all">All tracks</button>
+        <button type="button" class="lab-tab" data-systems-track="powershell">PowerShell 7</button>
+        <button type="button" class="lab-tab" data-systems-track="cpp">C++17 /W4 /WX</button>
+        <button type="button" class="lab-tab" data-systems-track="rust">Rust 2021</button>
+      </div>
       <div id="systemsCourses" class="university-courses"></div>
-      <p class="meta">Run from repo root: <code>.\scripts\Invoke-SystemsGym.ps1 -Rounds 3</code> or <code>-Continuous</code> (uses local <code>:8888</code> mouth, honors CS2 pause, never touches host config).</p>
+      <p class="meta">Start, pause, or stop Systems University directly from the top-bar buttons while on this tab (shares the single local <code>:8888</code> GPU loop, honors CS2 pause, never touches host config).</p>
     </section>
   </main>
 

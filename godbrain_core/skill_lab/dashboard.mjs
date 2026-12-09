@@ -188,6 +188,7 @@ async function snapshot(workDir, trustedTasks) {
     trainingPaused: trainingControl.paused === true,
     trainingStopQwen: trainingControl.stopQwen === true,
     trainingAutoplay: trainingControl.autoplay !== false,
+    trainingTrack: trainingControl.activeTrack === 'systems' ? 'systems' : 'frontend',
     updatedAt: state.updatedAt,
     active: state.active ? {
       taskId: state.active.taskId,
@@ -350,29 +351,42 @@ export async function startDashboard({
           if (body.length > 256) throw new Error('Training control request is too large.');
         }
         const command = JSON.parse(body);
-        if (typeof command.paused !== 'boolean' && typeof command.autoplay !== 'boolean') {
-          json(response, 400, { error: 'Training control requires paused or autoplay.' });
+        const validTrack = command.activeTrack === undefined || ['frontend', 'systems'].includes(command.activeTrack);
+        if (!validTrack) {
+          json(response, 400, { error: 'activeTrack must be frontend or systems.' });
+          return;
+        }
+        if (typeof command.paused !== 'boolean' && typeof command.autoplay !== 'boolean' && command.activeTrack === undefined && command.abortNow !== true) {
+          json(response, 400, { error: 'Training control requires paused, autoplay, activeTrack, or abortNow.' });
           return;
         }
         const existing = await readJson(path.join(workDir, 'training-pause.json'), {
-          paused: false, stopQwen: false, autoplay: true,
+          paused: false, stopQwen: false, autoplay: true, activeTrack: 'frontend',
         });
-        const paused = typeof command.paused === 'boolean' ? command.paused : Boolean(existing.paused);
+        const abortNow = command.abortNow === true;
+        const paused = abortNow ? true : (typeof command.paused === 'boolean' ? command.paused : Boolean(existing.paused));
         const autoplay = typeof command.autoplay === 'boolean' ? command.autoplay : existing.autoplay !== false;
         const stopQwen = paused && (typeof command.stopQwen === 'boolean' ? command.stopQwen : Boolean(existing.stopQwen));
+        const activeTrack = command.activeTrack ?? (existing.activeTrack === 'systems' ? 'systems' : 'frontend');
         const control = {
           paused,
           stopQwen,
           autoplay,
+          activeTrack,
           updatedAt: new Date().toISOString(),
-          reason: typeof command.autoplay === 'boolean' && typeof command.paused !== 'boolean'
-            ? (autoplay ? 'operator_autoplay_on' : 'operator_autoplay_off')
-            : paused
-              ? (stopQwen ? 'operator_dashboard_stop_qwen' : 'operator_dashboard')
-              : 'operator_resume',
+          reason: abortNow
+            ? 'operator_dashboard_abort_now'
+            : typeof command.autoplay === 'boolean' && typeof command.paused !== 'boolean' && command.activeTrack === undefined
+              ? (autoplay ? 'operator_autoplay_on' : 'operator_autoplay_off')
+              : paused
+                ? (stopQwen ? 'operator_dashboard_stop_qwen' : 'operator_dashboard')
+                : (activeTrack === 'systems' ? 'operator_resume_systems' : 'operator_resume'),
         };
         await writeJson(path.join(workDir, 'training-pause.json'), control);
-        json(response, 200, control);
+        if (abortNow) {
+          await writeJson(path.join(workDir, 'abort-run.json'), { requestedAt: control.updatedAt });
+        }
+        json(response, 200, abortNow ? { ...control, aborted: true } : control);
         return;
       }
       const artifactMatch = /^\/artifacts\/([^/]+)\/(practice|transfer)\/(desktop|mobile)\.png$/.exec(url.pathname);

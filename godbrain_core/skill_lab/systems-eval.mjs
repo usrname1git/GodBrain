@@ -34,9 +34,9 @@ const VCVARS_CANDIDATES = [
 
 const CPP_ALLOWED_HEADERS = new Set([
   'algorithm', 'array', 'bitset', 'cctype', 'cerrno', 'charconv', 'cmath', 'cstddef',
-  'cstdint', 'cstring', 'functional', 'iterator', 'limits', 'list', 'map', 'memory',
+  'cstdint', 'cstring', 'functional', 'iomanip', 'iterator', 'limits', 'list', 'map', 'memory',
   'numeric', 'optional', 'queue', 'set', 'sstream', 'stack', 'stdexcept', 'string',
-  'string_view', 'tuple', 'type_traits', 'unordered_map', 'unordered_set', 'utility', 'vector',
+  'string_view', 'tuple', 'type_traits', 'unordered_map', 'unordered_set', 'utility', 'variant', 'vector',
 ]);
 
 async function firstExisting(candidates) {
@@ -128,8 +128,12 @@ export function checkStaticSafety(track, code) {
   return violations;
 }
 
+function stripAnsi(text) {
+  return String(text ?? '').replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
 function clipOutput(text, max = 1600) {
-  const s = String(text ?? '').trim();
+  const s = stripAnsi(text).trim();
   return s.length > max ? `${s.slice(0, max)}...` : s;
 }
 
@@ -138,6 +142,7 @@ function sanitizedChildEnv(dir, includeToolchain = false) {
   for (const key of ['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'ComSpec', 'WINDIR', 'windir', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PATHEXT']) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
+  env.NO_COLOR = '1';
   env.TEMP = dir;
   env.TMP = dir;
   env.USERPROFILE = dir;
@@ -233,7 +238,7 @@ async function evalCpp(course, code, seed, nonce, dir) {
   const buildBat = path.join(dir, 'build.cmd');
   const batBody = `@echo off\r\ncall "${vcvars}" >nul\r\ncd /d "${dir}"\r\ncl /nologo /std:c++17 /EHsc /W4 /WX /Fe:"${outExe}" "${mainPath}"\r\n`;
   await fs.writeFile(buildBat, batBody, 'utf8');
-  const compiled = await runBounded('cmd.exe', ['/d', '/c', buildBat], dir, 45000);
+  const compiled = await runBounded('cmd.exe', ['/d', '/c', buildBat], dir, 60000);
   if (!compiled.ok) {
     return {
       passed: false,

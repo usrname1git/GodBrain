@@ -1,6 +1,11 @@
-// Systems & Script University curriculum: 12 progressive native engineering courses
+// Systems & Script University curriculum: 39 progressive native engineering courses (12 + L13 capstone per track)
 // across PowerShell 7 (StrictMode + AST), C++17 (MSVC /W4 /WX), and Rust 2021 (-D warnings).
 // Every course runs dual-split (practice + transfer) deterministic tests in an isolated temp dir.
+
+import { POWERSHELL_ADVANCED_COURSES } from './systems-tracks-ps.mjs';
+import { CPP_ADVANCED_COURSES } from './systems-tracks-cpp.mjs';
+import { RUST_ADVANCED_COURSES } from './systems-tracks-rust.mjs';
+import { SYSTEMS_CAPSTONE_COURSES } from './systems-capstones.mjs';
 
 export const SYSTEMS_PROGRAM = {
   id: 'systems-script-university-v1',
@@ -8,7 +13,7 @@ export const SYSTEMS_PROGRAM = {
   tracks: ['powershell', 'cpp', 'rust'],
 };
 
-export const SYSTEMS_COURSES = [
+const CORE_SYSTEMS_COURSES = [
   // ======================== TRACK 1: POWERSHELL 7 ========================
   {
     id: 'ps-kv-config-parser-v1',
@@ -1389,6 +1394,18 @@ fn main() {
 `;
     },
   },
+];
+
+export const SYSTEMS_COURSES = [
+  ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'powershell'),
+  ...POWERSHELL_ADVANCED_COURSES,
+  ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'powershell'),
+  ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'cpp'),
+  ...CPP_ADVANCED_COURSES,
+  ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'cpp'),
+  ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'rust'),
+  ...RUST_ADVANCED_COURSES,
+  ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'rust'),
 ];
 
 export function getSystemsCourse(id) {

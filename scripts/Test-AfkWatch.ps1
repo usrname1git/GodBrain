@@ -531,6 +531,94 @@ $global:AfkTest.calls.Add("start:$Only/keep:$KeepPause")
         $script:tickCalls = @(); $script:state.lastError = ""
         . ([scriptblock]::Create($tick.Extent.Text))
         Assert-Equal $script:tickCalls.Count 0
+        # Systems University busy state defers Stop-Qwen, and systemsLastError CUDA IMA latches too.
+        $script:cudaUnsafe = $false; $script:pause.paused = $true; $script:pause.stop_qwen = $true
+        $script:state = @{ status = "systems_training"; lastError = ""; systemsLastError = "" }
+        $script:tickCalls = @()
+        . ([scriptblock]::Create($tick.Extent.Text))
+        Assert-Equal ($script:tickCalls -join ",") "dashboard"
+        $script:pause.paused = $false; $script:pause.stop_qwen = $false
+        $script:state = @{ status = "systems_training"; lastError = ""; systemsLastError = "cudaErrorIllegalAddress"; systemsUpdatedAt = "2026-12-09T02:00:00Z" }
+        $script:tickCalls = @()
+        . ([scriptblock]::Create($tick.Extent.Text))
+        Assert-Equal ($script:tickCalls -join ",") "cuda-latch"
+        Assert-Equal $script:cudaUnsafe $true
+    }
+    # Verify model-agnostic EXL3 listener recognition, catalog-backed cold-start target resolution, and auto-discovering Start-Gym.
+    & {
+        . (Join-Path $repo "scripts\GodBrain-DeskModel.ps1")
+        foreach ($name in @("Get-Exl3ProcessModelInfo", "Get-QwenListenerProcess", "Set-QwenReceipt", "Resolve-GymExl3Target")) {
+            $definition = $gym.Find({ param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+            }, $true)
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+        $RepoRoot = $fixture
+        $qwenReceipt = Join-Path $fixture "exl3-receipt.json"
+        $qwenStart = Join-Path $fixture "Start-Qwen.ps1"
+        $qwenModel = "C:\fixture\legacy-missing"
+        $script:activeModelDir = ""
+        $mockModelDir = Join-Path $fixture "mock-qwen4"
+        $null = New-Item -ItemType Directory -Path $mockModelDir -Force
+        "{}" | Set-Content -LiteralPath (Join-Path $mockModelDir "config.json")
+        $mockLauncher = Join-Path $repo "scripts\Start-DeskExl3Model.ps1"
+        $mockCatalog = @{
+            version = 1
+            models = @(
+                @{
+                    id = "qwen4"
+                    label = "Qwen4-35B-A3B (2.82bpw)"
+                    kind = "exl3"
+                    model_dir = $mockModelDir
+                    model_id = "qwen4-35b-a3b-exl3-2.82bpw"
+                    launcher = $mockLauncher
+                    defaults = @{ Context = 65536; CacheQuant = "4"; Mtp = $false; Budget = 14.5; CpuCache = 4 }
+                }
+            )
+        }
+        $null = New-Item -ItemType Directory -Path (Join-Path $fixture "logs") -Force
+        ($mockCatalog | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath (Join-Path $fixture "logs\desk-models.json")
+        function Write-WatchEvent { param($kind, $message) }
+        function Get-NetTCPConnection { param($LocalPort, $State, $ErrorAction) return @([pscustomobject]@{ OwningProcess = 4196 }) }
+        function Get-CimInstance { param($ClassName, $Filter, $ErrorAction)
+            return [pscustomobject]@{
+                ProcessId = 4196
+                Name = "python.exe"
+                CommandLine = '"C:\nvme\Qwen3.8-27B-16gb\.venv\Scripts\python.exe" -u tools\serve_openai.py --model "' + $mockModelDir + '" --model_id qwen4-35b-a3b-exl3-2.82bpw --port 8888'
+            }
+        }
+        function Test-Cs2ModelProcess { param($process, $root) return $true }
+        $live = Get-QwenListenerProcess
+        if (-not $live -or $live.ProcessId -ne 4196) { throw "Get-QwenListenerProcess failed to recognize live Qwen4 EXL3 listener." }
+        Set-QwenReceipt $live
+        $receipt = Get-Content -LiteralPath $qwenReceipt -Raw | ConvertFrom-Json
+        Assert-Equal $receipt.model_id "qwen4-35b-a3b-exl3-2.82bpw"
+        Assert-Equal $receipt.model $mockModelDir
+        $target = Resolve-GymExl3Target
+        Assert-Equal $target.ModelId "qwen4-35b-a3b-exl3-2.82bpw"
+        Assert-Equal $target.ModelDir $mockModelDir
+        Assert-Equal $target.Launcher $mockLauncher
+        if (-not ($target.Args -contains "-ModelId") -or -not ($target.Args -contains "qwen4-35b-a3b-exl3-2.82bpw")) {
+            throw "Resolve-GymExl3Target missing Start-DeskExl3Model.ps1 model args."
+        }
+        # Verify Start-Gym omits hardcoded -Model so gym.mjs auto-discovers the active :8888 model.
+        . ([scriptblock]::Create($startGym.Extent.Text))
+        $script:gymCrashLatched = $false; $script:gymCrashStreak = 0; $script:gymLaunch = $null
+        $gymReceipt = Join-Path $fixture "gym-autodiscover.json"
+        $gymDoor = Join-Path $fixture "scripts\Invoke-FrontendGym.ps1"
+        $gymErr = Join-Path $fixture "gym.err.log"
+        $pwsh = "fixture-pwsh"
+        $script:gymArgs = @()
+        function Read-GymGlance { return $null }
+        function Start-Dashboard {}
+        function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, $RedirectStandardError, [switch]$PassThru)
+            $script:gymArgs = @($ArgumentList)
+            return @{ Id = 555 }
+        }
+        Start-Gym
+        if ($script:gymArgs -contains "-Model") {
+            throw "Start-Gym must not hardcode -Model; gym.mjs must auto-discover /v1/models."
+        }
     }
     "off" | Set-Content -LiteralPath (Join-Path $fixture "logs\afk-gym.txt")
     @'
