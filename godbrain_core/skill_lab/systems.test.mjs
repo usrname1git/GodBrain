@@ -328,3 +328,66 @@ test('maxCourseFails cap (default 20) invokes tutor diagnosis, blocks stuck cour
     await fs.rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('abort-run.json immediately aborts an in-flight alternate-track run without killing the worker loop', async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-abort-now-'));
+  const controller = new AbortController();
+  let paused = false;
+  let abortedInFlight = false;
+  let sawPaused = false;
+  const started = Date.now();
+  try {
+    await runPractice({
+      workDir,
+      lockDir: workDir,
+      endpoint: 'http://127.0.0.1:8888/v1',
+      model: 'mock-model',
+      continuous: true,
+      rounds: 1,
+      retryMs: 10_000,
+      intervalMs: 1000,
+      externalSignal: controller.signal,
+      pauseReason: async () => {
+        if (!paused) return null;
+        try {
+          const cur = JSON.parse(await fs.readFile(path.join(workDir, 'state.json'), 'utf8'));
+          if (cur.status === 'paused') {
+            sawPaused = true;
+            controller.abort(new Error('done'));
+          }
+        } catch {}
+        return 'operator_dashboard_abort_now';
+      },
+      hasAlternateWork: async () => !paused,
+      runAlternateTrack: async ({ signal }) => {
+        setTimeout(async () => {
+          paused = true;
+          await fs.writeFile(path.join(workDir, 'abort-run.json'), JSON.stringify({ requestedAt: new Date().toISOString() }), 'utf8');
+        }, 100);
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 20_000);
+          signal.addEventListener('abort', () => {
+            clearTimeout(t);
+            abortedInFlight = true;
+            reject(signal.reason);
+          }, { once: true });
+        });
+        return 'executed';
+      },
+      selectTask: async () => null,
+    }, {
+      tasks: [{ id: 'dummy', title: 'Dummy', brief: 'Dummy', initialFiles: {} }],
+      evaluatorVersion: 'test-v1',
+      evaluate: async () => { throw new Error('unused'); },
+      complete: async () => { throw new Error('unused'); },
+    }).catch(err => {
+      if (err?.message !== 'done') throw err;
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(abortedInFlight, true, 'In-flight run must receive abort signal');
+    assert.equal(sawPaused, true, 'Worker loop must stay alive and transition cleanly to paused');
+    assert.ok(elapsed < 4000, `Expected immediate abort well under 20s, got ${elapsed}ms`);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});

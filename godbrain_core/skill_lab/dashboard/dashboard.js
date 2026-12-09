@@ -146,6 +146,8 @@ function syncTrainingControls(data) {
   }
   toggleBtn.dataset.paused = String(Boolean(data.trainingPaused));
   toggleBtn.dataset.armed = String(armed || switchingToFrontend || switchingToSystems);
+  const abortBtn = $('trainingAbortNow');
+  if (abortBtn) abortBtn.hidden = !live;
   const stopBtn = $('trainingStopQwen');
   stopBtn.hidden = Boolean(data.trainingPaused && data.trainingStopQwen);
   stopBtn.textContent = data.trainingPaused ? 'STOP MODEL (WHEN IDLE)' : 'PAUSE, SAVE & STOP MODEL';
@@ -378,6 +380,19 @@ $('trainingToggle').addEventListener('click',async()=>{
     await postTraining({paused,stopQwen:false,activeTrack});
   }catch(error){
     $('updated').textContent=`Control failed: ${error.message}`;
+  }finally{
+    button.disabled=false;
+  }
+});
+$('trainingAbortNow')?.addEventListener('click',async()=>{
+  const button=$('trainingAbortNow');
+  if(button.disabled)return;
+  button.disabled=true;
+  $('updated').textContent='Aborting active run...';
+  try{
+    await postTraining({paused:true,stopQwen:false,abortNow:true});
+  }catch(error){
+    $('updated').textContent=`Stop failed: ${error.message}`;
   }finally{
     button.disabled=false;
   }

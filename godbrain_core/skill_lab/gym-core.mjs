@@ -13,6 +13,7 @@ const LEGACY_FILE_NAMES = ['App.jsx', 'styles.css'];
 export class CandidateError extends Error {}
 export class BackendError extends Error {}
 export class StopRequested extends Error {}
+export class AbortRunRequested extends Error {}
 
 export function isHostNetworkFailure(value) {
   return /ERR_NO_BUFFER_SPACE|ERR_INSUFFICIENT_RESOURCES|WSAENOBUFS|ERR_NETWORK_IO_SUSPENDED|lab-database-unavailable/i.test(String(value ?? ''));
@@ -1017,6 +1018,7 @@ export async function runPractice(options, dependencies) {
   let monitor;
   let monitorBusy = false;
   let roundCount = 0;
+  let activeRoundController = null;
   async function currentSavedTask(saved) {
     if (!saved?.customTask || await taskIsCurrent(saved.customTask)) return saved;
     await appendEvent(workDir, {
@@ -1030,22 +1032,29 @@ export async function runPractice(options, dependencies) {
     state = await loadState(workDir);
     const priorEvaluatorVersion = state.evaluatorVersion;
     const oldStop = path.join(workDir, 'stop.json');
-    try {
-      await fs.unlink(oldStop);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+    const abortFile = path.join(workDir, 'abort-run.json');
+    for (const f of [oldStop, abortFile]) {
+      try {
+        await fs.unlink(f);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
     }
     monitor = setInterval(async () => {
       if (monitorBusy) return;
       monitorBusy = true;
       try {
         if (await readJson(oldStop, null)) controller.abort(new StopRequested('Operator requested gym stop.'));
+        else if (await readJson(abortFile, null)) {
+          try { await fs.unlink(abortFile); } catch {}
+          activeRoundController?.abort(new AbortRunRequested('Operator aborted active run from dashboard.'));
+        }
       } catch (error) {
         controller.abort(error);
       } finally {
         monitorBusy = false;
       }
-    }, 500);
+    }, 350);
     state.pid = process.pid;
     state.startedAt = new Date().toISOString();
     state.endpoint = endpoint;
@@ -1102,7 +1111,21 @@ export async function runPractice(options, dependencies) {
         continue;
       }
       if (!explicitTask) {
-        const alt = await runAlternateTrack({ state, signal, save: () => saveState(workDir, state) });
+        activeRoundController = new AbortController();
+        const roundSignal = AbortSignal.any([signal, activeRoundController.signal]);
+        let alt;
+        try {
+          alt = await runAlternateTrack({ state, signal: roundSignal, save: () => saveState(workDir, state) });
+        } catch (err) {
+          if (activeRoundController.signal.aborted && !signal.aborted) {
+            await appendEvent(workDir, { type: 'run_aborted', message: 'Operator aborted active systems run.' });
+            alt = 'skipped';
+          } else {
+            throw err;
+          }
+        } finally {
+          activeRoundController = null;
+        }
         signal.throwIfAborted();
         if (alt) {
           if (alt === 'executed') roundCount++;
@@ -1168,9 +1191,11 @@ export async function runPractice(options, dependencies) {
       state.status = 'learning';
       state.lastError = null;
       await saveState(workDir, state);
+      activeRoundController = new AbortController();
+      const roundSignal = AbortSignal.any([signal, activeRoundController.signal]);
       try {
         const docsStartedAt = Date.now();
-        const doc = await documentation(task, signal);
+        const doc = await documentation(task, roundSignal);
         timings.documentationMs = Date.now() - docsStartedAt;
         for (const warning of doc.warnings ?? []) {
           await appendEvent(workDir, { type: 'documentation_unavailable', taskId: task.id, message: clip(warning, 500) });
@@ -1195,7 +1220,7 @@ export async function runPractice(options, dependencies) {
           } else {
             try {
               const advice = await complete({
-                endpoint: teacherEndpoint, model: teacherModel, signal, token: teacherToken, timeoutMs,
+                endpoint: teacherEndpoint, model: teacherModel, signal: roundSignal, token: teacherToken, timeoutMs,
                 maxTokens: 320, temperature: 0.2,
                 messages: tutorMessages(task, active),
               });
@@ -1206,6 +1231,7 @@ export async function runPractice(options, dependencies) {
                 advice: clip(active.advice, 1000),
               });
             } catch (error) {
+              if (roundSignal.aborted) throw roundSignal.reason;
               if (!(error instanceof BackendError || error instanceof CandidateError)) throw error;
               active.coachedAt = active.attempt;
               active.advice = '';
@@ -1230,7 +1256,7 @@ export async function runPractice(options, dependencies) {
           const generationStartedAt = Date.now();
           answer = await complete({
             endpoint, model, messages: learnerMessages(task, active, doc.text, lessonContextResult.text),
-            signal, token, timeoutMs,
+            signal: roundSignal, token, timeoutMs,
             maxTokens: Math.min(task.maxTokens ?? maxTokens, 4096),
             temperature: active.attempt ? 0.55 : 0.35,
           });
@@ -1242,6 +1268,7 @@ export async function runPractice(options, dependencies) {
           });
           }
         } catch (error) {
+          if (roundSignal.aborted) throw roundSignal.reason;
           if (!(error instanceof CandidateError)) throw error;
           candidateError = error.message;
         }
@@ -1251,7 +1278,7 @@ export async function runPractice(options, dependencies) {
         }
         active.parseFailed = Boolean(candidateError);
         if (answer) active.lastResponse = clip(answer.text, 14_000);
-        signal.throwIfAborted();
+        roundSignal.throwIfAborted();
         const id = `${String(++state.sequence).padStart(8, '0')}-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
         const artifactDir = ownedRunPath(workDir, id);
         await fs.mkdir(artifactDir);
@@ -1415,6 +1442,13 @@ export async function runPractice(options, dependencies) {
         if (continuous || roundCount < rounds) await delay(intervalMs, undefined, { signal });
       } catch (error) {
         if (signal.aborted) throw signal.reason;
+        if (activeRoundController?.signal.aborted) {
+          await appendEvent(workDir, { type: 'run_aborted', taskId: task.id, message: 'Operator aborted active run.' });
+          state.status = 'paused';
+          state.lastError = 'Aborted by operator.';
+          await saveState(workDir, state);
+          continue;
+        }
         if (!(error instanceof BackendError)) throw error;
         state.stats.infrastructureErrors++;
         state.status = 'waiting_for_model';
@@ -1423,6 +1457,8 @@ export async function runPractice(options, dependencies) {
         await appendEvent(workDir, { type: 'model_unavailable', message: clip(error.message, 500) });
         if (!continuous) throw error;
         await delay(Math.max(retryMs, 500), undefined, { signal });
+      } finally {
+        activeRoundController = null;
       }
     }
     state.status = 'idle';
