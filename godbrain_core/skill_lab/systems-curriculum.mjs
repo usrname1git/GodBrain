@@ -1,11 +1,12 @@
-// Systems & Script University curriculum: 39 progressive native engineering courses (12 + L13 capstone per track)
-// across PowerShell 7 (StrictMode + AST), C++17 (MSVC /W4 /WX), and Rust 2021 (-D warnings).
+// Systems & Script University curriculum: 47 progressive native engineering courses
+// (39 core L1-L13 across PowerShell 7, C++17 /W4 /WX, Rust 2021 + 8 L14 C++ Specialist ASan courses).
 // Every course runs dual-split (practice + transfer) deterministic tests in an isolated temp dir.
 
 import { POWERSHELL_ADVANCED_COURSES } from './systems-tracks-ps.mjs';
 import { CPP_ADVANCED_COURSES } from './systems-tracks-cpp.mjs';
 import { RUST_ADVANCED_COURSES } from './systems-tracks-rust.mjs';
 import { SYSTEMS_CAPSTONE_COURSES } from './systems-capstones.mjs';
+import { CPP_SPECIALIST_COURSES } from './systems-specialist-cpp.mjs';
 
 export const SYSTEMS_PROGRAM = {
   id: 'systems-script-university-v1',
@@ -1403,6 +1404,7 @@ export const SYSTEMS_COURSES = [
   ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'cpp'),
   ...CPP_ADVANCED_COURSES,
   ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'cpp'),
+  ...CPP_SPECIALIST_COURSES,
   ...CORE_SYSTEMS_COURSES.filter(c => c.track === 'rust'),
   ...RUST_ADVANCED_COURSES,
   ...SYSTEMS_CAPSTONE_COURSES.filter(c => c.track === 'rust'),
