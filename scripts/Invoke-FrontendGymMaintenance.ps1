@@ -5,12 +5,18 @@ $env:POWERSHELL_TELEMETRY_OPTOUT = '1'
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "Resolve-GodBrainRoot.ps1")
 . (Join-Path $RepoRoot "GodBrain-Cs2.ps1")
+$deskModelHelper = Join-Path $PSScriptRoot "GodBrain-DeskModel.ps1"
+if (Test-Path -LiteralPath $deskModelHelper -PathType Leaf) {
+    . $deskModelHelper
+}
 
 $pwsh = if (Test-Path -LiteralPath "C:\pwsh\pwsh.exe") { "C:\pwsh\pwsh.exe" } else { "pwsh.exe" }
 $qwenStart = "C:\nvme\Qwen3.8-27B-16gb\paper-godbrain\Start-Qwen.ps1"
 $qwenModel = "C:\nvme\Qwen3.8-27B-16gb\models\Qwen3.8-27B-EXL3-3.5bpw"
+$deskExl3Launcher = Join-Path $RepoRoot "scripts\Start-DeskExl3Model.ps1"
 $gymDoor = Join-Path $RepoRoot "scripts\Invoke-FrontendGym.ps1"
 $gymState = Join-Path $RepoRoot "godbrain_core\skill_lab\work\gym\state.json"
+$systemsState = Join-Path $RepoRoot "godbrain_core\skill_lab\work\systems\state.json"
 $runtimeDir = Join-Path $RepoRoot "godbrain_core\skill_lab\work\gym\watchdog"
 $heartbeat = Join-Path $runtimeDir "heartbeat.json"
 $events = Join-Path $runtimeDir "events.jsonl"
@@ -19,6 +25,7 @@ $gymErr = Join-Path $runtimeDir "gym.err.log"
 $crashLatch = Join-Path $runtimeDir "crash-latch.json"
 $crashAlert = Join-Path $RepoRoot "logs\gym-watch-alert.txt"
 $gymReceipt = Join-Path $runtimeDir "gym-runtime.json"
+$script:activeModelDir = ""
 if (Test-GodBrainColiShouldSleep $RepoRoot) {
     Write-Host "afk gym: CS2 hold; no model or worker start"
     return
@@ -66,8 +73,8 @@ function Get-FrontendPause {
 
 function Write-WatchBanner {
     Write-Host "GodBrain AFK gym maintenance" -ForegroundColor Cyan
-    Write-Host "qwen3.8-27b-exl3-3.5bpw :8888 10k | Creation Lab http://127.0.0.1:4177 | one GPU slot | never kill generate" -ForegroundColor DarkCyan
-    Write-Host "One maintenance tick. Pause & Save keeps Qwen warm." -ForegroundColor DarkCyan
+    Write-Host "EXL3 :8888 (catalog-aware) | Creation Lab http://127.0.0.1:4177 | one GPU slot | never kill generate" -ForegroundColor DarkCyan
+    Write-Host "One maintenance tick. Pause & Save keeps the model warm." -ForegroundColor DarkCyan
     Write-Host ("host PS {0} {1} | log {2}" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, $events) -ForegroundColor DarkGray
     Write-Host ""
 }
@@ -76,15 +83,100 @@ function Test-Port([int]$port) {
     return Test-LoopbackPort $port
 }
 
+function Get-Exl3ProcessModelInfo($process) {
+    $cmd = if ($process -and $process.CommandLine) { [string]$process.CommandLine } else { "" }
+    $modelDir = ""
+    $modelId = ""
+    if ($cmd -match '(?:^|\s)--model\s+(?:"([^"]+)"|(\S+))') {
+        $modelDir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+    }
+    if ($cmd -match '(?:^|\s)--model_id\s+(?:"([^"]+)"|(\S+))') {
+        $modelId = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+    }
+    return [pscustomobject]@{ ModelDir = $modelDir; ModelId = $modelId }
+}
+
+function Resolve-GymExl3Target {
+    $catalogPath = Join-Path $RepoRoot "logs\desk-models.json"
+    if (-not (Test-Path -LiteralPath $catalogPath -PathType Leaf)) {
+        $catalogPath = Join-Path $RepoRoot "scripts\desk-models.json"
+    }
+    $installed = @()
+    if ((Test-Path -LiteralPath $catalogPath -PathType Leaf) -and
+        (Get-Command Read-DeskModelCatalog -ErrorAction SilentlyContinue)) {
+        try {
+            $installed = @(Read-DeskModelCatalog -CatalogPath $catalogPath -InstalledOnly |
+                Where-Object { $_.kind -ceq "exl3" -and $_.launcher })
+        } catch {
+            Write-WatchEvent "catalog_warn" "Model catalog could not be read: $($_.Exception.Message)"
+        }
+    }
+    if ($installed.Count -gt 0) {
+        $selected = $null
+        if (Test-Path -LiteralPath $qwenReceipt -PathType Leaf) {
+            try {
+                $prev = Get-Content -LiteralPath $qwenReceipt -Raw | ConvertFrom-Json
+                foreach ($entry in $installed) {
+                    if (($prev.model_id -and $entry.model_id -ceq [string]$prev.model_id) -or
+                        ($prev.model -and $entry.model_dir -ieq [string]$prev.model)) {
+                        $selected = $entry
+                        break
+                    }
+                }
+            } catch {}
+        }
+        if (-not $selected) {
+            $selected = ($installed | Where-Object { $_.id -ceq "qwen4" } | Select-Object -First 1)
+        }
+        if (-not $selected) { $selected = $installed[0] }
+        $profilesPath = Join-Path $RepoRoot "logs\desk-model-settings.json"
+        $prevCatalogEnv = $env:GODBRAIN_DESK_MODELS_PATH
+        try {
+            $env:GODBRAIN_DESK_MODELS_PATH = $catalogPath
+            $profiles = @{}
+            if (Test-Path -LiteralPath $profilesPath -PathType Leaf) {
+                try { $profiles = Read-DeskModelProfiles $profilesPath } catch {}
+            }
+            $profile = if ($profiles.ContainsKey($selected.id)) {
+                $profiles[$selected.id]
+            } else {
+                Get-DeskModelDefaults $selected.id $catalogPath
+            }
+            $launchOpts = [string[]]@(Get-DeskModelLaunchOptions $selected.id $profile $catalogPath | ForEach-Object { $_ })
+            Test-DeskModelLauncher $selected.launcher $launchOpts
+        } finally {
+            if ($null -eq $prevCatalogEnv) {
+                Remove-Item Env:GODBRAIN_DESK_MODELS_PATH -ErrorAction SilentlyContinue
+            } else {
+                $env:GODBRAIN_DESK_MODELS_PATH = $prevCatalogEnv
+            }
+        }
+        return [pscustomobject]@{
+            Launcher = [string]$selected.launcher
+            ModelDir = [string]$selected.model_dir
+            ModelId  = [string]$selected.model_id
+            Args     = $launchOpts
+            WorkDir  = $RepoRoot
+        }
+    }
+    return [pscustomobject]@{
+        Launcher = $qwenStart
+        ModelDir = $qwenModel
+        ModelId  = "qwen3.8-27b-exl3-3.5bpw"
+        Args     = @()
+        WorkDir  = (Split-Path (Split-Path $qwenStart -Parent) -Parent)
+    }
+}
+
 function Get-QwenListenerProcess {
     $listener = Get-NetTCPConnection -LocalPort 8888 -State Listen -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if (-not $listener) { return $null }
     $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
     if ($process -and
-        $process.Name -eq "python.exe" -and
-        (Test-Cs2ModelProcess $process $RepoRoot) -and
-        $process.CommandLine -match ('(?:^|\s|")' + [regex]::Escape($qwenModel) + '(?:"|\s|$)')) {
+        $process.Name -match '^python(?:w)?\.exe$' -and
+        $process.CommandLine -match 'serve_openai\.py' -and
+        (Test-Cs2ModelProcess $process $RepoRoot)) {
         return $process
     }
     return $null
@@ -100,10 +192,14 @@ function Set-QwenReceipt($process) {
             }
         } catch {}
     }
+    $info = Get-Exl3ProcessModelInfo $process
+    $modelDir = if ($info.ModelDir) { $info.ModelDir } elseif ($script:activeModelDir) { $script:activeModelDir } else { $qwenModel }
+    $modelId = if ($info.ModelId) { $info.ModelId } else { "" }
     @{
         pid = $process.ProcessId
         port = 8888
-        model = $qwenModel
+        model = $modelDir
+        model_id = $modelId
         started_at = $started
     } | ConvertTo-Json -Compress | Set-Content -LiteralPath $qwenReceipt
 }
@@ -164,11 +260,12 @@ function Stop-QwenStartup($Launcher) {
             $owned[[int]$Launcher.Id].Ended = Get-Date
             $rootStopped = $true
         } else {
+            $expectedModel = if ($script:activeModelDir) { $script:activeModelDir } else { $qwenModel }
             $models = @($snapshot | Where-Object {
                 $identity = $owned[[int]$_.ProcessId]
                 $identity -and $_.CreationDate -eq $identity.Born -and
                 (Test-Cs2ModelProcess $_ $RepoRoot) -and
-                $_.CommandLine -match ('(?:^|\s|")' + [regex]::Escape($qwenModel) + '(?:"|\s|$)')
+                (-not $expectedModel -or $_.CommandLine -match ('(?:^|\s|")' + [regex]::Escape($expectedModel) + '(?:"|\s|$)'))
             })
             if (-not $models.Count) { break }
             foreach ($process in $models) {
@@ -190,29 +287,46 @@ function Stop-QwenStartup($Launcher) {
 function Start-Qwen {
     if (Test-QwenStartHeld) { return $false }
     if ((Test-Port 8000) -or (Test-Port 8871)) {
-        Write-WatchEvent "qwen_blocked" "Another mouth/image door is listening; gym Qwen was not started."
+        Write-WatchEvent "qwen_blocked" "Another mouth/image door is listening; gym EXL3 model was not started."
         return $false
     }
     if (Get-QwenProcess) { return $true }
     if (Test-Port 8888) {
-        Write-WatchEvent "qwen_keep" "Port 8888 already listening; leaving Qwen alone."
+        Write-WatchEvent "qwen_keep" "Port 8888 already listening (non-EXL3 owner); leaving it alone."
         return $false
     }
+    $target = if (Get-Command Resolve-GymExl3Target -ErrorAction SilentlyContinue) {
+        Resolve-GymExl3Target
+    } else {
+        [pscustomobject]@{
+            Launcher = $qwenStart
+            ModelDir = $qwenModel
+            ModelId  = "qwen3.8-27b-exl3-3.5bpw"
+            Args     = @()
+            WorkDir  = (Split-Path (Split-Path $qwenStart -Parent) -Parent)
+        }
+    }
+    $script:activeModelDir = [string]$target.ModelDir
+    $exl3Script = if ($deskExl3Launcher) { $deskExl3Launcher } else { Join-Path $RepoRoot "scripts\Start-DeskExl3Model.ps1" }
     $pending = @(Get-CimInstance Win32_Process -ErrorAction Stop |
         Where-Object {
             (Test-Cs2ModelProcess $_ $RepoRoot) -or
+            (Test-Cs2ScriptProcess $_ $target.Launcher -PowerShell) -or
             (Test-Cs2ScriptProcess $_ $qwenStart -PowerShell) -or
+            (Test-Cs2ScriptProcess $_ $exl3Script -PowerShell) -or
             (Test-Cs2ScriptProcess $_ "C:\nvme\Qwen3.8-27B-16gb\paper-godbrain\Start-PaperQwen.ps1" -PowerShell)
         })
     if ($pending.Count -gt 0) {
         Write-WatchEvent "qwen_loading" "An identified model/launcher is already present; no duplicate cold start."
         return $false
     }
+    $launchArgs = @("-NoLogo", "-NoProfile", "-File", $target.Launcher)
+    if ($target.Args -and $target.Args.Count -gt 0) {
+        $launchArgs += @($target.Args)
+    }
     $launcher = Start-Process -FilePath $pwsh `
-        -ArgumentList @(
-            "-NoLogo", "-NoProfile", "-File", $qwenStart
-        ) `
-        -WorkingDirectory (Split-Path (Split-Path $qwenStart -Parent) -Parent) `
+        -ArgumentList $launchArgs `
+        -WorkingDirectory $target.WorkDir `
         -WindowStyle Normal `
         -PassThru
     $script:qwenStartup = $launcher
@@ -227,21 +341,21 @@ function Start-Qwen {
             Start-Sleep -Milliseconds 500
             $process = Get-QwenListenerProcess
             if ($launcher.HasExited -and -not $process) {
-                throw "Qwen launcher exited before :8888 became ready."
+                throw "EXL3 launcher ($($target.ModelId)) exited before :8888 became ready."
             }
         }
-        if (-not $process) { throw "Qwen did not become ready on :8888 within four minutes." }
+        if (-not $process) { throw "EXL3 model ($($target.ModelId)) did not become ready on :8888 within four minutes." }
         if (Test-QwenStartHeld) {
             Stop-QwenStartup $launcher
             return $false
         }
         Set-QwenReceipt $process
-        Write-WatchEvent "qwen_start" "Started qwen3.8-27b-exl3-3.5bpw pid=$($process.ProcessId) with the launcher's default drafting."
+        Write-WatchEvent "qwen_start" "Started $($target.ModelId) pid=$($process.ProcessId) on :8888."
         return $true
     } catch {
         $failure = $_
         try { Stop-QwenStartup $launcher }
-        catch { throw "Qwen startup failed ($($failure.Exception.Message)); cleanup failed: $($_.Exception.Message)" }
+        catch { throw "EXL3 startup failed ($($failure.Exception.Message)); cleanup failed: $($_.Exception.Message)" }
         throw $failure
     }
 }
@@ -264,7 +378,8 @@ function Read-GymGlance {
     if (-not (Test-Path -LiteralPath $gymState)) { return $null }
     $nodeExe = (Get-Command node -ErrorAction Stop).Source
     $env:GODBRAIN_GYM_STATE = $gymState
-    $js = 'const fs=require("fs");const s=JSON.parse(fs.readFileSync(process.env.GODBRAIN_GYM_STATE,"utf8"));process.stdout.write(JSON.stringify({pid:s.pid||null,status:s.status||null,lastError:s.lastError?String(s.lastError):null,taskId:(s.active&&s.active.taskId)||null,attempts:(s.stats&&s.stats.attempts)||null,infrastructureErrors:(s.stats&&s.stats.infrastructureErrors)||null,updatedAt:s.updatedAt||null}));'
+    $env:GODBRAIN_SYSTEMS_STATE = $systemsState
+    $js = 'const fs=require("fs");const s=JSON.parse(fs.readFileSync(process.env.GODBRAIN_GYM_STATE,"utf8"));let sys=null;try{if(process.env.GODBRAIN_SYSTEMS_STATE&&fs.existsSync(process.env.GODBRAIN_SYSTEMS_STATE))sys=JSON.parse(fs.readFileSync(process.env.GODBRAIN_SYSTEMS_STATE,"utf8"));}catch{}process.stdout.write(JSON.stringify({pid:s.pid||null,status:s.status||null,lastError:s.lastError?String(s.lastError):null,taskId:(s.active&&s.active.taskId)||null,attempts:(s.stats&&s.stats.attempts)||null,infrastructureErrors:(s.stats&&s.stats.infrastructureErrors)||null,updatedAt:s.updatedAt||null,systemsStatus:(sys&&sys.status)||null,systemsLastError:(sys&&sys.lastError)?String(sys.lastError):null,systemsUpdatedAt:(sys&&sys.updatedAt)||null}));'
     $json = & $nodeExe -e $js
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
         throw "Gym state could not be read safely; no model or worker start."
@@ -399,7 +514,6 @@ function Start-Gym {
             "-NoLogo", "-NoProfile", "-File", $gymDoor,
             "-Continuous", "-NoDashboard",
             "-Endpoint", "http://127.0.0.1:8888/v1",
-            "-Model", "qwen3.8-27b-exl3-3.5bpw",
             "-MaxAttempts", "4"
         ) `
         -WorkingDirectory $RepoRoot `
@@ -408,7 +522,7 @@ function Start-Gym {
         -PassThru
     $script:gymLaunch = @{ Pid = [int]$started.Id; At = Get-Date }
     $script:gymLaunch | ConvertTo-Json -Compress | Set-Content -LiteralPath $gymReceipt
-    Write-WatchEvent "gym_start" "Started the persistent frontend gym worker pid=$($started.Id)."
+    Write-WatchEvent "gym_start" "Started the persistent Creation Lab worker pid=$($started.Id) (auto-discovering :8888 model)."
 }
 
 $lastPauseState = $false
@@ -428,6 +542,8 @@ try {
     $imaKey = ""
     if ($state -and $state.lastError -match "illegal memory access|cudaErrorIllegalAddress") {
         $imaKey = "$($state.infrastructureErrors)|$($state.updatedAt)|$($state.lastError)"
+    } elseif ($state -and $state.systemsLastError -match "illegal memory access|cudaErrorIllegalAddress") {
+        $imaKey = "systems|$($state.systemsUpdatedAt)|$($state.systemsLastError)"
     }
 
     if ($imaKey -and -not $script:cudaUnsafe) {
@@ -480,6 +596,7 @@ try {
         manualPause = [bool]$pause.manual_pause
         cs2Sleep = [bool]$pause.cs2_sleep
         gymStatus = if ($state) { $state.status } else { "unknown" }
+        systemsStatus = if ($state -and $state.systemsStatus) { $state.systemsStatus } else { $null }
         attempts = if ($state) { $state.attempts } else { $null }
         infrastructureErrors = if ($state) { $state.infrastructureErrors } else { $null }
         cudaUnsafe = [bool]$script:cudaUnsafe

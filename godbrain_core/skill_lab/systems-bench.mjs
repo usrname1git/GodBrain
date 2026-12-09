@@ -17,6 +17,7 @@ import {
   mouthShouldHold,
   readSystemsState,
   selectEndpoint,
+  selectTrackLessons,
 } from './systems-gym.mjs';
 import { acquireRunLock, writeJson } from './gym-core.mjs';
 
@@ -686,10 +687,13 @@ export async function runSystemsBenchmark({
       : (model || 'mock-model');
     const state = mode === 'trained' ? await readSystemsState(workDir) : { lessons: [] };
     const lessons = mode === 'trained' ? (state.lessons ?? []) : [];
+    const injectedLessonKeys = new Set();
 
     const startedAt = new Date().toISOString();
     const results = [];
     for (const task of tasks) {
+      const taskLessons = selectTrackLessons(lessons, task.track, 3);
+      for (const l of taskLessons) injectedLessonKeys.add(`${l.courseId}:${l.sourceHash ?? ''}`);
       let previousCode = null;
       let feedback = null;
       let passed = false;
@@ -775,7 +779,8 @@ export async function runSystemsBenchmark({
       suite,
       track,
       model: resolvedModel,
-      lessonCountInjected: lessons.length,
+      lessonCountInjected: injectedLessonKeys.size,
+      lessonCountAvailable: lessons.length,
       maxAttempts,
       maxTokens,
       overall: summarize(results),

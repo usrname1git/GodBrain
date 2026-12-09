@@ -114,8 +114,8 @@ export function extractCodeBlock(raw) {
   return text + '\n';
 }
 
-export async function cs2ShouldSleep() {
-  if (process.platform === 'win32') {
+export async function cs2ShouldSleep(rootDir = repoRoot) {
+  if (rootDir === repoRoot && process.platform === 'win32') {
     try {
       const { stdout } = await execute('tasklist.exe', ['/FI', 'IMAGENAME eq CS2.exe', '/NH'], {
         timeout: 4000, windowsHide: true, maxBuffer: 8000,
@@ -123,15 +123,12 @@ export async function cs2ShouldSleep() {
       if (/\bCS2\.exe\b/i.test(stdout)) return true;
     } catch {}
   }
-  const pauseFile = path.join(repoRoot, 'logs', 'cs2-pause.json');
+  const pauseFile = path.join(rootDir, 'logs', 'cs2-pause.json');
   try {
     const raw = await fs.readFile(pauseFile, 'utf8');
     const parsed = JSON.parse(raw);
     if (typeof parsed?.paused !== 'boolean') return true; // Fail closed on malformed pause file
-    if (!parsed.paused || parsed.last_action === 'resume-now') return false;
-    const seen = Date.parse(parsed.last_seen || parsed.at || '');
-    if (!Number.isFinite(seen)) return true;
-    return (Date.now() - seen) < 10 * 60 * 1000;
+    return parsed.paused && parsed.last_action !== 'resume-now';
   } catch (err) {
     if (err?.code !== 'ENOENT') return true; // Fail closed on unreadable/corrupt pause file
   }
@@ -179,11 +176,56 @@ export async function discoverModel(endpoint, explicitModel, signal = null) {
   return id;
 }
 
+export function selectTrackLessons(lessons, track, limit = 3) {
+  return (lessons ?? []).filter(l => l.track === track).slice(-limit);
+}
+
+export function extractLessonIdiom(course, code) {
+  const src = String(code ?? '');
+  const parts = [];
+  if (course.track === 'powershell') {
+    const fns = [...src.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)].map(m => m[1]).slice(0, 5);
+    if (fns.length) parts.push(`fns=[${fns.join(', ')}]`);
+    const guards = [];
+    if (/Set-StrictMode\s+-Version\s+Latest/i.test(src)) guards.push('StrictMode Latest');
+    if (/\[CmdletBinding\(\)\]/i.test(src)) guards.push('CmdletBinding');
+    if (/\[ordered\]@\{/i.test(src)) guards.push('[ordered]@{}');
+    if (/Generic\.(?:List|HashSet|Dictionary)/i.test(src)) guards.push('.NET Generic collections');
+    if (/\[pscustomobject\]@\{/i.test(src)) guards.push('[pscustomobject]');
+    if (guards.length) parts.push(`idioms=[${guards.join(', ')}]`);
+  } else if (course.track === 'cpp') {
+    const hdrs = [...src.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)].map(m => m[1]).slice(0, 8);
+    if (hdrs.length) parts.push(`headers=<${hdrs.join(',')}>`);
+    const types = [...src.matchAll(/^\s*(?:class|struct)\s+([A-Za-z_]\w*)/gm)].map(m => m[1]).slice(0, 4);
+    if (types.length) parts.push(`types=[${types.join(', ')}]`);
+    const patterns = [];
+    if (/\bstd::optional\b/.test(src)) patterns.push('std::optional');
+    if (/\bstd::variant\b/.test(src)) patterns.push('std::variant');
+    if (/\bstd::string_view\b/.test(src)) patterns.push('string_view');
+    if (/\bnoexcept\b/.test(src)) patterns.push('noexcept');
+    if (/\bstatic_cast\b/.test(src)) patterns.push('explicit static_cast (/W4 /WX)');
+    if (patterns.length) parts.push(`idioms=[${patterns.join(', ')}]`);
+  } else if (course.track === 'rust') {
+    const uses = [...src.matchAll(/^\s*use\s+([^;]+);/gm)].map(m => m[1].trim()).slice(0, 4);
+    if (uses.length) parts.push(`use=[${uses.join('; ')}]`);
+    const pubs = [...src.matchAll(/^\s*pub\s+(?:struct|enum|fn)\s+([A-Za-z_]\w*)/gm)].map(m => m[1]).slice(0, 6);
+    if (pubs.length) parts.push(`pub=[${pubs.join(', ')}]`);
+    const patterns = [];
+    if (/\bchecked_(?:add|sub|mul|shl)\b/.test(src)) patterns.push('checked arithmetic');
+    if (/\bsaturating_(?:add|sub)\b/.test(src)) patterns.push('saturating arithmetic');
+    if (/\bResult<[^,>]+,\s*String>/.test(src)) patterns.push('Result<_, String>');
+    if (patterns.length) parts.push(`idioms=[${patterns.join(', ')}]`);
+  }
+  const lineCount = src.split('\n').length;
+  const body = parts.length ? parts.join(' | ') : `${course.discipline} verified (${lineCount} lines)`;
+  return body.length > 260 ? `${body.slice(0, 257)}...` : body;
+}
+
 export async function generateCandidate({ endpoint, model, course, feedback, previousCode, lessons, maxTokens, timeoutSec, temperature, signal = null }) {
-  const sameTrackLessons = (lessons ?? []).filter(l => l.track === course.track).slice(-3);
+  const sameTrackLessons = selectTrackLessons(lessons, course.track, 3);
   const lessonHint = sameTrackLessons.length
     ? `\nVerified passing idioms from your earlier ${course.discipline} lessons:\n` +
-      sameTrackLessons.map(l => `- ${l.courseId}: ${l.summary}`).join('\n')
+      sameTrackLessons.map(l => `- ${l.courseId}: ${l.idiom || l.summary}`).join('\n')
     : '';
   const system = [
     `You are a senior systems engineer solving a ${course.discipline} course inside GodBrain Systems & Script University.`,
@@ -343,31 +385,6 @@ export async function runSystemsRound({
         code = generated?.code ?? '';
         truncated = Boolean(generated?.truncated);
       }
-      if (signal?.aborted) {
-        state.status = 'idle';
-        state.active = null;
-        state.updatedAt = new Date().toISOString();
-        await writeJson(path.join(workDir, 'state.json'), state);
-        return { courseId: course.id, skipped: 'stopped', passed: false };
-      }
-      if (truncated) {
-        evalRes = {
-          passed: false,
-          infraError: false,
-          splits: [{
-            split: 'generate',
-            stage: 'truncated',
-            passed: false,
-            detail: `Output hit max_tokens=${maxTokens} before finishing. Write a more concise, compact implementation without redundant helpers or verbose comments.`,
-          }],
-        };
-      } else {
-        state.status = 'evaluating';
-        state.updatedAt = new Date().toISOString();
-        await writeJson(path.join(workDir, 'state.json'), state);
-
-        evalRes = await evaluateSystemsCourse(course, code);
-      }
     } catch (err) {
       if (signal?.aborted) {
         state.status = 'idle';
@@ -382,6 +399,39 @@ export async function runSystemsRound({
       state.updatedAt = new Date().toISOString();
       await writeJson(path.join(workDir, 'state.json'), state);
       return { courseId: course.id, backendError: true, error: state.lastError, passed: false };
+    }
+    if (signal?.aborted) {
+      state.status = 'idle';
+      state.active = null;
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      return { courseId: course.id, skipped: 'stopped', passed: false };
+    }
+    if (truncated) {
+      evalRes = {
+        passed: false,
+        infraError: false,
+        splits: [{
+          split: 'generate',
+          stage: 'truncated',
+          passed: false,
+          detail: `Output hit max_tokens=${maxTokens} before finishing. Write a more concise, compact implementation without redundant helpers or verbose comments.`,
+        }],
+      };
+    } else {
+      state.status = 'evaluating';
+      state.updatedAt = new Date().toISOString();
+      await writeJson(path.join(workDir, 'state.json'), state);
+      try {
+        evalRes = await evaluateSystemsCourse(course, code);
+      } catch (err) {
+        state.status = 'infra_error';
+        state.active = null;
+        state.lastError = `Evaluator error: ${String(err?.message || err)}`;
+        state.updatedAt = new Date().toISOString();
+        await writeJson(path.join(workDir, 'state.json'), state);
+        return { courseId: course.id, infraError: true, detail: state.lastError, passed: false };
+      }
     }
     if (evalRes.infraError) {
       state.status = 'infra_error';
@@ -409,6 +459,7 @@ export async function runSystemsRound({
       const artifact = path.join(lessonDir, `${course.id}-${hash.slice(0, 12)}-${course.fileName}`);
       await fs.writeFile(artifact, code, 'utf8');
       if (!state.lessons.some(l => l.courseId === course.id && l.sourceHash === hash)) {
+        const idiom = extractLessonIdiom(course, code);
         state.lessons.push({
           courseId: course.id,
           track: course.track,
@@ -417,7 +468,8 @@ export async function runSystemsRound({
           artifact,
           at: new Date().toISOString(),
           attemptsUsed: attempt,
-          summary: `Passed ${course.discipline} practice+transfer in ${attempt} attempt(s) (${code.split('\n').length} lines).`,
+          idiom,
+          summary: `${idiom} (${attempt} attempt(s), ${code.split('\n').length} lines)`,
         });
       }
       state.courses[course.id] = rec;

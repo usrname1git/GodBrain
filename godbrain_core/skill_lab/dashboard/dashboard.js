@@ -98,11 +98,21 @@ function syncTrainingControls(data) {
   const tabTrack = activeTab === 'systems' ? 'systems' : 'frontend';
   const live = ['generating','evaluating','learning','consulting_tutor','systems_training'].includes(data.status);
   const armed = Boolean(data.trainingPaused && live);
+  const switchingToFrontend = !data.trainingPaused && data.status === 'systems_training' && activeTrack === 'frontend';
+  const switchingToSystems = !data.trainingPaused && ['generating','evaluating','learning','consulting_tutor'].includes(data.status) && activeTrack === 'systems';
   const toggleBtn = $('trainingToggle');
   if (armed) {
     toggleBtn.textContent = 'PAUSE ARMED — WAIT';
     toggleBtn.dataset.action = 'armed';
     toggleBtn.dataset.targetTrack = activeTrack;
+  } else if (switchingToFrontend) {
+    toggleBtn.textContent = 'SWITCHING TO FRONTEND — WAIT';
+    toggleBtn.dataset.action = 'armed';
+    toggleBtn.dataset.targetTrack = 'frontend';
+  } else if (switchingToSystems) {
+    toggleBtn.textContent = 'SWITCHING TO SYSTEMS — WAIT';
+    toggleBtn.dataset.action = 'armed';
+    toggleBtn.dataset.targetTrack = 'systems';
   } else if (tabTrack === 'systems') {
     if (!data.trainingPaused && activeTrack === 'systems') {
       toggleBtn.textContent = 'PAUSE & SAVE SYSTEMS';
@@ -133,7 +143,7 @@ function syncTrainingControls(data) {
     }
   }
   toggleBtn.dataset.paused = String(Boolean(data.trainingPaused));
-  toggleBtn.dataset.armed = String(armed);
+  toggleBtn.dataset.armed = String(armed || switchingToFrontend || switchingToSystems);
   const stopBtn = $('trainingStopQwen');
   stopBtn.hidden = Boolean(data.trainingPaused && data.trainingStopQwen);
   stopBtn.textContent = data.trainingPaused ? 'STOP MODEL (WHEN IDLE)' : 'PAUSE, SAVE & STOP MODEL';
@@ -329,7 +339,7 @@ $('trainingToggle').addEventListener('click',async()=>{
   const button=$('trainingToggle');
   if(button.disabled)return;
   if(button.dataset.armed==='true'){
-    $('updated').textContent='Pause is armed. Wait until this generate finishes.';
+    $('updated').textContent='Transition armed. Wait until this generate finishes.';
     return;
   }
   button.disabled=true;

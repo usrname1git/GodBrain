@@ -1,4 +1,4 @@
-// Systems & Script University curriculum: 36 progressive native engineering courses (12 per track)
+// Systems & Script University curriculum: 39 progressive native engineering courses (12 + L13 capstone per track)
 // across PowerShell 7 (StrictMode + AST), C++17 (MSVC /W4 /WX), and Rust 2021 (-D warnings).
 // Every course runs dual-split (practice + transfer) deterministic tests in an isolated temp dir.
 

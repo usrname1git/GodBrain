@@ -1082,6 +1082,15 @@ export async function runPractice(options, dependencies) {
     await prepareState(state);
     await saveState(workDir, state);
     await appendEvent(workDir, { type: 'worker_started', pid: process.pid, resumed: Boolean(state.active) });
+    const waitInterruptible = async (totalMs, shouldWake) => {
+      const total = Math.max(0, totalMs);
+      if (total === 0) return;
+      const step = Math.min(total, 1000);
+      for (let waited = 0; waited < total; waited += step) {
+        await delay(Math.min(step, total - waited), undefined, { signal });
+        if (await shouldWake()) break;
+      }
+    };
     while (continuous || roundCount < rounds) {
       signal.throwIfAborted();
       const paused = await pauseReason();
@@ -1089,12 +1098,7 @@ export async function runPractice(options, dependencies) {
         state.status = 'paused';
         state.lastError = paused;
         await saveState(workDir, state);
-        const totalWait = Math.max(retryMs, 500);
-        const step = Math.min(totalWait, 1000);
-        for (let waited = 0; waited < totalWait; waited += step) {
-          await delay(Math.min(step, totalWait - waited), undefined, { signal });
-          if (!(await pauseReason())) break;
-        }
+        await waitInterruptible(Math.max(retryMs, 500), async () => !(await pauseReason()));
         continue;
       }
       if (!explicitTask) {
@@ -1105,10 +1109,12 @@ export async function runPractice(options, dependencies) {
           if (alt === 'switched' || await pauseReason()) continue;
           if (alt === 'retry' || alt === 'skipped') {
             if (alt === 'retry' && !continuous) break;
-            await delay(Math.max(retryMs, 500), undefined, { signal });
+            await waitInterruptible(Math.max(retryMs, 500), async () => Boolean(await pauseReason()) || !(await hasAlternateWork()));
             continue;
           }
-          if (continuous || roundCount < rounds) await delay(intervalMs, undefined, { signal });
+          if (continuous || roundCount < rounds) {
+            await waitInterruptible(intervalMs, async () => Boolean(await pauseReason()) || !(await hasAlternateWork()));
+          }
           continue;
         }
       }
@@ -1132,12 +1138,7 @@ export async function runPractice(options, dependencies) {
             state.status = autoplay ? 'ladder_complete' : 'autoplay_off';
             state.lastError = null;
             await saveState(workDir, state);
-            const totalWait = Math.max(retryMs, 5000);
-            const step = Math.min(totalWait, 1000);
-            for (let waited = 0; waited < totalWait; waited += step) {
-              await delay(Math.min(step, totalWait - waited), undefined, { signal });
-              if ((!explicitTask && await hasAlternateWork()) || (await pauseReason())) break;
-            }
+            await waitInterruptible(Math.max(retryMs, 5000), async () => (!explicitTask && await hasAlternateWork()) || Boolean(await pauseReason()));
             continue;
           }
           state.active = {
