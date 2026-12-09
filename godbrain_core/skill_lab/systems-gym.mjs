@@ -74,6 +74,12 @@ export function systemsSummary(state) {
   });
   const masteredCount = courses.filter(c => c.status === 'mastered').length;
   const blockedCount = courses.filter(c => c.status === 'blocked').length;
+  const masteredIds = new Set(courses.filter(c => c.status === 'mastered').map(c => c.id));
+  const hasEligible = courses.some(c =>
+    c.status !== 'mastered' &&
+    c.status !== 'blocked' &&
+    c.prerequisites.every(p => masteredIds.has(p)),
+  );
   return {
     programId: SYSTEMS_PROGRAM.id,
     programTitle: SYSTEMS_PROGRAM.title,
@@ -84,7 +90,7 @@ export function systemsSummary(state) {
     masteredCount,
     blockedCount,
     maxCourseFails: DEFAULT_MAX_COURSE_FAILS,
-    programStatus: masteredCount === courses.length ? 'graduated' : (blockedCount > 0 && masteredCount + blockedCount === courses.length ? 'needs_review' : 'enrolled'),
+    programStatus: masteredCount === courses.length ? 'graduated' : (blockedCount > 0 && !hasEligible ? 'needs_review' : 'enrolled'),
     stats: state?.stats ?? { attempts: 0, passed: 0, failed: 0 },
     lessonCount: (state?.lessons ?? []).length,
     courses,
@@ -617,6 +623,14 @@ export async function runSystemsRound({
           state.active.advice = rec.tutorDiagnosis;
         }
       } catch (tutorErr) {
+        if (signal?.aborted) {
+          state.courses[course.id] = rec;
+          state.status = 'idle';
+          state.active = null;
+          state.updatedAt = new Date().toISOString();
+          await writeJson(path.join(workDir, 'state.json'), state);
+          return { courseId: course.id, skipped: 'stopped', passed: false };
+        }
         if (!rec.tutorDiagnosis) {
           rec.tutorDiagnosis = `Tutor diagnosis unavailable: ${String(tutorErr?.message || tutorErr)}`;
           rec.tutorAt = new Date().toISOString();

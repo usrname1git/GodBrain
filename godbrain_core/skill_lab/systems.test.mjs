@@ -391,3 +391,50 @@ test('abort-run.json immediately aborts an in-flight alternate-track run without
     await fs.rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('systemsSummary reports needs_review when blocked prerequisites stall all tracks, and abort during tutor does not poison tutorDiagnosis', async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-sys-tutor-abort-'));
+  try {
+    // Blocking the 3 root courses halts all downstream prerequisites -> programStatus must be needs_review.
+    const stalledState = {
+      courses: {
+        'ps-kv-config-parser-v1': { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' },
+        'cpp-ini-parser-v1': { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' },
+        'rust-semver-matcher-v1': { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' },
+      },
+      lessons: [],
+      stats: { attempts: 60, passed: 0, failed: 60 },
+    };
+    const rootIds = SYSTEMS_COURSES.filter(c => c.prerequisites.length === 0).map(c => c.id);
+    for (const id of rootIds) {
+      stalledState.courses[id] = { attempts: 20, passed: 0, failed: 20, blockedAt: '2026-12-09T00:00:00Z' };
+    }
+    assert.equal(systemsSummary(stalledState).programStatus, 'needs_review');
+
+    // Aborting while consulting_tutor on hitCap must not persist abort text as tutorDiagnosis or mark blockedAt.
+    const controller = new AbortController();
+    const course = getSystemsCourse('ps-kv-config-parser-v1');
+    const abortedRes = await runSystemsRound({
+      workDir,
+      lockDir: workDir,
+      endpoint: 'http://127.0.0.1:8888/v1',
+      model: 'mock-model',
+      courseId: course.id,
+      maxAttempts: 2,
+      maxCourseFails: 1,
+      tutorEvery: 1,
+      signal: controller.signal,
+      generator: async () => 'function Parse-StrictConfig { param([string]$Text) return @{} }\n',
+      tutor: async () => {
+        controller.abort(new Error('Operator aborted active run'));
+        throw controller.signal.reason;
+      },
+    });
+    assert.equal(abortedRes.skipped, 'stopped');
+    const saved = await readSystemsState(workDir);
+    assert.equal(saved.courses[course.id].blockedAt ?? null, null);
+    assert.equal(saved.courses[course.id].tutorDiagnosis ?? null, null);
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});
