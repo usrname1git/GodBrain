@@ -1,0 +1,32 @@
+name: CLA Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  cla-check:
+    name: CLA Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Contributor License Agreement in PR description
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$PR_AUTHOR" = "usrname1git" ] || [ "$PR_AUTHOR" = "autom8edIT" ]; then
+            echo "Repository owner ($PR_AUTHOR) — CLA check passed automatically."
+            exit 0
+          fi
+          REQUIRED="I agree to the Contributor License Agreement in CONTRIBUTING.md."
+          if printf '%s\n' "$PR_BODY" | tr -d '\r' | grep -Fxiq "$REQUIRED"; then
+            echo "CLA acceptance confirmed for $PR_AUTHOR."
+            exit 0
+          fi
+          echo "::error::Missing required CLA acceptance line in PR description."
+          echo "Add this exact line on its own line in your PR description (see CONTRIBUTING.md):"
+          echo "  $REQUIRED"
+          exit 1
