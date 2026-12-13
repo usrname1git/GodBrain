@@ -221,6 +221,26 @@ int main(int argc, char** argv) {
         check(phone_desk::model_status(8871, json::object(), {{"ok", true}, {"ready", false}, {"model", "Qwen-Image"}})["state"] == "unready", "Unready image API became ready");
         check(phone_desk::model_status(8871, json::object(), {{"ok", true}, {"model", "Qwen-Image"}, {"loaded", false}})["detail"]
               .get<std::string>().find("unloaded") != std::string::npos, "Idle image API became loaded");
+        const json gym_paused = phone_desk::gym_status(true,
+            {{"paused", true}, {"activeTrack", "systems"}},
+            {{"status", "needs_review"}, {"courses", {
+                {"c1", {{"masteredAt", "2026-12-09T00:00:00Z"}, {"attempts", 3}, {"passed", 1}}},
+                {"c2", {{"blockedAt", "2026-12-09T01:00:00Z"}, {"attempts", 20}, {"passed", 0}}},
+            }}});
+        check(gym_paused.size() == 2 && gym_paused[0]["name"] == "Creation Lab" && gym_paused[0]["state"] == "paused",
+              "Paused Creation Lab misreported");
+        check(gym_paused[1]["name"] == "Systems University" && gym_paused[1]["state"] == "unready" &&
+              gym_paused[1]["detail"].get<std::string>().find("1 mastered / 1 blocked") != std::string::npos,
+              "Systems University needs_review summary misreported");
+        const json gym_active = phone_desk::gym_status(true,
+            {{"paused", false}, {"activeTrack", "systems"}},
+            {{"status", "generating"}, {"active", {{"courseId", "cpp-spec-1"}, {"attempt", 2}}}, {"courses", json::object()}});
+        check(gym_active[0]["state"] == "busy" && gym_active[1]["state"] == "busy" &&
+              gym_active[1]["detail"].get<std::string>().find("cpp-spec-1 #2") != std::string::npos,
+              "Active Systems University generation misreported");
+        const json gym_down = phone_desk::gym_status(false, json(), json());
+        check(gym_down[0]["state"] == "stopped" && gym_down[1]["state"] == "unknown",
+              "Stopped Creation Lab without state misreported");
         std::cout << "PASS: Phone Desk authorization, proxy lineage, bounded owner recovery, readiness and path redaction\n";
         return 0;
     } catch (const std::exception& error) {

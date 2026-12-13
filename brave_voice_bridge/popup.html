@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>GodBrain Voice Bridge</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      background: #0a111c;
+      color: #f4f6f8;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+    }
+    h1 {
+      margin: 0 0 8px 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .muted { color: #8fa4c4; font-size: 12px; }
+    .card {
+      background: #122033;
+      border: 1px solid #1e3350;
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .row { display: flex; justify-content: space-between; margin-bottom: 4px; gap: 8px; }
+    .ok { color: #5ce1a6; font-weight: 600; }
+    .err { color: #ff6b81; font-weight: 600; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      background: #070d16;
+      color: #f4f6f8;
+      border: 1px solid #263e60;
+      border-radius: 4px;
+      padding: 6px 8px;
+      margin: 6px 0 8px 0;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+    }
+    .actions { display: flex; gap: 8px; }
+    button {
+      flex: 1;
+      border: 0;
+      border-radius: 4px;
+      padding: 7px 10px;
+      cursor: pointer;
+      font-weight: 600;
+      color: #f4f6f8;
+      background: #1c314e;
+    }
+    button.primary { background: #bf0a30; }
+    pre {
+      margin: 8px 0 0 0;
+      padding: 8px;
+      background: #070d16;
+      border-radius: 4px;
+      max-height: 150px;
+      overflow: auto;
+      white-space: pre-wrap;
+      font-size: 11px;
+      color: #c9d6ea;
+    }
+  </style>
+</head>
+<body>
+  <h1>GodBrain Voice Bridge</h1>
+  <div class="card">
+    <div class="row"><span class="muted">Bridge (:8089)</span><span id="bridge-state" class="err">Checking...</span></div>
+    <div class="row"><span class="muted">Foodora tab</span><span id="tab-state" class="muted">None</span></div>
+    <div class="muted" id="detail-line">Cart-only mode: never clicks final Pay.</div>
+  </div>
+  <div class="card">
+    <label class="muted" for="token-input">Bridge Token (from Command Center → Voice → Copy Token)</label>
+    <input id="token-input" type="password" placeholder="Paste logs/voice-bridge-token.txt">
+    <div class="actions">
+      <button id="save-btn" class="primary">Save &amp; Connect</button>
+      <button id="test-btn">Test Foodora</button>
+    </div>
+    <pre id="test-out" hidden></pre>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -12,7 +12,7 @@ param(
     [switch]$Status,
     [switch]$ControlPanelHost,
     [switch]$NewInstance,
-    [ValidateSet('Status', 'Model', 'Ask', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay')]
+    [ValidateSet('Status', 'Model', 'Ask', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay', 'Voice')]
     [string]$CaptureView,
     [string]$CapturePng,
     [switch]$StatusSnapshot,
@@ -139,18 +139,18 @@ function Update-MicMark {
         $st = [MicDesk]::State()
         $script:micHot = ($st[1] -gt 0)
         if ($st[0] -eq 0) {
-            $script:micRail.ForeColor = $fieldBg
-            $script:micTip.SetToolTip($script:micRail, "No microphone")
-        } elseif ($script:micHot) {
-            $script:micRail.ForeColor = $teal
-            $script:micTip.SetToolTip($script:micRail, "Mic hot. Click to mute.")
-        } else {
             $script:micRail.ForeColor = $mute
-            $script:micTip.SetToolTip($script:micRail, "Mic muted. Click to open it.")
+            $script:micTip.SetToolTip($script:micRail, "Voice Assistant (No mic detected) — click to open")
+        } elseif ($script:micHot) {
+            $script:micRail.ForeColor = [System.Drawing.Color]::FromArgb(76, 217, 100)
+            $script:micTip.SetToolTip($script:micRail, "Voice Assistant (Mic LIVE in Windows) — click to open")
+        } else {
+            $script:micRail.ForeColor = $teal
+            $script:micTip.SetToolTip($script:micRail, "Voice Assistant (Mic MUTED in Windows) — click to open")
         }
     } catch {
         $script:micRail.ForeColor = $mute
-        $script:micTip.SetToolTip($script:micRail, "Mic unread")
+        $script:micTip.SetToolTip($script:micRail, "Voice Assistant — click to open")
     }
 }
 
@@ -1934,6 +1934,7 @@ $pageMonitor = New-Page
 $pageSamsungMonitor = New-Page
 $pageDisplayLayouts = New-Page
 $pageShare = New-Page
+$pageVoice = New-Page
 $pages.Status = $pageStatus
 $pages.Model = $pageModel
 $pages.Ask = $pageAsk
@@ -1943,6 +1944,7 @@ $pages.Monitor = $pageMonitor
 $pages.SamsungMonitor = $pageSamsungMonitor
 $pages.Layouts = $pageDisplayLayouts
 $pages.Share = $pageShare
+$pages.Voice = $pageVoice
 
 $script:railMarks = @()
 $script:railTip = New-Object System.Windows.Forms.ToolTip
@@ -1981,6 +1983,8 @@ function Show-Page([string]$name) {
         $item.Button.ForeColor = $(if ($on) { $ink } else { $mute })
     }
     if ($name -eq "Model" -and $script:modelReasoning) { Show-DeskReasoningPreference }
+    if ($script:micMark) { $script:micMark.Visible = ($name -eq "Voice") }
+    if (-not $CaptureView -and $name -eq "Voice") { Refresh-VoicePageState }
     if (-not $CaptureView -and $name -eq "Monitor" -and -not $script:monitorSnapshot -and -not $script:monitorJob) {
         if ($script:monitorPrewarmJob) {
             $script:monitorMessage.Text = "Reading Dell S2522HG... DDC/CI discovery can take several seconds."
@@ -2005,6 +2009,13 @@ Add-Rail "Clips" ([char]0xE714) 208
 Add-Rail "Share" ([char]0xE72D) 248
 Add-Rail "Monitor" ([char]0xE7F4) 296
 
+$script:micMark = New-Object System.Windows.Forms.Panel
+$script:micMark.Location = New-Object System.Drawing.Point(0, 344)
+$script:micMark.Size = New-Object System.Drawing.Size(3, 36)
+$script:micMark.BackColor = $teal
+$script:micMark.Visible = $false
+$rail.Controls.Add($script:micMark)
+
 $script:micRail = New-Object System.Windows.Forms.Button
 $script:micRail.Text = [char]0xE720
 $script:micRail.Font = New-Object System.Drawing.Font("Segoe MDL2 Assets", 14)
@@ -2016,11 +2027,7 @@ $script:micRail.Location = New-Object System.Drawing.Point(6, 344)
 $script:micRail.Size = New-Object System.Drawing.Size(40, 36)
 $script:micRail.Cursor = [System.Windows.Forms.Cursors]::Hand
 $script:micRail.Add_Click({
-    try {
-        if ($script:micHot) { [MicDesk]::SetAll($true) }
-        else { [MicDesk]::UnmuteDefault() }
-    } catch {}
-    Update-MicMark
+    Show-Page "Voice"
 })
 $rail.Controls.Add($script:micRail)
 $script:micTip = New-Object System.Windows.Forms.ToolTip
@@ -2119,11 +2126,11 @@ function Paint-Button([System.Windows.Forms.Button]$b, [bool]$primary) {
     $b.Cursor = [System.Windows.Forms.Cursors]::Hand
 }
 
-function Add-Button([System.Windows.Forms.Control]$parent, [string]$text, [int]$x, [int]$y, [int]$w, [scriptblock]$click, [bool]$primary) {
+function Add-Button([System.Windows.Forms.Control]$parent, [string]$text, [int]$x, [int]$y, [int]$w, [scriptblock]$click, [bool]$primary, [int]$h = 34) {
     $b = New-Object System.Windows.Forms.Button
     $b.Text = $text
     $b.Location = New-Object System.Drawing.Point($x, $y)
-    $b.Size = New-Object System.Drawing.Size($w, 34)
+    $b.Size = New-Object System.Drawing.Size($w, $h)
     Paint-Button $b $primary
     $b.Add_Click($click)
     $parent.Controls.Add($b)
@@ -2355,7 +2362,7 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 100
 $timer.Add_Tick({
     if ($script:deskShowEvent -and $script:deskShowEvent.WaitOne(0)) { Show-DeskFromTray }
-    Update-Status -Poll; Update-DeskAction; Update-Ask; Update-Monitor; Update-MonitorPrewarm; Update-DisplayOperation; Update-AirPlayOperation; Update-ClipShareOperation
+    Update-Status -Poll; Update-DeskAction; Update-Ask; Update-Monitor; Update-MonitorPrewarm; Update-DisplayOperation; Update-AirPlayOperation; Update-ClipShareOperation; Update-VoiceCommandJob
 })
 if (-not $CaptureView) { $timer.Start() }
 
@@ -2405,9 +2412,390 @@ $shareHint.ForeColor = $mute
 $shareHint.Text = "PNG/JPEG/WebP still images become metadata-stripped PNG (32 MiB input, 32 MP, 8192 px/side). Originals stay untouched. Serial CPU-only; no GPU.`r`n`r`nLibrary login: owner (Copy login). Sharing uses configured HTTPS; external Browser Bro access needs a separate outside-network check. Desk Copy link selects the newest live share; use the sender for an exact file. Default expiry: 7 days; files are not auto-deleted."
 $pageShare.Controls.Add($shareHint)
 
+Add-Head $pageVoice "Voice Assistant & Brave Bridge" 16
+$script:voiceStatusLabel = New-Object System.Windows.Forms.Label
+$script:voiceStatusLabel.Location = [Drawing.Point]::new(20, 46)
+$script:voiceStatusLabel.Size = [Drawing.Size]::new(($script:pageW - 40), 22)
+$script:voiceStatusLabel.ForeColor = $mute
+$script:voiceStatusLabel.Text = "Speech :8001 / Bridge :8089 status pending..."
+$pageVoice.Controls.Add($script:voiceStatusLabel)
+
+$script:voiceMicLabel = New-Object System.Windows.Forms.Label
+$script:voiceMicLabel.Text = "Input mic"
+$script:voiceMicLabel.ForeColor = $mute
+$script:voiceMicLabel.Location = [Drawing.Point]::new(20, 78)
+$script:voiceMicLabel.Size = [Drawing.Size]::new(76, 24)
+$pageVoice.Controls.Add($script:voiceMicLabel)
+
+$script:voiceDeviceBox = New-Object System.Windows.Forms.ComboBox
+$script:voiceDeviceBox.DropDownStyle = "DropDownList"
+$script:voiceDeviceBox.Location = [Drawing.Point]::new(100, 76)
+$script:voiceDeviceBox.Size = [Drawing.Size]::new(236, 26)
+$script:voiceDeviceBox.Items.Add("default") | Out-Null
+$script:voiceDeviceBox.SelectedIndex = 0
+$pageVoice.Controls.Add($script:voiceDeviceBox)
+
+$script:voiceDeviceIds = @("default")
+$script:voicePrefsPath = Join-Path $Repo "logs\voice-ui-prefs.json"
+$script:voiceStopFile = Join-Path $env:TEMP "godbrain-voice-ptt.stop"
+$script:voiceWorker = [PowerShell]::Create()
+$script:voiceJob = $null
+$script:voicePttHotkey = $null
+
+function Get-VoicePythonExe {
+    $py = (Get-Command python, python.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    return $py
+}
+
+function Read-VoiceUiPrefs {
+    $def = @{ Hotkey = "Ctrl+Alt+V"; Speak = $true; Device = "default" }
+    if (-not (Test-Path -LiteralPath $script:voicePrefsPath -PathType Leaf)) { return $def }
+    try {
+        $p = Get-Content -LiteralPath $script:voicePrefsPath -Raw | ConvertFrom-Json
+        if ($p.Hotkey -in @("Off", "Ctrl+Alt+V", "Ctrl+Shift+Space", "F8")) { $def.Hotkey = [string]$p.Hotkey }
+        if ($null -ne $p.Speak) { $def.Speak = [bool]$p.Speak }
+        if ($p.Device) { $def.Device = [string]$p.Device }
+    } catch {}
+    return $def
+}
+
+function Write-VoiceUiPrefs {
+    try {
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $script:voicePrefsPath))
+        $devIdx = $script:voiceDeviceBox.SelectedIndex
+        $devId = if ($devIdx -ge 0 -and $devIdx -lt $script:voiceDeviceIds.Count) { $script:voiceDeviceIds[$devIdx] } else { "default" }
+        $payload = @{
+            Hotkey = [string]$script:voiceHotkeyBox.SelectedItem
+            Speak  = [bool]$script:voiceSpeakBox.Checked
+            Device = $devId
+        } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($script:voicePrefsPath, $payload, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Clear-VoicePttHotkey {
+    if ($script:voicePttHotkey) {
+        try { $script:voicePttHotkey.Dispose() } catch {}
+        $script:voicePttHotkey = $null
+    }
+}
+
+function Register-VoicePttHotkey {
+    Clear-VoicePttHotkey
+    $choice = [string]$script:voiceHotkeyBox.SelectedItem
+    if (-not $choice -or $choice -eq "Off") {
+        $script:voiceHotkeyStatus.Text = "PTT hotkey: Off"
+        return
+    }
+    $spec = switch ($choice) {
+        "Ctrl+Alt+V"       { @{ Key = [uint32]0x56; Mod = [uint32]3 } }
+        "Ctrl+Shift+Space" { @{ Key = [uint32]0x20; Mod = [uint32]6 } }
+        "F8"               { @{ Key = [uint32]0x77; Mod = [uint32]0 } }
+        default            { $null }
+    }
+    if (-not $spec) { return }
+    $hk = [DeskMonitorHotkey]::new($spec.Key, $spec.Mod)
+    $hk.Add_Pressed({ Start-VoicePttRecord })
+    $script:voicePttHotkey = $hk
+    if ($hk.Register()) {
+        $script:voiceHotkeyStatus.Text = "PTT hotkey: $choice ready"
+    } else {
+        $script:voiceHotkeyStatus.Text = "PTT hotkey: $choice unavailable (err $($hk.RegistrationError))"
+    }
+}
+
+function Refresh-VoiceDevices {
+    $exe = Join-Path $Repo "godbrain_core\cpp_tools\desk-voice.exe"
+    $prevSel = if ($script:voiceDeviceBox.SelectedIndex -ge 0 -and $script:voiceDeviceBox.SelectedIndex -lt $script:voiceDeviceIds.Count) {
+        $script:voiceDeviceIds[$script:voiceDeviceBox.SelectedIndex]
+    } else { "default" }
+    $script:voiceDeviceBox.Items.Clear()
+    $script:voiceDeviceIds = @("default")
+    [void]$script:voiceDeviceBox.Items.Add("Default Windows microphone")
+    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+        try {
+            $raw = & $exe devices 2>$null
+            $parsed = ($raw -join "`n") | ConvertFrom-Json
+            if ($parsed.ok -and $parsed.devices) {
+                foreach ($d in @($parsed.devices)) {
+                    $label = [string]$d.name
+                    if ($d.muted) { $label += " [MUTED]" }
+                    if ($d.is_default) { $label = "* " + $label }
+                    [void]$script:voiceDeviceBox.Items.Add($label)
+                    $script:voiceDeviceIds += [string]$d.id
+                }
+            }
+        } catch {}
+    }
+    $idx = [Array]::IndexOf($script:voiceDeviceIds, $prevSel)
+    $script:voiceDeviceBox.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+}
+
+function Refresh-VoicePageState {
+    Update-MicMark
+    $speechUp = Test-Port 8001
+    $bridgeUp = Test-Port 8089
+    $bridgeDetail = if ($bridgeUp) {
+        try {
+            $h = Invoke-RestMethod "http://127.0.0.1:8089/health" -TimeoutSec 2
+            $tab = if ($h.bridge -and $h.bridge.connected) { "Brave connected" } else { "waiting for Brave ext" }
+            "Bridge :8089 UP ($tab)"
+        } catch { "Bridge :8089 UP" }
+    } else { "Bridge :8089 down" }
+    $speechDetail = if ($speechUp) { "Speech :8001 UP" } else { "Speech :8001 down" }
+    $micDetail = if ($script:micHot) { "Mic LIVE" } else { "Mic MUTED" }
+    $script:voiceStatusLabel.Text = "$speechDetail  |  $bridgeDetail  |  $micDetail"
+}
+
+function Start-VoiceBridgeServer {
+    if (Test-Port 8089) {
+        Refresh-VoicePageState
+        $script:voiceLogBox.AppendText("[Bridge] Already listening on 127.0.0.1:8089.`r`n")
+        return
+    }
+    $py = Get-VoicePythonExe
+    $script = Join-Path $Repo "scripts\voice_assistant.py"
+    if (-not $py -or -not (Test-Path -LiteralPath $script -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show("python or scripts\voice_assistant.py is missing.", "Voice Bridge")
+        return
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new($py)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WorkingDirectory = $Repo
+    foreach ($a in @($script, "server", "--port", "8089", "--repo", $Repo)) { $info.ArgumentList.Add($a) }
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $info
+    try {
+        if (-not $proc.Start()) { throw "Voice bridge process did not start." }
+        $script:voiceLogBox.AppendText("[Bridge] Started voice_assistant.py server on :8089 (PID $($proc.Id)).`r`n")
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("Voice bridge failed: $($_.Exception.Message)", "Voice Bridge")
+    } finally { $proc.Dispose() }
+    Start-Sleep -Milliseconds 350
+    Refresh-VoicePageState
+}
+
+function Stop-VoiceBridgeServer {
+    $proc = Get-PortListener 8089
+    if (-not $proc -or [string]$proc.CommandLine -notlike "*voice_assistant.py*") {
+        $script:voiceLogBox.AppendText("[Bridge] :8089 is already stopped.`r`n")
+        Refresh-VoicePageState
+        return
+    }
+    if (-not (Confirm-Stop "Stop Voice Bridge on :8089? Brave Voice Bridge disconnects until started again." "Voice Bridge")) { return }
+    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    $script:voiceLogBox.AppendText("[Bridge] Stopped :8089 (PID $($proc.ProcessId)).`r`n")
+    Start-Sleep -Milliseconds 250
+    Refresh-VoicePageState
+}
+
+function Copy-VoiceBridgeToken {
+    $tokFile = Join-Path $Repo "logs\voice-bridge-token.txt"
+    if (-not (Test-Path -LiteralPath $tokFile -PathType Leaf)) {
+        $py = Get-VoicePythonExe
+        $script = Join-Path $Repo "scripts\voice_assistant.py"
+        if ($py -and (Test-Path -LiteralPath $script -PathType Leaf)) {
+            & $py $script token | Out-Null
+        }
+    }
+    if (-not (Test-Path -LiteralPath $tokFile -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show("Could not find or generate logs\voice-bridge-token.txt.", "Voice Bridge")
+        return
+    }
+    $tok = ([IO.File]::ReadAllText($tokFile)).Trim()
+    if ([string]::IsNullOrWhiteSpace($tok)) {
+        [System.Windows.Forms.MessageBox]::Show("logs\voice-bridge-token.txt is empty.", "Voice Bridge")
+        return
+    }
+    [System.Windows.Forms.Clipboard]::SetText($tok)
+    $script:voiceLogBox.AppendText("[Token] Copied logs\voice-bridge-token.txt to clipboard (paste into Brave Voice Bridge popup).`r`n")
+}
+
+function Start-VoiceTextCommand([string]$Text) {
+    if ($script:voiceJob) {
+        $script:voiceLogBox.AppendText("[Voice] Busy — wait for the active voice job to finish.`r`n")
+        return
+    }
+    $clean = ($Text ?? "").Trim()
+    if ([string]::IsNullOrWhiteSpace($clean)) { return }
+    $py = Get-VoicePythonExe
+    $va = Join-Path $Repo "scripts\voice_assistant.py"
+    if (-not $py -or -not (Test-Path -LiteralPath $va -PathType Leaf)) {
+        $script:voiceLogBox.AppendText("[Voice] Missing python or scripts\voice_assistant.py.`r`n")
+        return
+    }
+    $speak = [bool]$script:voiceSpeakBox.Checked
+    $script:voiceLogBox.AppendText("> $clean`r`n")
+    $script:voiceWorker.Commands.Clear()
+    $script:voiceWorker.Streams.Error.Clear()
+    [void]$script:voiceWorker.AddScript({
+        param($PyPath, $VaPath, $CmdText, $DoSpeak)
+        $args = @($VaPath, "command", "--text", $CmdText, "--port", "8089")
+        if ($DoSpeak) { $args += "--speak" }
+        $raw = & $PyPath @args 2>&1
+        return ($raw -join "`n")
+    }).AddArgument($py).AddArgument($va).AddArgument($clean).AddArgument($speak)
+    $script:voiceJob = $script:voiceWorker.BeginInvoke()
+}
+
+function Start-VoicePttRecord {
+    if ($script:voiceJob) {
+        try { [IO.File]::WriteAllText($script:voiceStopFile, "stop") } catch {}
+        $script:voiceLogBox.AppendText("[PTT] Stop requested...`r`n")
+        return
+    }
+    $exe = Join-Path $Repo "godbrain_core\cpp_tools\desk-voice.exe"
+    $py = Get-VoicePythonExe
+    $va = Join-Path $Repo "scripts\voice_assistant.py"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        $script:voiceLogBox.AppendText("[PTT] Missing desk-voice.exe. Run .\scripts\Build-DeskVoice.ps1.`r`n")
+        return
+    }
+    if (-not (Test-Port 8001)) {
+        $script:voiceLogBox.AppendText("[PTT] Speech :8001 is down — click Speech Start first.`r`n")
+        return
+    }
+    Remove-Item -LiteralPath $script:voiceStopFile -Force -ErrorAction SilentlyContinue
+    $devIdx = $script:voiceDeviceBox.SelectedIndex
+    $devId = if ($devIdx -ge 0 -and $devIdx -lt $script:voiceDeviceIds.Count) { $script:voiceDeviceIds[$devIdx] } else { "default" }
+    $speak = [bool]$script:voiceSpeakBox.Checked
+    $wavPath = Join-Path $env:TEMP ("godbrain-ptt-" + [guid]::NewGuid().ToString("N") + ".wav")
+    $script:voiceLogBox.AppendText("[PTT] Listening... (auto-stops on silence, or press Stop / PTT hotkey again)`r`n")
+    $script:voiceWorker.Commands.Clear()
+    $script:voiceWorker.Streams.Error.Clear()
+    [void]$script:voiceWorker.AddScript({
+        param($ExePath, $PyPath, $VaPath, $Dev, $Wav, $StopPath, $DoSpeak)
+        try {
+            $recRaw = & $ExePath record --out $Wav --device $Dev --max-sec 15 --silence-ms 1400 --stop-file $StopPath 2>&1
+            $recObj = ($recRaw -join "`n") | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if (-not $recObj -or -not $recObj.ok) {
+                return "[PTT] Record failed: $($recRaw -join ' ')"
+            }
+            $args = @($VaPath, "transcribe-and-run", "--wav", $Wav, "--port", "8089")
+            if ($DoSpeak) { $args += "--speak" }
+            $resRaw = & $PyPath @args 2>&1
+            return ($resRaw -join "`n")
+        } finally {
+            Remove-Item -LiteralPath $Wav, $StopPath -Force -ErrorAction SilentlyContinue
+        }
+    }).AddArgument($exe).AddArgument($py).AddArgument($va).AddArgument($devId).AddArgument($wavPath).AddArgument($script:voiceStopFile).AddArgument($speak)
+    $script:voiceJob = $script:voiceWorker.BeginInvoke()
+}
+
+function Update-VoiceCommandJob {
+    if (-not $script:voiceJob -or -not $script:voiceJob.IsCompleted) { return }
+    $job = $script:voiceJob
+    $script:voiceJob = $null
+    try {
+        $out = @($script:voiceWorker.EndInvoke($job)) -join "`n"
+        if (-not [string]::IsNullOrWhiteSpace($out)) {
+            $parsed = $null
+            try { $parsed = $out | ConvertFrom-Json } catch {}
+            if ($parsed -and $parsed.PSObject.Properties["reply"]) {
+                $heard = if ($parsed.PSObject.Properties["text"] -and $parsed.text) { "Heard: $($parsed.text)`r`n" } else { "" }
+                $script:voiceLogBox.AppendText("${heard}Reply: $($parsed.reply)`r`n`r`n")
+            } else {
+                $script:voiceLogBox.AppendText("$($out.Trim())`r`n`r`n")
+            }
+        }
+    } catch {
+        $script:voiceLogBox.AppendText("[Voice error] $($_.Exception.GetBaseException().Message)`r`n")
+    } finally {
+        Refresh-VoicePageState
+    }
+}
+
+Add-Button $pageVoice "Refresh" 342 74 72 { Refresh-VoiceDevices; Refresh-VoicePageState } $false 28
+Add-Button $pageVoice "Unmute" 420 74 76 { try { [MicDesk]::UnmuteDefault() } catch {}; Refresh-VoicePageState } $false 28
+Add-Button $pageVoice "Mute" 502 74 74 { try { [MicDesk]::SetAll($true) } catch {}; Refresh-VoicePageState } $false 28
+
+Add-Button $pageVoice "Speech Start" 20 116 106 { Start-VoiceDoor; Refresh-VoicePageState } $true 30
+Add-Button $pageVoice "Speech Stop" 132 116 96 { Stop-VoiceDoor; Refresh-VoicePageState } $false 30
+Add-Button $pageVoice "Bridge Start" 236 116 106 { Start-VoiceBridgeServer } $true 30
+Add-Button $pageVoice "Bridge Stop" 348 116 96 { Stop-VoiceBridgeServer } $false 30
+Add-Button $pageVoice "Copy Token" 452 116 124 { Copy-VoiceBridgeToken } $true 30
+
+$voiceHkLabel = New-Object System.Windows.Forms.Label
+$voiceHkLabel.Text = "PTT hotkey"
+$voiceHkLabel.ForeColor = $mute
+$voiceHkLabel.Location = [Drawing.Point]::new(20, 162)
+$voiceHkLabel.Size = [Drawing.Size]::new(76, 22)
+$pageVoice.Controls.Add($voiceHkLabel)
+
+$script:voiceHotkeyBox = New-Object System.Windows.Forms.ComboBox
+$script:voiceHotkeyBox.DropDownStyle = "DropDownList"
+$script:voiceHotkeyBox.Items.AddRange(@("Off", "Ctrl+Alt+V", "Ctrl+Shift+Space", "F8"))
+$script:voiceHotkeyBox.Location = [Drawing.Point]::new(100, 158)
+$script:voiceHotkeyBox.Size = [Drawing.Size]::new(148, 26)
+$pageVoice.Controls.Add($script:voiceHotkeyBox)
+
+$script:voiceSpeakBox = New-Object System.Windows.Forms.CheckBox
+$script:voiceSpeakBox.Text = "Speak replies (Piper EN)"
+$script:voiceSpeakBox.ForeColor = $ink
+$script:voiceSpeakBox.BackColor = $bg
+$script:voiceSpeakBox.Location = [Drawing.Point]::new(260, 160)
+$script:voiceSpeakBox.Size = [Drawing.Size]::new(178, 24)
+$pageVoice.Controls.Add($script:voiceSpeakBox)
+
+Add-Button $pageVoice "Record (PTT)" 444 156 132 { Start-VoicePttRecord } $true 30
+
+$script:voiceHotkeyStatus = New-Object System.Windows.Forms.Label
+$script:voiceHotkeyStatus.Location = [Drawing.Point]::new(20, 192)
+$script:voiceHotkeyStatus.Size = [Drawing.Size]::new(($script:pageW - 40), 20)
+$script:voiceHotkeyStatus.ForeColor = $mute
+$script:voiceHotkeyStatus.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
+$script:voiceHotkeyStatus.Text = "PTT hotkey: not registered"
+$pageVoice.Controls.Add($script:voiceHotkeyStatus)
+
+$script:voiceCmdInput = New-Object System.Windows.Forms.TextBox
+$script:voiceCmdInput.Location = [Drawing.Point]::new(20, 220)
+$script:voiceCmdInput.Size = [Drawing.Size]::new(466, 26)
+$script:voiceCmdInput.PlaceholderText = "Test command (e.g. status, launch notepad, find burger deals on foodora)"
+Style-Box $script:voiceCmdInput
+$script:voiceCmdInput.Add_KeyDown({
+    param($s, $e)
+    if ($e.KeyCode -eq [Windows.Forms.Keys]::Enter) {
+        $e.SuppressKeyPress = $true
+        $txt = $script:voiceCmdInput.Text
+        $script:voiceCmdInput.Clear()
+        Start-VoiceTextCommand $txt
+    }
+})
+$pageVoice.Controls.Add($script:voiceCmdInput)
+
+Add-Button $pageVoice "Send" 494 218 82 {
+    $txt = $script:voiceCmdInput.Text
+    $script:voiceCmdInput.Clear()
+    Start-VoiceTextCommand $txt
+} $true 28
+
+$script:voiceLogBox = New-Object System.Windows.Forms.TextBox
+$script:voiceLogBox.Multiline = $true
+$script:voiceLogBox.ReadOnly = $true
+$script:voiceLogBox.ScrollBars = "Vertical"
+$script:voiceLogBox.Location = [Drawing.Point]::new(20, 256)
+$script:voiceLogBox.Size = [Drawing.Size]::new(($script:pageW - 40), 348)
+$script:voiceLogBox.Anchor = "Top, Bottom, Left, Right"
+$script:voiceLogBox.Font = New-Object System.Drawing.Font("Consolas", 9.5)
+Style-Box $script:voiceLogBox
+$script:voiceLogBox.Text = "Voice Assistant ready.`r`n1. Click 'Bridge Start' (:8089) + 'Copy Token' -> paste into Brave Voice Bridge popup.`r`n2. Click 'Speech Start' (:8001) for Whisper STT + Piper TTS.`r`n3. Use 'Record (PTT)' or your global PTT hotkey. Foodora runs cart-only (never clicks final Pay).`r`n`r`n"
+$pageVoice.Controls.Add($script:voiceLogBox)
+
+$voicePrefs = Read-VoiceUiPrefs
+$hkIdx = $script:voiceHotkeyBox.Items.IndexOf($voicePrefs.Hotkey)
+$script:voiceHotkeyBox.SelectedIndex = if ($hkIdx -ge 0) { $hkIdx } else { 0 }
+$script:voiceSpeakBox.Checked = [bool]$voicePrefs.Speak
+$script:voiceHotkeyBox.Add_SelectedIndexChanged({
+    Write-VoiceUiPrefs
+    if (-not $CaptureView -and -not $script:DeskUiSmoke) { Register-VoicePttHotkey }
+})
+$script:voiceSpeakBox.Add_CheckedChanged({ Write-VoiceUiPrefs })
+$script:voiceDeviceBox.Add_SelectedIndexChanged({ Write-VoiceUiPrefs })
+
 Add-Head $pageModel "Model" 16
 $modelHint = New-Object System.Windows.Forms.Label
-$modelHint.Text = "Dynamic from desk-models.json (installed on disk). Status starts/stops."
+$modelHint.Text = "Catalog + C:\nvme EXL3 auto-scan. Pick a model and click Switch Now."
 $modelHint.ForeColor = $mute
 $modelHint.Location = New-Object System.Drawing.Point(84, 55)
 $modelHint.Size = New-Object System.Drawing.Size(($script:pageW - 104), 22)
@@ -2481,15 +2869,19 @@ $exlHeading.Text = "EXL3"
 $exlHeading.Location = [Drawing.Point]::new(20, 55)
 $exlHeading.Size = [Drawing.Size]::new(60, 22)
 $pageModel.Controls.Add($exlHeading)
+Add-Button $pageModel "Switch Now" 216 16 164 {
+    Start-SelectedModel
+} $true
 Add-Button $pageModel "Reload models" 392 16 184 {
     Rebuild-DeskModelButtons
 } $false
-Rebuild-DeskModelButtons
-
 $script:modelSettingsPath = Join-Path $Repo "logs\desk-model-settings.json"
 $script:modelSettingsError = ""
 try { $script:modelProfiles = Read-DeskModelProfiles $script:modelSettingsPath }
 catch { $script:modelProfiles = @{}; $script:modelSettingsError = $_.Exception.Message }
+$savedPick = Read-DeskSelectedModel $script:modelSettingsPath
+if ($savedPick) { $script:modelPick = $savedPick }
+Rebuild-DeskModelButtons
 function Add-ModelLabel([string]$Text, [int]$Y) {
     $label = [System.Windows.Forms.Label]::new()
     $label.Text = $Text
@@ -2504,19 +2896,30 @@ $script:modelContext.Location = [Drawing.Point]::new(20, 204)
 $script:modelContext.Size = [Drawing.Size]::new(168, 26)
 Style-Box $script:modelContext
 $pageModel.Controls.Add($script:modelContext)
-Add-ModelLabel "KV cache precision (not model weight precision)" 242
+Add-ModelLabel "KV cache precision" 242
+$pageModel.Controls[$pageModel.Controls.Count - 1].Size = [Drawing.Size]::new(168, 22)
 $script:modelCache = [System.Windows.Forms.ComboBox]::new()
 $script:modelCache.DropDownStyle = "DropDownList"
 $script:modelCache.Items.AddRange(@("4", "8", "8,4", "fp16"))
 $script:modelCache.Location = [Drawing.Point]::new(20, 266)
 $script:modelCache.Size = [Drawing.Size]::new(168, 26)
 $pageModel.Controls.Add($script:modelCache)
-$script:modelMtp = [System.Windows.Forms.CheckBox]::new()
-$script:modelMtp.Text = "MTP enabled (draft window 4)"
-$script:modelMtp.ForeColor = $ink
+Add-ModelLabel "MTP draft tokens (auto-detected from config.json)" 242
+$script:modelMtpLabel = $pageModel.Controls[$pageModel.Controls.Count - 1]
+$script:modelMtpLabel.Location = [Drawing.Point]::new(208, 242)
+$script:modelMtpLabel.Size = [Drawing.Size]::new(368, 22)
+$script:modelMtp = [System.Windows.Forms.ComboBox]::new()
+$script:modelMtp.DropDownStyle = "DropDownList"
+$script:modelMtp.Items.AddRange(@("Off", "1", "2", "3", "4", "6", "8", "12"))
 $script:modelMtp.Location = [Drawing.Point]::new(208, 266)
-$script:modelMtp.Size = [Drawing.Size]::new(348, 26)
+$script:modelMtp.Size = [Drawing.Size]::new(168, 26)
 $pageModel.Controls.Add($script:modelMtp)
+$script:modelMtpNote = [System.Windows.Forms.Label]::new()
+$script:modelMtpNote.Font = [Drawing.Font]::new("Segoe UI", 8.5)
+$script:modelMtpNote.ForeColor = $mute
+$script:modelMtpNote.Location = [Drawing.Point]::new(384, 270)
+$script:modelMtpNote.Size = [Drawing.Size]::new(192, 20)
+$pageModel.Controls.Add($script:modelMtpNote)
 $script:modelVision = [System.Windows.Forms.CheckBox]::new()
 $script:modelVision.Text = "Vision tower on next 27B start (off by default)"
 $script:modelVision.ForeColor = $ink
@@ -2557,15 +2960,18 @@ function Save-DeskModelControls([switch]$MemoryOnly) {
     if (Test-DeskImageModel $script:modelPick) { return }
     $entry = Get-DeskModelCatalogEntry $script:modelPick
     $supportsVision = if ($entry -and $entry.ContainsKey("supports_vision")) { [bool]$entry.supports_vision } else { $script:modelPick -eq "27b" }
+    $mtpChoice = [string]$script:modelMtp.SelectedItem
+    $mtpEnabled = (-not [string]::IsNullOrWhiteSpace($mtpChoice)) -and ($mtpChoice -ne "Off")
     $profile = @{ Context = $script:modelContext.Text; CacheQuant = [string]$script:modelCache.SelectedItem
-        Mtp = [bool]$script:modelMtp.Checked; Budget = $script:modelBudget.Text; CpuCache = $script:modelCpuCache.Text }
+        Mtp = $mtpEnabled; Budget = $script:modelBudget.Text; CpuCache = $script:modelCpuCache.Text }
+    if ($mtpEnabled) { $profile.NumDraftTokens = [int]$mtpChoice }
     if ($supportsVision) { $profile.Vision = [bool]$script:modelVision.Checked }
     if ($script:modelPick -eq "qfn") { $profile.CpuExperts = $script:modelCpuCache.Text; $profile.CpuCache = "0" }
     [void](Get-DeskModelLaunchOptions $script:modelPick $profile)
     $script:modelProfiles[$script:modelPick] = $profile
     if (-not $MemoryOnly) {
-        Write-DeskModelProfiles $script:modelSettingsPath $script:modelProfiles
-        $script:modelSettingsHint.Text = "Saved for the next explicit Start from Status. The running model is unchanged."
+        Write-DeskModelProfiles $script:modelSettingsPath $script:modelProfiles $script:modelPick
+        $script:modelSettingsHint.Text = "Saved for the next Switch Now or Start from Status. The running model is unchanged."
     }
 }
 function Show-DeskModelControls {
@@ -2595,13 +3001,30 @@ function Show-DeskModelControls {
         } else { Get-DeskModelDefaults $script:modelPick }
         $script:modelContext.Text = [string]$profile.Context
         $script:modelCache.SelectedItem = [string]$profile.CacheQuant
-        $script:modelMtp.Checked = [bool]$profile.Mtp
+        if ($supportsMtp -and [bool]$profile.Mtp) {
+            $wantN = if ($profile.ContainsKey("NumDraftTokens") -and $profile.NumDraftTokens) {
+                [string]$profile.NumDraftTokens
+            } elseif ($script:modelPick -eq "qfn") { "3" } else { "4" }
+            if ($script:modelMtp.Items.Contains($wantN)) {
+                $script:modelMtp.SelectedItem = $wantN
+            } else {
+                $script:modelMtp.SelectedItem = "2"
+            }
+        } else {
+            $script:modelMtp.SelectedItem = "Off"
+        }
         $script:modelBudget.Text = [string]$profile.Budget
         $script:modelCpuCache.Text = if ($script:modelPick -eq "qfn") { [string]$profile.CpuExperts } elseif ($profile.ContainsKey("CpuCache")) { [string]$profile.CpuCache } else { "0" }
         $script:modelVision.Checked = $supportsVision -and $profile.ContainsKey("Vision") -and [bool]$profile.Vision
-    } else { $script:modelVision.Checked = $false }
+    } else {
+        $script:modelMtp.SelectedItem = "Off"
+        $script:modelVision.Checked = $false
+    }
     $script:modelCpuLabel.Text = if ($script:modelPick -eq "qfn") { "CPU experts (400/416/432/448/464)" } else { "RAM prefix cache GiB (reuse only)" }
-    $script:modelMtp.Text = if ($script:modelPick -eq "qfn") { "MTP enabled (draft window 3)" } else { "MTP enabled (draft window 4)" }
+    $script:modelMtpNote.Text = if (-not $enabled) { "" }
+        elseif ($supportsMtp -and $entry -and [bool]$entry.mtp_detected) { "MTP head detected (config.json)" }
+        elseif ($supportsMtp) { "MTP supported" }
+        else { "No MTP head in config.json" }
     $script:modelSettingsHint.Text = if ($script:modelSettingsError) { $script:modelSettingsError } elseif (-not $enabled) {
         "Image diffusion does not have token context or MTP controls."
     } elseif ($script:modelPick -eq "qfn") {
@@ -2616,7 +3039,7 @@ Add-Button $pageModel "Large text (~70k)" 20 370 168 {
     if (-not $supportsLarge -or $script:modelSettingsError) { return }
     $script:modelContext.Text = "71680"
     $script:modelCache.SelectedItem = "4"
-    $script:modelMtp.Checked = $false
+    $script:modelMtp.SelectedItem = "Off"
     $script:modelVision.Checked = $false
     $script:modelBudget.Text = "14.7"
     $script:modelCpuCache.Text = "4"
@@ -2626,7 +3049,7 @@ Add-Button $pageModel "Max context (kit)" 200 370 180 {
         $profile = Get-DeskModelDefaults "qfn"
         $script:modelContext.Text = [string]$profile.Context
         $script:modelCache.SelectedItem = $profile.CacheQuant
-        $script:modelMtp.Checked = $profile.Mtp
+        $script:modelMtp.SelectedItem = if ($profile.Mtp) { "3" } else { "Off" }
         $script:modelVision.Checked = $false
         $script:modelBudget.Text = $profile.Budget.ToString([Globalization.CultureInfo]::InvariantCulture)
         $script:modelCpuCache.Text = [string]$profile.CpuExperts
@@ -2643,7 +3066,7 @@ Add-Button $pageModel "Max context (kit)" 200 370 180 {
         if ($plan.context -lt 256) { throw "The planner offers no supported context on this card." }
         $script:modelContext.Text = [string]$plan.context
         $script:modelCache.SelectedItem = "4"
-        $script:modelMtp.Checked = $false
+        $script:modelMtp.SelectedItem = "Off"
         $script:modelVision.Checked = $false
         $script:modelBudget.Text = [string]$plan.budget
         $script:modelCpuCache.Text = "4"
@@ -3003,19 +3426,19 @@ $pageClips.Controls.Add($clipHint)
 Add-Button $pageClips "Scan pilot (3)" 20 116 176 { Start-ClipScan } $true
 
 Add-Head $pageMonitor "Monitor" 16
-Add-Button $pageMonitor "Samsung" 336 12 112 { Show-Page "SamsungMonitor" } $false
-Add-Button $pageMonitor "Layouts" 456 12 112 { Show-Page "Layouts" } $false
+Add-Button $pageMonitor "Samsung" 376 14 92 { Show-Page "SamsungMonitor" } $false 26
+Add-Button $pageMonitor "Layouts" 476 14 92 { Show-Page "Layouts" } $false 26
 $monitorHint = [Windows.Forms.Label]::new()
 $monitorHint.Text = "Dell S2522HG hardware controls. Apply uses readback; Cycle advances Dark Stabilizer without a current-level readout."
 $monitorHint.ForeColor = $mute
-$monitorHint.Location = [Drawing.Point]::new(20, 52)
-$monitorHint.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
+$monitorHint.Location = [Drawing.Point]::new(20, 48)
+$monitorHint.Size = [Drawing.Size]::new(($script:pageW - 40), 36)
 $pageMonitor.Controls.Add($monitorHint)
 $script:monitorMessage = [Windows.Forms.Label]::new()
 $script:monitorMessage.Text = "Open this page to read the monitor."
 $script:monitorMessage.ForeColor = $mute
-$script:monitorMessage.Location = [Drawing.Point]::new(20, 436)
-$script:monitorMessage.Size = [Drawing.Size]::new(($script:pageW - 40), 92)
+$script:monitorMessage.Location = [Drawing.Point]::new(20, 336)
+$script:monitorMessage.Size = [Drawing.Size]::new(($script:pageW - 40), 96)
 $pageMonitor.Controls.Add($script:monitorMessage)
 $script:monitorWorker = [PowerShell]::Create()
 $script:monitorJob = $null
@@ -3030,24 +3453,24 @@ $script:monitorControls = @{}
 $script:monitorApply = @{}
 $script:monitorNames = @{}
 foreach ($spec in @(
-    @{ Id = "brightness"; Name = "Brightness"; Y = 112 },
-    @{ Id = "contrast"; Name = "Contrast"; Y = 176 },
-    @{ Id = "preset"; Name = "Color preset"; Y = 240 },
-    @{ Id = "dark_stabilizer"; Name = "Dark Stabilizer"; Y = 304 }
+    @{ Id = "brightness"; Name = "Brightness"; Y = 96 },
+    @{ Id = "contrast"; Name = "Contrast"; Y = 136 },
+    @{ Id = "preset"; Name = "Color preset"; Y = 176 },
+    @{ Id = "dark_stabilizer"; Name = "Dark Stabilizer"; Y = 216 }
 )) {
     $label = [Windows.Forms.Label]::new()
     $label.Text = $spec.Name
     $label.ForeColor = $ink
-    $label.Location = [Drawing.Point]::new(20, $spec.Y)
-    $label.Size = [Drawing.Size]::new(144, 28)
+    $label.Location = [Drawing.Point]::new(20, ($spec.Y + 3))
+    $label.Size = [Drawing.Size]::new(124, 22)
     $pageMonitor.Controls.Add($label)
     $script:monitorNames[$spec.Id] = $spec.Name
     if ($spec.Id -eq "dark_stabilizer") {
         $script:monitorDarkLevels = [Windows.Forms.Label]::new()
         $script:monitorDarkLevels.Text = "Disabled / Enabled level 1-3"
         $script:monitorDarkLevels.ForeColor = $ink
-        $script:monitorDarkLevels.Location = [Drawing.Point]::new(168, $spec.Y)
-        $script:monitorDarkLevels.Size = [Drawing.Size]::new(268, 30)
+        $script:monitorDarkLevels.Location = [Drawing.Point]::new(152, ($spec.Y + 3))
+        $script:monitorDarkLevels.Size = [Drawing.Size]::new(316, 22)
         $pageMonitor.Controls.Add($script:monitorDarkLevels)
         continue
     }
@@ -3060,8 +3483,8 @@ foreach ($spec in @(
         $control = [Windows.Forms.ComboBox]::new()
         $control.DropDownStyle = "DropDownList"
     }
-    $control.Location = [Drawing.Point]::new(168, $spec.Y)
-    $control.Size = [Drawing.Size]::new(268, 30)
+    $control.Location = [Drawing.Point]::new(152, $spec.Y)
+    $control.Size = [Drawing.Size]::new(316, 26)
     $control.BackColor = $fieldBg
     $control.ForeColor = $ink
     $control.Enabled = $false
@@ -3070,8 +3493,8 @@ foreach ($spec in @(
     $apply = [Windows.Forms.Button]::new()
     $apply.Text = "Apply"
     $apply.Tag = $spec.Id
-    $apply.Location = [Drawing.Point]::new(456, ($spec.Y - 2))
-    $apply.Size = [Drawing.Size]::new(112, 34)
+    $apply.Location = [Drawing.Point]::new(476, $spec.Y)
+    $apply.Size = [Drawing.Size]::new(92, 26)
     Paint-Button $apply $true
     $apply.Enabled = $false
     $apply.Add_Click({
@@ -3087,41 +3510,41 @@ foreach ($spec in @(
     $pageMonitor.Controls.Add($apply)
     $script:monitorApply[$spec.Id] = $apply
 }
-$script:monitorRefresh = [Windows.Forms.Button]::new()
-$script:monitorRefresh.Text = "Refresh"
-$script:monitorRefresh.Location = [Drawing.Point]::new(20, 352)
-$script:monitorRefresh.Size = [Drawing.Size]::new(112, 34)
-Paint-Button $script:monitorRefresh $false
-$script:monitorRefresh.Add_Click({ Start-MonitorOperation "read" })
-$pageMonitor.Controls.Add($script:monitorRefresh)
 $script:monitorCycle = [Windows.Forms.Button]::new()
 $script:monitorCycle.Text = "Cycle (F9)"
-$script:monitorCycle.Location = [Drawing.Point]::new(456, 302)
-$script:monitorCycle.Size = [Drawing.Size]::new(112, 34)
+$script:monitorCycle.Location = [Drawing.Point]::new(476, 216)
+$script:monitorCycle.Size = [Drawing.Size]::new(92, 26)
 $script:monitorCycle.Enabled = $false
 Paint-Button $script:monitorCycle $true
 $script:monitorCycle.Add_Click({ Start-MonitorOperation "dark_stabilizer_cycle" })
 $pageMonitor.Controls.Add($script:monitorCycle)
+$script:monitorClaimHotkey = [Windows.Forms.Button]::new()
+$script:monitorClaimHotkey.Text = "Claim F9"
+$script:monitorClaimHotkey.Location = [Drawing.Point]::new(376, 256)
+$script:monitorClaimHotkey.Size = [Drawing.Size]::new(92, 26)
+Paint-Button $script:monitorClaimHotkey $false
+$script:monitorClaimHotkey.Add_Click({ Register-MonitorHotkey })
+$pageMonitor.Controls.Add($script:monitorClaimHotkey)
+$script:monitorRefresh = [Windows.Forms.Button]::new()
+$script:monitorRefresh.Text = "Refresh"
+$script:monitorRefresh.Location = [Drawing.Point]::new(476, 256)
+$script:monitorRefresh.Size = [Drawing.Size]::new(92, 26)
+Paint-Button $script:monitorRefresh $false
+$script:monitorRefresh.Add_Click({ Start-MonitorOperation "read" })
+$pageMonitor.Controls.Add($script:monitorRefresh)
 $script:monitorHotkey = [DeskMonitorHotkey]::new(0x78)
 $script:monitorHotkey.Add_Pressed({ Start-MonitorOperation "dark_stabilizer_cycle" })
 $script:monitorHotkeyHint = [Windows.Forms.Label]::new()
 $script:monitorHotkeyHint.Text = "F9 registration pending."
 $script:monitorHotkeyHint.ForeColor = $mute
-$script:monitorHotkeyHint.Location = [Drawing.Point]::new(20, 392)
-$script:monitorHotkeyHint.Size = [Drawing.Size]::new(($script:pageW - 40), 40)
+$script:monitorHotkeyHint.Location = [Drawing.Point]::new(20, 294)
+$script:monitorHotkeyHint.Size = [Drawing.Size]::new(($script:pageW - 40), 36)
 $pageMonitor.Controls.Add($script:monitorHotkeyHint)
-$script:monitorClaimHotkey = [Windows.Forms.Button]::new()
-$script:monitorClaimHotkey.Text = "Claim F9"
-$script:monitorClaimHotkey.Location = [Drawing.Point]::new(456, 352)
-$script:monitorClaimHotkey.Size = [Drawing.Size]::new(112, 34)
-Paint-Button $script:monitorClaimHotkey $false
-$script:monitorClaimHotkey.Add_Click({ Register-MonitorHotkey })
-$pageMonitor.Controls.Add($script:monitorClaimHotkey)
 $monitorNote = [Windows.Forms.Label]::new()
 $monitorNote.Text = "DDM is not required. F9 stays active while Command Center is hidden; quit releases it. No mouse hooks, automatic cycle retries or background monitor polling."
 $monitorNote.ForeColor = $mute
-$monitorNote.Location = [Drawing.Point]::new(20, 536)
-$monitorNote.Size = [Drawing.Size]::new(($script:pageW - 40), 60)
+$monitorNote.Location = [Drawing.Point]::new(20, 444)
+$monitorNote.Size = [Drawing.Size]::new(($script:pageW - 40), 54)
 $pageMonitor.Controls.Add($monitorNote)
 
 function Set-MonitorEnabled {
@@ -3346,39 +3769,39 @@ function Update-Monitor {
 $script:monitorControls.preset.Add_SelectedIndexChanged({ Set-MonitorEnabled })
 
 Add-Head $pageSamsungMonitor "Samsung C32F391" 16
-Add-Button $pageSamsungMonitor "Dell" 336 12 112 { Show-Page "Monitor" } $false
-Add-Button $pageSamsungMonitor "Layouts" 456 12 112 { Show-Page "Layouts" } $false
+Add-Button $pageSamsungMonitor "Dell" 376 14 92 { Show-Page "Monitor" } $false 26
+Add-Button $pageSamsungMonitor "Layouts" 476 14 92 { Show-Page "Layouts" } $false 26
 $samsungHint = [Windows.Forms.Label]::new()
 $samsungHint.Text = "Samsung C32F391 hardware controls (DDC/CI). Apply uses verified readback."
 $samsungHint.ForeColor = $mute
-$samsungHint.Location = [Drawing.Point]::new(20, 52)
-$samsungHint.Size = [Drawing.Size]::new(($script:pageW - 40), 36)
+$samsungHint.Location = [Drawing.Point]::new(20, 48)
+$samsungHint.Size = [Drawing.Size]::new(($script:pageW - 40), 30)
 $pageSamsungMonitor.Controls.Add($samsungHint)
 $script:samsungSnapshot = $null
 $script:samsungControls = @{}
 $script:samsungApply = @{}
 $script:samsungNames = @{}
 foreach ($spec in @(
-    @{ Id = "brightness"; Name = "Brightness"; Y = 96; Min = 0 },
-    @{ Id = "contrast"; Name = "Contrast"; Y = 144; Min = 25 },
-    @{ Id = "volume"; Name = "Volume"; Y = 192; Min = 0 },
-    @{ Id = "red_gain"; Name = "Red gain"; Y = 240; Min = 0 },
-    @{ Id = "green_gain"; Name = "Green gain"; Y = 288; Min = 0 },
-    @{ Id = "blue_gain"; Name = "Blue gain"; Y = 336; Min = 0 }
+    @{ Id = "brightness"; Name = "Brightness"; Y = 88; Min = 0 },
+    @{ Id = "contrast"; Name = "Contrast"; Y = 126; Min = 25 },
+    @{ Id = "volume"; Name = "Volume"; Y = 164; Min = 0 },
+    @{ Id = "red_gain"; Name = "Red gain"; Y = 202; Min = 0 },
+    @{ Id = "green_gain"; Name = "Green gain"; Y = 240; Min = 0 },
+    @{ Id = "blue_gain"; Name = "Blue gain"; Y = 278; Min = 0 }
 )) {
     $label = [Windows.Forms.Label]::new()
     $label.Text = $spec.Name
     $label.ForeColor = $ink
-    $label.Location = [Drawing.Point]::new(20, $spec.Y)
-    $label.Size = [Drawing.Size]::new(144, 28)
+    $label.Location = [Drawing.Point]::new(20, ($spec.Y + 3))
+    $label.Size = [Drawing.Size]::new(124, 22)
     $pageSamsungMonitor.Controls.Add($label)
     $script:samsungNames[$spec.Id] = $spec.Name
     $control = [Windows.Forms.NumericUpDown]::new()
     $control.Maximum = 100
     $control.Minimum = [int]$spec.Min
     $control.DecimalPlaces = 0
-    $control.Location = [Drawing.Point]::new(168, $spec.Y)
-    $control.Size = [Drawing.Size]::new(268, 30)
+    $control.Location = [Drawing.Point]::new(152, $spec.Y)
+    $control.Size = [Drawing.Size]::new(316, 26)
     $control.BackColor = $fieldBg
     $control.ForeColor = $ink
     $control.Enabled = $false
@@ -3387,8 +3810,8 @@ foreach ($spec in @(
     $apply = [Windows.Forms.Button]::new()
     $apply.Text = "Apply"
     $apply.Tag = $spec.Id
-    $apply.Location = [Drawing.Point]::new(456, ($spec.Y - 2))
-    $apply.Size = [Drawing.Size]::new(112, 34)
+    $apply.Location = [Drawing.Point]::new(476, $spec.Y)
+    $apply.Size = [Drawing.Size]::new(92, 26)
     Paint-Button $apply $true
     $apply.Enabled = $false
     $apply.Add_Click({
@@ -3401,22 +3824,22 @@ foreach ($spec in @(
 }
 $script:samsungRefresh = [Windows.Forms.Button]::new()
 $script:samsungRefresh.Text = "Refresh"
-$script:samsungRefresh.Location = [Drawing.Point]::new(20, 388)
-$script:samsungRefresh.Size = [Drawing.Size]::new(112, 34)
+$script:samsungRefresh.Location = [Drawing.Point]::new(476, 318)
+$script:samsungRefresh.Size = [Drawing.Size]::new(92, 26)
 Paint-Button $script:samsungRefresh $false
 $script:samsungRefresh.Add_Click({ Start-SamsungMonitorOperation "read" })
 $pageSamsungMonitor.Controls.Add($script:samsungRefresh)
 $script:samsungMessage = [Windows.Forms.Label]::new()
 $script:samsungMessage.Text = "Open this page to read the Samsung monitor."
 $script:samsungMessage.ForeColor = $mute
-$script:samsungMessage.Location = [Drawing.Point]::new(20, 434)
-$script:samsungMessage.Size = [Drawing.Size]::new(($script:pageW - 40), 100)
+$script:samsungMessage.Location = [Drawing.Point]::new(20, 356)
+$script:samsungMessage.Size = [Drawing.Size]::new(($script:pageW - 40), 90)
 $pageSamsungMonitor.Controls.Add($script:samsungMessage)
 $samsungNote = [Windows.Forms.Label]::new()
 $samsungNote.Text = "Identifies C32F391 by EDID and uses paced DDC/CI. Dell F9 Dark Stabilizer hotkey is separate."
 $samsungNote.ForeColor = $mute
-$samsungNote.Location = [Drawing.Point]::new(20, 540)
-$samsungNote.Size = [Drawing.Size]::new(($script:pageW - 40), 50)
+$samsungNote.Location = [Drawing.Point]::new(20, 456)
+$samsungNote.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
 $pageSamsungMonitor.Controls.Add($samsungNote)
 
 function Set-SamsungMonitorEnabled {
@@ -3466,12 +3889,12 @@ function Start-SamsungMonitorOperation([string]$Control, [string]$Value = "") {
 }
 
 Add-Head $pageDisplayLayouts "Display layouts" 16
-Add-Button $pageDisplayLayouts "Samsung controls" 264 12 152 { Show-Page "SamsungMonitor" } $false
-Add-Button $pageDisplayLayouts "Dell controls" 424 12 144 { Show-Page "Monitor" } $false
+Add-Button $pageDisplayLayouts "Samsung controls" 324 14 126 { Show-Page "SamsungMonitor" } $false 26
+Add-Button $pageDisplayLayouts "Dell controls" 458 14 110 { Show-Page "Monitor" } $false 26
 $layoutHint = [Windows.Forms.Label]::new()
 $layoutHint.Text = "Save the layout configured in Windows. Apply switches directly to a saved profile, without a Keep popup. Monitor picture settings are separate."
-$layoutHint.Location = [Drawing.Point]::new(20, 56)
-$layoutHint.Size = [Drawing.Size]::new(($script:pageW - 40), 48)
+$layoutHint.Location = [Drawing.Point]::new(20, 48)
+$layoutHint.Size = [Drawing.Size]::new(($script:pageW - 40), 38)
 $layoutHint.ForeColor = $mute
 $pageDisplayLayouts.Controls.Add($layoutHint)
 $script:displayWorker = [PowerShell]::Create()
@@ -3484,30 +3907,30 @@ $script:displayHotkeys = @()
 $script:displayHotkeyNames = @{}
 $script:displayHotkeyStatus = @()
 $script:displayButtons = @{}
-foreach ($spec in @(@{ Text = "Profile"; Y = 114 }, @{ Text = "New name"; Y = 162 }, @{ Text = "Hotkey"; Y = 262 })) {
+foreach ($spec in @(@{ Text = "Profile"; Y = 96 }, @{ Text = "New name"; Y = 136 }, @{ Text = "Hotkey"; Y = 176 })) {
     $label = [Windows.Forms.Label]::new()
     $label.Text = $spec.Text
-    $label.Location = [Drawing.Point]::new(20, $spec.Y)
-    $label.Size = [Drawing.Size]::new(140, 28)
+    $label.Location = [Drawing.Point]::new(20, ($spec.Y + 3))
+    $label.Size = [Drawing.Size]::new(124, 22)
     $label.ForeColor = $ink
     $pageDisplayLayouts.Controls.Add($label)
 }
 $script:displayProfilesBox = [Windows.Forms.ComboBox]::new()
 $script:displayProfilesBox.DropDownStyle = "DropDownList"
-$script:displayProfilesBox.Location = [Drawing.Point]::new(168, 112)
-$script:displayProfilesBox.Size = [Drawing.Size]::new(268, 30)
+$script:displayProfilesBox.Location = [Drawing.Point]::new(152, 96)
+$script:displayProfilesBox.Size = [Drawing.Size]::new(316, 26)
 $script:displayProfilesBox.BackColor = $fieldBg
 $script:displayProfilesBox.ForeColor = $ink
 $pageDisplayLayouts.Controls.Add($script:displayProfilesBox)
 $script:displayNameBox = [Windows.Forms.TextBox]::new()
-$script:displayNameBox.Location = [Drawing.Point]::new(168, 160)
-$script:displayNameBox.Size = [Drawing.Size]::new(268, 30)
+$script:displayNameBox.Location = [Drawing.Point]::new(152, 136)
+$script:displayNameBox.Size = [Drawing.Size]::new(316, 26)
 Style-Box $script:displayNameBox
 $pageDisplayLayouts.Controls.Add($script:displayNameBox)
 $script:displayHotkeyBox = [Windows.Forms.ComboBox]::new()
 $script:displayHotkeyBox.DropDownStyle = "DropDownList"
-$script:displayHotkeyBox.Location = [Drawing.Point]::new(168, 260)
-$script:displayHotkeyBox.Size = [Drawing.Size]::new(268, 30)
+$script:displayHotkeyBox.Location = [Drawing.Point]::new(152, 176)
+$script:displayHotkeyBox.Size = [Drawing.Size]::new(316, 26)
 $script:displayHotkeyBox.BackColor = $fieldBg
 $script:displayHotkeyBox.ForeColor = $ink
 [void]$script:displayHotkeyBox.Items.Add("None")
@@ -3518,28 +3941,28 @@ $script:displayDetails = [Windows.Forms.TextBox]::new()
 $script:displayDetails.Multiline = $true
 $script:displayDetails.ReadOnly = $true
 $script:displayDetails.ScrollBars = "Vertical"
-$script:displayDetails.Location = [Drawing.Point]::new(20, 356)
-$script:displayDetails.Size = [Drawing.Size]::new(($script:pageW - 40), 232)
+$script:displayDetails.Location = [Drawing.Point]::new(20, 294)
+$script:displayDetails.Size = [Drawing.Size]::new(($script:pageW - 40), 294)
 $script:displayDetails.Anchor = "Top, Bottom, Left, Right"
 Style-Box $script:displayDetails
 $pageDisplayLayouts.Controls.Add($script:displayDetails)
 foreach ($spec in @(
-    @{ Id = "list"; Text = "Refresh"; X = 456; Y = 110; W = 112 },
-    @{ Id = "save"; Text = "Capture"; X = 456; Y = 158; W = 112 },
-    @{ Id = "preview"; Text = "Preview"; X = 20; Y = 210; W = 120 },
-    @{ Id = "apply"; Text = "Apply"; X = 148; Y = 210; W = 120 },
-    @{ Id = "overwrite"; Text = "Overwrite"; X = 276; Y = 210; W = 140 },
-    @{ Id = "delete"; Text = "Delete"; X = 424; Y = 210; W = 144 },
-    @{ Id = "hotkey"; Text = "Set hotkey"; X = 456; Y = 258; W = 112 },
-    @{ Id = "current"; Text = "Read current"; X = 20; Y = 308; W = 140 },
-    @{ Id = "recover"; Text = "Recover previous layout"; X = 176; Y = 308; W = 244 }
+    @{ Id = "apply"; Text = "Apply"; X = 476; Y = 96; W = 92 },
+    @{ Id = "save"; Text = "Save"; X = 476; Y = 136; W = 92 },
+    @{ Id = "hotkey"; Text = "Set hotkey"; X = 476; Y = 176; W = 92 },
+    @{ Id = "preview"; Text = "Preview"; X = 232; Y = 216; W = 74 },
+    @{ Id = "overwrite"; Text = "Overwrite"; X = 312; Y = 216; W = 80 },
+    @{ Id = "delete"; Text = "Delete"; X = 398; Y = 216; W = 72 },
+    @{ Id = "list"; Text = "Refresh"; X = 476; Y = 216; W = 92 },
+    @{ Id = "current"; Text = "Read current"; X = 266; Y = 254; W = 112 },
+    @{ Id = "recover"; Text = "Recover previous layout"; X = 386; Y = 254; W = 182 }
 )) {
     $button = [Windows.Forms.Button]::new()
     $button.Text = $spec.Text
     $button.Tag = $spec.Id
     $button.Location = [Drawing.Point]::new($spec.X, $spec.Y)
-    $button.Size = [Drawing.Size]::new($spec.W, 34)
-    Paint-Button $button ($spec.Id -eq "apply")
+    $button.Size = [Drawing.Size]::new($spec.W, 26)
+    Paint-Button $button ($spec.Id -in @("apply", "save", "hotkey"))
     $button.Add_Click({
         param($sender, $event)
         try {
@@ -3621,7 +4044,7 @@ function Set-DisplayEnabled {
         if ($id -in @("preview", "apply", "overwrite", "delete", "hotkey")) { $enabled = $enabled -and $selected }
         if ($pending -and $id -notin @("list", "recover")) { $enabled = $false }
         $script:displayButtons[$id].Enabled = [bool]$enabled
-        Paint-Button $script:displayButtons[$id] ($enabled -and $id -eq "apply")
+        Paint-Button $script:displayButtons[$id] ($id -in @("apply", "save", "hotkey"))
     }
     $script:displayProfilesBox.Enabled = -not $busy
     $script:displayNameBox.Enabled = -not $busy -and -not $pending
@@ -3753,12 +4176,28 @@ function Set-DeskCaptureContent([string]$View) {
             $script:displayHotkeyStatus = @()
             $script:displayNotice = 'Source-rendered controls. Saved profiles and display details omitted; no layout query or change was performed.'
             Update-DisplayDetails
+            foreach ($id in $script:displayButtons.Keys) {
+                $script:displayButtons[$id].Enabled = $true
+                Paint-Button $script:displayButtons[$id] ($id -in @('apply', 'save', 'hotkey'))
+            }
         }
         'Monitor' {
             $script:monitorMessage.Text = 'Source-rendered controls. No monitor query or hardware apply was performed.'
+            foreach ($b in @($script:monitorApply.Values) + @($script:monitorCycle)) {
+                $b.Enabled = $true
+                Paint-Button $b $true
+            }
         }
         'SamsungMonitor' {
             $script:samsungMessage.Text = 'Source-rendered controls. No Samsung monitor query or hardware apply was performed.'
+            foreach ($b in @($script:samsungApply.Values)) {
+                $b.Enabled = $true
+                Paint-Button $b $true
+            }
+        }
+        'Voice' {
+            $script:voiceStatusLabel.Text = 'Source-rendered controls. Live Speech/Bridge status and token omitted.'
+            $script:voiceHotkeyStatus.Text = 'PTT hotkey preview (not registered during read-only capture).'
         }
     }
 }
@@ -3831,7 +4270,7 @@ public static class ShowcaseWindow {
         Write-Output $path
     } finally {
         $timer.Dispose()
-        foreach ($worker in @($script:statusWorker, $script:deskActionWorker, $script:askWorker, $script:airPlayWorker, $script:clipShareWorker, $script:monitorWorker, $script:monitorPrewarmWorker, $script:displayWorker)) {
+        foreach ($worker in @($script:statusWorker, $script:deskActionWorker, $script:askWorker, $script:airPlayWorker, $script:clipShareWorker, $script:monitorWorker, $script:monitorPrewarmWorker, $script:displayWorker, $script:voiceWorker)) {
             if ($worker) { $worker.Dispose() }
         }
         $f.Dispose()
@@ -3884,12 +4323,15 @@ if ($script:deskLaunchLocked) {
 }
 try {
     Register-MonitorHotkey
+    Register-VoicePttHotkey
     Start-DisplayOperation "list"
     [System.Windows.Forms.Application]::Run($f)
 } finally {
     if ($script:deskShowEvent) { $script:deskShowEvent.Dispose() }
     try { $script:monitorHotkey.Dispose() }
     catch { Write-Error "Monitor hotkey cleanup failed: $($_.Exception.Message)" -ErrorAction Continue }
+    Clear-VoicePttHotkey
+    if ($script:voiceWorker) { $script:voiceWorker.Stop(); $script:voiceWorker.Dispose() }
     $timer.Stop()
     $timer.Dispose()
     $script:statusWorker.Stop()

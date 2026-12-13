@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GodBrain Sovereign Uplink",
-  "version": "1.2",
-  "description": "Loopback GodBrain uplink. Selected text is untrusted evidence.",
+  "version": "2.0",
+  "description": "Loopback GodBrain uplink for EXL3 chat, 0-GPU vault recall, and untrusted browser evidence capture.",
   "action": {
     "default_popup": "popup.html"
   },
@@ -12,6 +12,7 @@
     "storage"
   ],
   "host_permissions": [
-    "http://127.0.0.1:8083/*"
+    "http://127.0.0.1:8083/*",
+    "http://127.0.0.1:8888/*"
   ]
 }

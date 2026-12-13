@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Private GPU Chat</title>
+<style>
+  :root {
+    --bg: #0a111c;
+    --panel: #122033;
+    --panel-2: #0d1726;
+    --border: #203452;
+    --ink: #f4f6f8;
+    --muted: #8fa4c4;
+    --accent: #bf0a30;
+    --accent-hover: #d81940;
+    --ok: #2ecc71;
+    --warn: #f39c12;
+    --err: #e74c3c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 15px; line-height: 1.5;
+  }
+  .app { display: flex; flex-direction: column; height: 100dvh; max-width: 900px; margin: 0 auto; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; letter-spacing: 0.3px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); display: inline-block; }
+  .dot.ready { background: var(--ok); }
+  .dot.busy, .dot.cs2 { background: var(--warn); }
+  .dot.offline { background: var(--err); }
+  .status-text { font-size: 12px; color: var(--muted); }
+  .hdr-actions { display: flex; gap: 8px; align-items: center; }
+  button {
+    background: var(--panel); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .banner {
+    display: none; padding: 10px 16px; font-size: 13px;
+    background: rgba(243, 156, 18, 0.14); border-bottom: 1px solid var(--warn); color: #ffd791;
+  }
+  .banner.show { display: block; }
+  .banner.err { background: rgba(231, 76, 60, 0.14); border-bottom-color: var(--err); color: #ffb3aa; }
+  main {
+    flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .empty {
+    margin: auto; text-align: center; color: var(--muted); max-width: 440px; padding: 24px;
+  }
+  .msg { display: flex; flex-direction: column; max-width: 88%; }
+  .msg.user { align-self: flex-end; }
+  .msg.assistant { align-self: flex-start; width: 100%; max-width: 100%; }
+  .role { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin-bottom: 4px; }
+  .msg.user .role { text-align: right; }
+  .bubble {
+    padding: 11px 14px; border-radius: 10px; white-space: pre-wrap; word-break: break-word;
+    background: var(--panel); border: 1px solid var(--border);
+  }
+  .msg.user .bubble { background: #1a2d49; border-color: #2c4a75; }
+  .bubble code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    background: #070d16; padding: 1px 5px; border-radius: 4px; font-size: 13px;
+  }
+  .bubble pre {
+    background: #070d16; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; overflow-x: auto; margin: 8px 0; position: relative;
+  }
+  .bubble pre code { background: none; padding: 0; font-size: 13px; }
+  details.think {
+    margin-bottom: 8px; background: #070d16; border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; color: var(--muted);
+  }
+  details.think summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+  .sys-bar {
+    display: none; padding: 8px 16px; background: var(--panel-2); border-top: 1px solid var(--border);
+  }
+  .sys-bar.show { display: block; }
+  .sys-bar textarea {
+    width: 100%; min-height: 54px; background: #070d16; color: var(--ink);
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 13px; resize: vertical;
+  }
+  footer {
+    padding: 12px 16px; background: var(--panel-2); border-top: 1px solid var(--border);
+    display: flex; gap: 8px; align-items: flex-end;
+  }
+  #prompt {
+    flex: 1; min-height: 44px; max-height: 180px; resize: none;
+    background: #070d16; color: var(--ink); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px; font-family: inherit; font-size: 15px; line-height: 1.4;
+  }
+  #prompt:focus { outline: none; border-color: var(--muted); }
+  .overlay {
+    position: fixed; inset: 0; background: rgba(6, 10, 18, 0.88);
+    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 20;
+  }
+  .overlay.show { display: flex; }
+  .modal {
+    width: 100%; max-width: 400px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 20px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal h2 { margin: 0; font-size: 18px; }
+  .modal p { margin: 0; font-size: 13px; color: var(--muted); }
+  .modal input {
+    background: #070d16; color: var(--ink); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px; font-size: 14px;
+  }
+  .modal .err-msg { color: #ff8e83; font-size: 13px; min-height: 18px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div>
+      <div class="brand"><span id="dot" class="dot"></span><span id="modelName">Private GPU</span></div>
+      <div id="statusText" class="status-text">Checking status...</div>
+    </div>
+    <div class="hdr-actions">
+      <button id="sysBtn" type="button">System</button>
+      <button id="newBtn" type="button">New chat</button>
+      <button id="keyBtn" type="button">Key</button>
+    </div>
+  </header>
+  <div id="banner" class="banner"></div>
+  <main id="chat">
+    <div id="empty" class="empty">Direct private GPU chat. No third-party cloud, no chat logging on the server.</div>
+  </main>
+  <div id="sysBar" class="sys-bar">
+    <textarea id="sysPrompt" placeholder="Optional system prompt (stays in your browser only)"></textarea>
+  </div>
+  <footer>
+    <textarea id="prompt" rows="1" placeholder="Message... (Enter to send, Shift+Enter for newline)"></textarea>
+    <button id="sendBtn" class="primary" type="button">Send</button>
+    <button id="stopBtn" type="button" style="display:none">Stop</button>
+  </footer>
+</div>
+
+<div id="keyModal" class="overlay">
+  <div class="modal">
+    <h2>Access Key</h2>
+    <p>Enter the private access key you were given. It stays in your browser's local storage.</p>
+    <input id="keyInput" type="password" autocomplete="off" placeholder="gbguest_...">
+    <div id="keyErr" class="err-msg"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button id="clearKeyBtn" type="button">Clear</button>
+      <button id="saveKeyBtn" class="primary" type="button">Connect</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const KEY_STORE = "gb_guest_api_key";
+  const chatEl = document.getElementById("chat");
+  const emptyEl = document.getElementById("empty");
+  const promptEl = document.getElementById("prompt");
+  const sendBtn = document.getElementById("sendBtn");
+  const stopBtn = document.getElementById("stopBtn");
+  const dotEl = document.getElementById("dot");
+  const modelEl = document.getElementById("modelName");
+  const statusEl = document.getElementById("statusText");
+  const bannerEl = document.getElementById("banner");
+  const keyModal = document.getElementById("keyModal");
+  const keyInput = document.getElementById("keyInput");
+  const keyErr = document.getElementById("keyErr");
+  const sysBar = document.getElementById("sysBar");
+  const sysPromptEl = document.getElementById("sysPrompt");
+
+  let history = [];
+  let activeModel = "default";
+  let controller = null;
+
+  function getKey() { return (localStorage.getItem(KEY_STORE) || "").trim(); }
+  function showKeyModal(msg) {
+    keyErr.textContent = msg || "";
+    keyInput.value = getKey();
+    keyModal.classList.add("show");
+    setTimeout(() => keyInput.focus(), 30);
+  }
+  function hideKeyModal() { keyModal.classList.remove("show"); }
+
+  function showBanner(text, isErr) {
+    if (!text) { bannerEl.className = "banner"; bannerEl.textContent = ""; return; }
+    bannerEl.textContent = text;
+    bannerEl.className = "banner show" + (isErr ? " err" : "");
+  }
+
+  function escHtml(s) {
+    return s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function renderRich(text) {
+    let thinkHtml = "";
+    let body = text;
+    const m = body.match(/^<think>([\s\S]*?)(?:<\/think>|$)/);
+    if (m) {
+      const thought = m[1].trim();
+      const closed = body.includes("</think>");
+      if (thought) {
+        thinkHtml = '<details class="think"' + (closed ? "" : " open") + '><summary>Thinking</summary>' + escHtml(thought) + "</details>";
+      }
+      body = closed ? body.slice(body.indexOf("</think>") + 8).trimStart() : "";
+    }
+    const parts = body.split(/(```[\s\S]*?```)/g);
+    const rendered = parts.map(part => {
+      if (part.startsWith("```") && part.endsWith("```")) {
+        const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\n/, "");
+        return "<pre><code>" + escHtml(inner) + "</code></pre>";
+      }
+      return escHtml(part).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    }).join("");
+    return thinkHtml + rendered;
+  }
+
+  function appendMsg(role, text) {
+    if (emptyEl) emptyEl.style.display = "none";
+    const wrap = document.createElement("div");
+    wrap.className = "msg " + role;
+    const r = document.createElement("div");
+    r.className = "role";
+    r.textContent = role === "user" ? "You" : activeModel;
+    const b = document.createElement("div");
+    b.className = "bubble";
+    if (role === "assistant") b.innerHTML = renderRich(text);
+    else b.textContent = text;
+    wrap.appendChild(r);
+    wrap.appendChild(b);
+    chatEl.appendChild(wrap);
+    chatEl.scrollTop = chatEl.scrollHeight;
+    return b;
+  }
+
+  async function refreshStatus() {
+    const k = getKey();
+    if (!k) { showKeyModal(""); return false; }
+    try {
+      const res = await fetch("/api/guest/status", { headers: { Authorization: "Bearer " + k } });
+      if (res.status === 401) { showKeyModal("Invalid or revoked access key."); return false; }
+      const data = await res.json();
+      dotEl.className = "dot " + (data.status || "offline");
+      if (data.model) { activeModel = data.model; modelEl.textContent = data.model; }
+      else { modelEl.textContent = "Private GPU"; }
+      statusEl.textContent = (data.friend ? data.friend + " · " : "") + (data.status || "offline");
+      if (data.status === "cs2" || data.status === "offline") {
+        showBanner(data.message || "Model offline.", false);
+      } else {
+        showBanner("", false);
+      }
+      return true;
+    } catch {
+      dotEl.className = "dot offline";
+      statusEl.textContent = "Unreachable";
+      showBanner("Cannot reach host proxy.", true);
+      return false;
+    }
+  }
+
+  async function send() {
+    const text = promptEl.value.trim();
+    if (!text || controller) return;
+    const k = getKey();
+    if (!k) { showKeyModal(""); return; }
+
+    promptEl.value = "";
+    promptEl.style.height = "44px";
+    appendMsg("user", text);
+    history.push({ role: "user", content: text });
+
+    const msgs = [];
+    const sys = sysPromptEl.value.trim();
+    if (sys) msgs.push({ role: "system", content: sys });
+    msgs.push(...history);
+
+    const bubble = appendMsg("assistant", "...");
+    controller = new AbortController();
+    sendBtn.style.display = "none";
+    stopBtn.style.display = "inline-block";
+    showBanner("", false);
+
+    let full = "";
+    let reasonBuf = "";
+    try {
+      const res = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + k
+        },
+        body: JSON.stringify({ model: activeModel, messages: msgs, stream: true }),
+        signal: controller.signal
+      });
+
+      if (!res.ok) {
+        let msg = "HTTP " + res.status;
+        try {
+          const j = await res.json();
+          if (j && j.error && j.error.message) msg = j.error.message;
+        } catch {}
+        bubble.textContent = msg;
+        if (res.status === 401) showKeyModal(msg);
+        else showBanner(msg, res.status !== 503);
+        history.pop();
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const dec = new TextDecoder("utf-8");
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            const evt = JSON.parse(payload);
+            const delta = evt.choices && evt.choices[0] && evt.choices[0].delta;
+            if (!delta) continue;
+            if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+              reasonBuf += delta.reasoning_content;
+            }
+            if (typeof delta.content === "string" && delta.content) {
+              full += delta.content;
+            }
+            const combined = reasonBuf ? ("<think>" + reasonBuf + (full ? "</think>" : "") + full) : full;
+            bubble.innerHTML = renderRich(combined || "...");
+            chatEl.scrollTop = chatEl.scrollHeight;
+          } catch {}
+        }
+      }
+      if (full) history.push({ role: "assistant", content: full });
+      else if (reasonBuf) history.push({ role: "assistant", content: reasonBuf });
+      else { bubble.textContent = "(empty response)"; history.pop(); }
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        if (full) history.push({ role: "assistant", content: full });
+        else history.pop();
+      } else {
+        bubble.textContent = "Request failed: " + (err ? err.message : "network error");
+        history.pop();
+      }
+    } finally {
+      controller = null;
+      sendBtn.style.display = "inline-block";
+      stopBtn.style.display = "none";
+      promptEl.focus();
+      refreshStatus();
+    }
+  }
+
+  sendBtn.addEventListener("click", send);
+  stopBtn.addEventListener("click", () => { if (controller) controller.abort(); });
+  promptEl.addEventListener("input", () => {
+    promptEl.style.height = "44px";
+    promptEl.style.height = Math.min(promptEl.scrollHeight, 180) + "px";
+  });
+  promptEl.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  document.getElementById("newBtn").addEventListener("click", () => {
+    if (controller) controller.abort();
+    history = [];
+    chatEl.innerHTML = "";
+    if (emptyEl) { emptyEl.style.display = "block"; chatEl.appendChild(emptyEl); }
+  });
+  document.getElementById("sysBtn").addEventListener("click", () => sysBar.classList.toggle("show"));
+  document.getElementById("keyBtn").addEventListener("click", () => showKeyModal(""));
+  document.getElementById("clearKeyBtn").addEventListener("click", () => {
+    localStorage.removeItem(KEY_STORE);
+    keyInput.value = "";
+    keyErr.textContent = "Key cleared.";
+  });
+  document.getElementById("saveKeyBtn").addEventListener("click", async () => {
+    const v = keyInput.value.trim();
+    if (!v) { keyErr.textContent = "Paste an access key."; return; }
+    localStorage.setItem(KEY_STORE, v);
+    const ok = await refreshStatus();
+    if (ok) hideKeyModal();
+  });
+  keyInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") document.getElementById("saveKeyBtn").click();
+  });
+
+  if (!getKey()) showKeyModal("");
+  else refreshStatus();
+  setInterval(() => { if (!document.hidden && getKey() && !controller) refreshStatus(); }, 15000);
+})();
+</script>
+</body>
+</html>

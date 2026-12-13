@@ -363,6 +363,11 @@ Invoke-RestMethod 'http://127.0.0.1:8888/health' -TimeoutSec 3
 # Explicit model work, not passive status:
 & (Join-Path $repo 'scripts\Ask-GodBrain.ps1') 'Explain this error'
 & (Join-Path $repo 'scripts\Invoke-Librarian.ps1') -Text 'A source to extract'
+
+# List installed EXL3/LoRA models (catalog + C:\nvme auto-scan) or hot-switch :8888 (detached, respects CS2/busy gates):
+& (Join-Path $repo 'scripts\Switch-GodBrainModel.ps1') -List
+& (Join-Path $repo 'scripts\Switch-GodBrainModel.ps1') -Model 'uncensored'
+& (Join-Path $repo 'scripts\Switch-GodBrainModel.ps1') -Stop
 ```
 
 Use one action per saved button, not this entire block as an automatic
