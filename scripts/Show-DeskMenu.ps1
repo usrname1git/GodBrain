@@ -2504,11 +2504,13 @@ function Register-VoicePttHotkey {
     }
 }
 
-function Refresh-VoiceDevices {
+function Refresh-VoiceDevices([string]$PreferredId = "") {
     $exe = Join-Path $Repo "godbrain_core\cpp_tools\desk-voice.exe"
-    $prevSel = if ($script:voiceDeviceBox.SelectedIndex -ge 0 -and $script:voiceDeviceBox.SelectedIndex -lt $script:voiceDeviceIds.Count) {
+    $prevSel = if (-not [string]::IsNullOrWhiteSpace($PreferredId)) {
+        $PreferredId
+    } elseif ($script:voiceDeviceBox.SelectedIndex -ge 0 -and $script:voiceDeviceBox.SelectedIndex -lt $script:voiceDeviceIds.Count) {
         $script:voiceDeviceIds[$script:voiceDeviceBox.SelectedIndex]
-    } else { "default" }
+    } else { $script:voiceSavedDevice }
     $script:voiceDeviceBox.Items.Clear()
     $script:voiceDeviceIds = @("default")
     [void]$script:voiceDeviceBox.Items.Add("Default Windows microphone")
@@ -2693,7 +2695,12 @@ function Update-VoiceCommandJob {
             $parsed = $null
             try { $parsed = $out | ConvertFrom-Json } catch {}
             if ($parsed -and $parsed.PSObject.Properties["reply"]) {
-                $heard = if ($parsed.PSObject.Properties["text"] -and $parsed.text) { "Heard: $($parsed.text)`r`n" } else { "" }
+                $heardText = if ($parsed.PSObject.Properties["heard"] -and $parsed.heard) {
+                    [string]$parsed.heard
+                } elseif ($parsed.PSObject.Properties["text"] -and $parsed.text) {
+                    [string]$parsed.text
+                } else { "" }
+                $heard = if ($heardText) { "Heard: $heardText`r`n" } else { "" }
                 $script:voiceLogBox.AppendText("${heard}Reply: $($parsed.reply)`r`n`r`n")
             } else {
                 $script:voiceLogBox.AppendText("$($out.Trim())`r`n`r`n")
@@ -2783,15 +2790,23 @@ $script:voiceLogBox.Text = "Voice Assistant ready.`r`n1. Click 'Bridge Start' (:
 $pageVoice.Controls.Add($script:voiceLogBox)
 
 $voicePrefs = Read-VoiceUiPrefs
+$script:voiceSavedDevice = [string]$voicePrefs.Device
 $hkIdx = $script:voiceHotkeyBox.Items.IndexOf($voicePrefs.Hotkey)
 $script:voiceHotkeyBox.SelectedIndex = if ($hkIdx -ge 0) { $hkIdx } else { 0 }
 $script:voiceSpeakBox.Checked = [bool]$voicePrefs.Speak
+if (-not $CaptureView -and -not $script:DeskUiSmoke) {
+    Refresh-VoiceDevices $script:voiceSavedDevice
+}
 $script:voiceHotkeyBox.Add_SelectedIndexChanged({
     Write-VoiceUiPrefs
     if (-not $CaptureView -and -not $script:DeskUiSmoke) { Register-VoicePttHotkey }
 })
 $script:voiceSpeakBox.Add_CheckedChanged({ Write-VoiceUiPrefs })
-$script:voiceDeviceBox.Add_SelectedIndexChanged({ Write-VoiceUiPrefs })
+$script:voiceDeviceBox.Add_SelectedIndexChanged({
+    $idx = $script:voiceDeviceBox.SelectedIndex
+    if ($idx -ge 0 -and $idx -lt $script:voiceDeviceIds.Count) { $script:voiceSavedDevice = $script:voiceDeviceIds[$idx] }
+    Write-VoiceUiPrefs
+})
 
 Add-Head $pageModel "Model" 16
 $modelHint = New-Object System.Windows.Forms.Label

@@ -147,7 +147,8 @@ function Read-DeskModelCatalog {
     )
     if ($PSBoundParameters.ContainsKey("CatalogPath") -and
         -not $PSBoundParameters.ContainsKey("ScanRoot") -and
-        [string]::IsNullOrWhiteSpace($env:GODBRAIN_DESK_MODELS_SCAN_ROOT)) {
+        [string]::IsNullOrWhiteSpace($env:GODBRAIN_DESK_MODELS_SCAN_ROOT) -and
+        ([IO.Path]::GetFullPath($CatalogPath) -ine [IO.Path]::GetFullPath((Get-DeskModelCatalogPath)))) {
         $ScanRoot = ""
     }
     $items = [System.Collections.Generic.List[hashtable]]::new()
@@ -247,7 +248,12 @@ function Read-DeskModelCatalog {
 }
 
 function Get-DeskModelCatalogEntry([string]$Model, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
-    foreach ($entry in (Read-DeskModelCatalog -CatalogPath $CatalogPath)) {
+    $catalog = if ($PSBoundParameters.ContainsKey("CatalogPath")) {
+        Read-DeskModelCatalog -CatalogPath $CatalogPath
+    } else {
+        Read-DeskModelCatalog
+    }
+    foreach ($entry in $catalog) {
         if ($entry.id -ceq $Model) { return $entry }
     }
     return $null
@@ -255,7 +261,11 @@ function Get-DeskModelCatalogEntry([string]$Model, [string]$CatalogPath = (Get-D
 
 function Test-DeskImageModel([string]$Id, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
     if ($Id -eq "image") { return $true }
-    $entry = Get-DeskModelCatalogEntry $Id $CatalogPath
+    $entry = if ($PSBoundParameters.ContainsKey("CatalogPath")) {
+        Get-DeskModelCatalogEntry $Id $CatalogPath
+    } else {
+        Get-DeskModelCatalogEntry $Id
+    }
     return ($null -ne $entry -and $entry.kind -ceq "image")
 }
 

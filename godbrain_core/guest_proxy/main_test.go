@@ -199,8 +199,8 @@ func TestSanitizationToolsStrippedAndTokenClamp(t *testing.T) {
 		t.Fatalf("expected 400 for non-string content, got %d", res.StatusCode)
 	}
 
-	// Strips tools/functions, fills default model, clamps max_tokens to friend cap (1024)
-	payload := `{"model":"default","max_tokens":99999,"tools":[{"type":"function"}],"tool_choice":"auto","messages":[{"role":"user","content":"hello"}]}`
+	// Strips tools/functions, fills default model, clamps huge float64 (1e20) to friend cap (1024), drops fractional <1
+	payload := `{"model":"default","max_tokens":1e20,"max_completion_tokens":0.5,"tools":[{"type":"function"}],"tool_choice":"auto","messages":[{"role":"user","content":"hello"}]}`
 	req, _ = http.NewRequest("POST", srv.URL+"/v1/chat/completions", strings.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer gbguest_111111111111111111111111")
 	res, err := http.DefaultClient.Do(req)
@@ -216,6 +216,9 @@ func TestSanitizationToolsStrippedAndTokenClamp(t *testing.T) {
 	}
 	if _, hasTC := seenBody["tool_choice"]; hasTC {
 		t.Fatalf("tool_choice field was not stripped")
+	}
+	if _, hasMCT := seenBody["max_completion_tokens"]; hasMCT {
+		t.Fatalf("fractional max_completion_tokens < 1 should have been dropped, got %v", seenBody["max_completion_tokens"])
 	}
 	if seenBody["model"] != "qwen-uncensored" {
 		t.Fatalf("expected upstream default model, got %v", seenBody["model"])

@@ -147,6 +147,70 @@ class TestFoodoraBridgeFlow(unittest.TestCase):
             self.assertFalse(r["ok"])
             self.assertIn("not connected", r["reply"].lower())
 
+    def test_http_endpoints_require_bearer_and_reject_web_origin(self):
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token = "test-bridge-token-1234567890"
+            engine = va.VoiceAssistantEngine(repo_root=Path(tmp))
+            handler = va.make_handler(engine, token, 0)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Unauthenticated /v1/command -> 401
+                req = urllib.request.Request(
+                    f"{base}/v1/command",
+                    data=b'{"text":"status"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ctx.exception.code, 401)
+
+                # Unauthenticated /v1/state -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(f"{base}/v1/state", timeout=3)
+                self.assertEqual(ctx2.exception.code, 401)
+
+                # Web Origin CSRF attempt even with token -> 403
+                req_csrf = urllib.request.Request(
+                    f"{base}/v1/command",
+                    data=b'{"text":"status"}',
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                        "Origin": "https://evil.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(req_csrf, timeout=3)
+                self.assertEqual(ctx3.exception.code, 403)
+
+                # Authenticated local call -> 200
+                req_ok = urllib.request.Request(
+                    f"{base}/v1/command",
+                    data=b'{"text":"status"}',
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(data["ok"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

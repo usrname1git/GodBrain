@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -474,20 +475,22 @@ func sanitizeChatPayload(raw []byte, defaultModel string, tokenCap int) ([]byte,
 		}
 	}
 
-	// Clamp max_tokens / max_completion_tokens
+	// Clamp max_tokens / max_completion_tokens safely before int conversion (prevents float64->int overflow)
 	clamp := func(key string) int {
 		v, exists := out[key]
 		if !exists || v == nil {
 			return 0
 		}
 		f, ok := v.(float64)
-		if !ok || f <= 0 {
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 1 {
 			delete(out, key)
 			return 0
 		}
-		n := int(f)
-		if n > tokenCap {
+		var n int
+		if f >= float64(tokenCap) {
 			n = tokenCap
+		} else {
+			n = int(f)
 		}
 		out[key] = n
 		return n
@@ -513,6 +516,18 @@ func (p *guestProxy) handleChatCompletions(w http.ResponseWriter, r *http.Reques
 		return http.StatusServiceUnavailable
 	}
 
+	// Read and validate the request body under a bounded deadline BEFORE acquiring the single-slot lock
+	// so a stalled/trickled client body cannot pin inFlight and DoS other guests.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+	limited := http.MaxBytesReader(w, r.Body, p.cfg.MaxBodyBytes)
+	rawBody, err := io.ReadAll(limited)
+	_ = rc.SetReadDeadline(time.Time{})
+	if err != nil {
+		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "Request body too large, timed out, or unreadable.")
+		return http.StatusRequestEntityTooLarge
+	}
+
 	if !p.inFlight.CompareAndSwap(false, true) {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", p.cfg.BusyMessage)
 		return http.StatusServiceUnavailable
@@ -527,13 +542,6 @@ func (p *guestProxy) handleChatCompletions(w http.ResponseWriter, r *http.Reques
 	if busy {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", p.cfg.BusyMessage)
 		return http.StatusServiceUnavailable
-	}
-
-	limited := http.MaxBytesReader(w, r.Body, p.cfg.MaxBodyBytes)
-	rawBody, err := io.ReadAll(limited)
-	if err != nil {
-		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "Request body too large or unreadable.")
-		return http.StatusRequestEntityTooLarge
 	}
 
 	capTokens := p.cfg.MaxTokens

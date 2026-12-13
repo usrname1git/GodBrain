@@ -985,7 +985,15 @@ def make_handler(engine: VoiceAssistantEngine, bridge_token: str, port: int):
             sys.stderr.write("voice-assistant %s %s\n" % (self.command, self.path.split("?", 1)[0]))
 
         def _is_loopback(self) -> bool:
-            return self.client_address[0] in ("127.0.0.1", "::1")
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                return False
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host and not (host.startswith("127.0.0.1") or host.startswith("[::1]") or host.startswith("localhost")):
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and not origin.startswith("chrome-extension://"):
+                return False
+            return True
 
         def _send_json(self, payload: object, code: int = 200) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -996,6 +1004,9 @@ def make_handler(engine: VoiceAssistantEngine, bridge_token: str, port: int):
             self.wfile.write(body)
 
         def _read_json(self) -> dict[str, object]:
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if "application/json" not in ctype:
+                raise ValueError("Content-Type must be application/json")
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0 or length > 2 * 1024 * 1024:
                 raise ValueError("body empty or too large")
@@ -1030,6 +1041,9 @@ def make_handler(engine: VoiceAssistantEngine, bridge_token: str, port: int):
                 })
                 return
             if parsed.path == "/v1/state":
+                if not self._bridge_authorized():
+                    self._send_json({"ok": False, "error": "unauthorized bridge token"}, 401)
+                    return
                 self._send_json({
                     "ok": True,
                     "bridge": engine.bridge.status(),
@@ -1074,6 +1088,9 @@ def make_handler(engine: VoiceAssistantEngine, bridge_token: str, port: int):
                     return
 
                 if path == "/v1/command":
+                    if not self._bridge_authorized():
+                        self._send_json({"ok": False, "error": "unauthorized bridge token"}, 401)
+                        return
                     body = self._read_json()
                     text = str(body.get("text") or "")
                     speak = bool(body.get("speak", False))
@@ -1090,6 +1107,9 @@ def make_handler(engine: VoiceAssistantEngine, bridge_token: str, port: int):
                     return
 
                 if path == "/v1/speak":
+                    if not self._bridge_authorized():
+                        self._send_json({"ok": False, "error": "unauthorized bridge token"}, 401)
+                        return
                     body = self._read_json()
                     text = str(body.get("text") or "")
                     voice = str(body.get("voice") or DEFAULT_VOICE)
@@ -1156,10 +1176,14 @@ def main(argv: list[str] | None = None) -> int:
 
     def post_or_local(text: str, port: int, speak: bool, voice: str) -> dict[str, object]:
         try:
+            tok = ensure_bridge_token()
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/command",
                 data=json.dumps({"text": text, "speak": speak, "voice": voice}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {tok}",
+                },
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=50) as resp:
