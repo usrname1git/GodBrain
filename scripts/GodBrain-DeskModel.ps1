@@ -74,56 +74,186 @@ function Resolve-DeskCatalogLauncher([string]$Launcher) {
     return $full
 }
 
+function Test-DeskModelConfigHasMtp([string]$ModelDir) {
+    if ([string]::IsNullOrWhiteSpace($ModelDir)) { return $null }
+    $cfgPath = Join-Path $ModelDir "config.json"
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { return $null }
+    try {
+        $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $counts = @()
+    foreach ($prop in @("mtp_num_hidden_layers", "num_nextn_predict_layers")) {
+        if ($cfg.PSObject.Properties[$prop] -and $null -ne $cfg.$prop) { $counts += [int]$cfg.$prop }
+        if ($cfg.PSObject.Properties["text_config"] -and $null -ne $cfg.text_config -and
+            $cfg.text_config.PSObject.Properties[$prop] -and $null -ne $cfg.text_config.$prop) {
+            $counts += [int]$cfg.text_config.$prop
+        }
+    }
+    return (@($counts | Where-Object { $_ -gt 0 }).Count -gt 0)
+}
+
+function Get-DeskModelScanRoot {
+    if ($env:GODBRAIN_DESK_MODELS_SCAN_ROOT) {
+        $v = $env:GODBRAIN_DESK_MODELS_SCAN_ROOT.Trim()
+        if ($v -in @("none", "off", "0", "false")) { return "" }
+        return $v
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:GODBRAIN_DESK_MODELS_PATH)) {
+        return ""
+    }
+    if (Test-Path -LiteralPath "C:\nvme" -PathType Container) { return "C:\nvme" }
+    return ""
+}
+
+function Test-DeskExl3ModelDir([string]$Dir) {
+    if ([string]::IsNullOrWhiteSpace($Dir) -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    $cfgPath = Join-Path $Dir "config.json"
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { return $false }
+    $hasSafetensors = $null -ne (Get-ChildItem -LiteralPath $Dir -Filter "*.safetensors" -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not $hasSafetensors) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $Dir "quantization_config.json") -PathType Leaf) { return $true }
+    try {
+        $raw = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop
+        if ($raw -match '(?i)"exl3"|quantization_config') { return $true }
+    } catch {}
+    return $false
+}
+
+function ConvertTo-DeskModelSlug([string]$Name) {
+    $slug = ($Name ?? "").Trim().ToLowerInvariant()
+    $slug = [regex]::Replace($slug, '[^a-z0-9._-]+', '-')
+    $slug = $slug.Trim('._-')
+    if ([string]::IsNullOrWhiteSpace($slug)) { $slug = "exl3-model" }
+    if ($slug -notmatch '^[a-z0-9]') { $slug = "m-" + $slug }
+    if ($slug.Length -gt 64) { $slug = $slug.Substring(0, 64).TrimEnd('._-') }
+    return $slug
+}
+
+function Format-DeskDiscoveredModelLabel([string]$FolderName) {
+    $clean = ($FolderName ?? "").Trim()
+    $clean = [regex]::Replace($clean, '(?i)[-_]exl3(?=[-_]|$)', '')
+    if ($clean.Length -gt 26) { $clean = $clean.Substring(0, 25).TrimEnd('-', '_', ' ') + '~' }
+    if ([string]::IsNullOrWhiteSpace($clean)) { return "EXL3 Model" }
+    return $clean
+}
+
 function Read-DeskModelCatalog {
     param(
         [string]$CatalogPath = (Get-DeskModelCatalogPath),
-        [switch]$InstalledOnly
+        [switch]$InstalledOnly,
+        [string]$ScanRoot = (Get-DeskModelScanRoot)
     )
-    if (-not (Test-Path -LiteralPath $CatalogPath -PathType Leaf)) { return @() }
-    $raw = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json -AsHashtable
-    if ($raw.version -ne 1 -or $raw.models -isnot [System.Collections.IList]) {
-        throw "Invalid local model catalog: $CatalogPath"
+    if ($PSBoundParameters.ContainsKey("CatalogPath") -and
+        -not $PSBoundParameters.ContainsKey("ScanRoot") -and
+        [string]::IsNullOrWhiteSpace($env:GODBRAIN_DESK_MODELS_SCAN_ROOT) -and
+        ([IO.Path]::GetFullPath($CatalogPath) -ine [IO.Path]::GetFullPath((Get-DeskModelCatalogPath)))) {
+        $ScanRoot = ""
     }
     $items = [System.Collections.Generic.List[hashtable]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($entry in $raw.models) {
-        if ($entry -isnot [System.Collections.IDictionary]) { throw "Invalid model catalog entry in $CatalogPath" }
-        $id = [string]$entry.id
-        $label = [string]$entry.label
-        $kind = if ($entry.ContainsKey("kind") -and $entry.kind) { [string]$entry.kind } else { "exl3" }
-        if ($id -notmatch '^[a-z0-9][a-z0-9._-]{0,63}$') { throw "Invalid model id '$id' in $CatalogPath" }
-        if ([string]::IsNullOrWhiteSpace($label)) { throw "Missing model label for '$id' in $CatalogPath" }
-        if ($kind -notin @("exl3", "image")) { throw "Unsupported model kind '$kind' for '$id' in $CatalogPath" }
-        if (-not $seen.Add($id)) { throw "Duplicate model id '$id' in $CatalogPath" }
-        $modelDir = if ($entry.ContainsKey("model_dir")) { [string]$entry.model_dir } else { "" }
-        $modelId = if ($entry.ContainsKey("model_id")) { [string]$entry.model_id } else { "" }
-        $launcher = if ($entry.ContainsKey("launcher") -and $entry.launcher) { Resolve-DeskCatalogLauncher ([string]$entry.launcher) } else { "" }
-        if ($launcher -match 'Start-DeskExl3Model\.ps1$') {
-            if ([string]::IsNullOrWhiteSpace($modelDir)) { throw "Missing model_dir for '$id' in $CatalogPath" }
-            if ($modelId -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$') { throw "Invalid model_id '$modelId' for '$id' in $CatalogPath" }
+    $seenDirs = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $CatalogPath -PathType Leaf) {
+        $raw = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json -AsHashtable
+        if ($raw.version -ne 1 -or $raw.models -isnot [System.Collections.IList]) {
+            throw "Invalid local model catalog: $CatalogPath"
         }
-        $exists = if ([string]::IsNullOrWhiteSpace($modelDir)) {
-            $true
-        } elseif ($kind -eq "exl3") {
-            Test-Path -LiteralPath (Join-Path $modelDir "config.json") -PathType Leaf
-        } else {
-            Test-Path -LiteralPath $modelDir -PathType Container
+        foreach ($entry in $raw.models) {
+            if ($entry -isnot [System.Collections.IDictionary]) { throw "Invalid model catalog entry in $CatalogPath" }
+            $id = [string]$entry.id
+            $label = [string]$entry.label
+            $kind = if ($entry.ContainsKey("kind") -and $entry.kind) { [string]$entry.kind } else { "exl3" }
+            if ($id -notmatch '^[a-z0-9][a-z0-9._-]{0,63}$') { throw "Invalid model id '$id' in $CatalogPath" }
+            if ([string]::IsNullOrWhiteSpace($label)) { throw "Missing model label for '$id' in $CatalogPath" }
+            if ($kind -notin @("exl3", "image")) { throw "Unsupported model kind '$kind' for '$id' in $CatalogPath" }
+            if (-not $seen.Add($id)) { throw "Duplicate model id '$id' in $CatalogPath" }
+            $modelDir = if ($entry.ContainsKey("model_dir")) { [string]$entry.model_dir } else { "" }
+            $modelId = if ($entry.ContainsKey("model_id")) { [string]$entry.model_id } else { "" }
+            $launcher = if ($entry.ContainsKey("launcher") -and $entry.launcher) { Resolve-DeskCatalogLauncher ([string]$entry.launcher) } else { "" }
+            if ($launcher -match 'Start-DeskExl3Model\.ps1$') {
+                if ([string]::IsNullOrWhiteSpace($modelDir)) { throw "Missing model_dir for '$id' in $CatalogPath" }
+                if ($modelId -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$') { throw "Invalid model_id '$modelId' for '$id' in $CatalogPath" }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($modelDir)) {
+                try { [void]$seenDirs.Add([IO.Path]::GetFullPath($modelDir).TrimEnd('\')) } catch {}
+            }
+            $exists = if ([string]::IsNullOrWhiteSpace($modelDir)) {
+                $true
+            } elseif ($kind -eq "exl3") {
+                Test-Path -LiteralPath (Join-Path $modelDir "config.json") -PathType Leaf
+            } else {
+                Test-Path -LiteralPath $modelDir -PathType Container
+            }
+            if ($InstalledOnly -and -not $exists -and -not [bool]$entry.always_show) { continue }
+            $item = @{}
+            foreach ($k in $entry.Keys) { $item[$k] = $entry[$k] }
+            $item.id = $id
+            $item.label = $label
+            $item.kind = $kind
+            if ($launcher) { $item.launcher = $launcher }
+            $item.installed = $exists
+            $item.discovered = $false
+            if ($kind -ceq "exl3" -and $exists -and -not [string]::IsNullOrWhiteSpace($modelDir)) {
+                $detectedMtp = Test-DeskModelConfigHasMtp $modelDir
+                if ($null -ne $detectedMtp) {
+                    $item.supports_mtp = $detectedMtp
+                    $item.mtp_detected = $true
+                }
+            }
+            $items.Add($item)
         }
-        if ($InstalledOnly -and -not $exists -and -not [bool]$entry.always_show) { continue }
-        $item = @{}
-        foreach ($k in $entry.Keys) { $item[$k] = $entry[$k] }
-        $item.id = $id
-        $item.label = $label
-        $item.kind = $kind
-        if ($launcher) { $item.launcher = $launcher }
-        $item.installed = $exists
-        $items.Add($item)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ScanRoot) -and (Test-Path -LiteralPath $ScanRoot -PathType Container)) {
+        $genericLauncher = Resolve-DeskCatalogLauncher "scripts\Start-DeskExl3Model.ps1"
+        $candidates = @(Get-ChildItem -LiteralPath $ScanRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach ($dir in $candidates) {
+            $fullDir = [IO.Path]::GetFullPath($dir.FullName).TrimEnd('\')
+            if ($seenDirs.Contains($fullDir)) { continue }
+            if (-not (Test-DeskExl3ModelDir $fullDir)) { continue }
+            $baseSlug = ConvertTo-DeskModelSlug $dir.Name
+            $slug = $baseSlug
+            $suffix = 2
+            while (-not $seen.Add($slug)) {
+                $trimLen = [Math]::Min($baseSlug.Length, 64 - ("-$suffix").Length)
+                $slug = ($baseSlug.Substring(0, $trimLen).TrimEnd('._-')) + "-$suffix"
+                $suffix++
+            }
+            [void]$seenDirs.Add($fullDir)
+            $detectedMtp = Test-DeskModelConfigHasMtp $fullDir
+            $items.Add(@{
+                id                    = $slug
+                label                 = Format-DeskDiscoveredModelLabel $dir.Name
+                kind                  = "exl3"
+                model_dir             = $fullDir
+                model_id              = $slug
+                launcher              = $genericLauncher
+                installed             = $true
+                discovered            = $true
+                supports_mtp          = ($detectedMtp -eq $true)
+                mtp_detected          = ($null -ne $detectedMtp)
+                supports_vision       = $false
+                supports_large_preset = $true
+                defaults              = @{
+                    Context    = 32768
+                    CacheQuant = "8,4"
+                    Mtp        = $false
+                    Budget     = 14.5
+                    CpuCache   = 4
+                }
+            })
+        }
     }
     return $items.ToArray()
 }
 
 function Get-DeskModelCatalogEntry([string]$Model, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
-    foreach ($entry in (Read-DeskModelCatalog -CatalogPath $CatalogPath)) {
+    $catalog = if ($PSBoundParameters.ContainsKey("CatalogPath")) {
+        Read-DeskModelCatalog -CatalogPath $CatalogPath
+    } else {
+        Read-DeskModelCatalog
+    }
+    foreach ($entry in $catalog) {
         if ($entry.id -ceq $Model) { return $entry }
     }
     return $null
@@ -131,7 +261,11 @@ function Get-DeskModelCatalogEntry([string]$Model, [string]$CatalogPath = (Get-D
 
 function Test-DeskImageModel([string]$Id, [string]$CatalogPath = (Get-DeskModelCatalogPath)) {
     if ($Id -eq "image") { return $true }
-    $entry = Get-DeskModelCatalogEntry $Id $CatalogPath
+    $entry = if ($PSBoundParameters.ContainsKey("CatalogPath")) {
+        Get-DeskModelCatalogEntry $Id $CatalogPath
+    } else {
+        Get-DeskModelCatalogEntry $Id
+    }
     return ($null -ne $entry -and $entry.kind -ceq "image")
 }
 
@@ -175,6 +309,14 @@ function Get-DeskModelLaunchOptions([string]$Model, $Profile, [string]$CatalogPa
     if (($Model -eq "vl" -or ($isCatalogExl3 -and $entry.ContainsKey("supports_mtp") -and -not [bool]$entry.supports_mtp)) -and $Profile.Mtp) {
         throw "This checkpoint has no supported MTP head."
     }
+    $draftTokens = if ($Model -eq "qfn") { 3 } else { 4 }
+    if ($Profile.ContainsKey("NumDraftTokens") -and $null -ne $Profile.NumDraftTokens -and [string]$Profile.NumDraftTokens -ne "") {
+        $parsedDraft = 0
+        if (-not [int]::TryParse([string]$Profile.NumDraftTokens, [ref]$parsedDraft) -or $parsedDraft -lt 1 -or $parsedDraft -gt 12) {
+            throw "MTP draft tokens must be an integer between 1 and 12."
+        }
+        $draftTokens = $parsedDraft
+    }
     $cpuCache = 0.0
     if ($Profile.ContainsKey("CpuCache")) {
         if (-not [double]::TryParse([string]$Profile.CpuCache, [Globalization.NumberStyles]::Float,
@@ -200,7 +342,7 @@ function Get-DeskModelLaunchOptions([string]$Model, $Profile, [string]$CatalogPa
     if ($Model -ne "vl") {
         $args += @("-DraftMode", $(if ($Profile.Mtp) { "Mtp" } else { "None" }), "-GpuMemoryGB",
             $budget.ToString([Globalization.CultureInfo]::InvariantCulture))
-        if ($Profile.Mtp) { $args += @("-NumDraftTokens", $(if ($Model -eq "qfn") { "3" } else { "4" })) }
+        if ($Profile.Mtp) { $args += @("-NumDraftTokens", [string]$draftTokens) }
     }
     if ($Model -eq "27b" -or ($isCatalogExl3 -and [bool]$entry.supports_vision)) {
         $vision = $false
@@ -213,6 +355,9 @@ function Get-DeskModelLaunchOptions([string]$Model, $Profile, [string]$CatalogPa
     if ($Model -eq "qfn") { $args += @("-CpuExperts", [string]$experts) }
     if ($isCatalogExl3 -and $entry.launcher -match 'Start-DeskExl3Model\.ps1$') {
         $args += @("-ModelDir", [string]$entry.model_dir, "-ModelId", [string]$entry.model_id)
+        if ($entry.ContainsKey("moe_cpu_offload") -and [int]$entry.moe_cpu_offload -gt 0) {
+            $args += @("-MoeCpuOffload", [string][int]$entry.moe_cpu_offload)
+        }
     }
     return ,$args
 }
@@ -287,19 +432,125 @@ function Read-DeskModelProfiles([string]$Path) {
     return $active
 }
 
-function Write-DeskModelProfiles([string]$Path, [hashtable]$Profiles) {
+function Read-DeskSelectedModel([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    try {
+        $state = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable
+        if ($state.version -eq 1 -and $state.ContainsKey("selected_model") -and $state.selected_model -is [string]) {
+            return $state.selected_model.Trim()
+        }
+    } catch {}
+    return ""
+}
+
+function Write-DeskModelProfiles([string]$Path, [hashtable]$Profiles, [string]$SelectedModel = "") {
     $active = @{}
     foreach ($model in @($Profiles.Keys)) {
         if (-not (Test-DeskModelKnown ([string]$model))) { continue }
         [void](Get-DeskModelLaunchOptions ([string]$model) $Profiles[$model])
         $active[$model] = $Profiles[$model]
     }
+    $chosen = if (-not [string]::IsNullOrWhiteSpace($SelectedModel)) { $SelectedModel.Trim() } else { Read-DeskSelectedModel $Path }
+    $payload = [ordered]@{ version = 1; profiles = $active }
+    if (-not [string]::IsNullOrWhiteSpace($chosen)) { $payload.selected_model = $chosen }
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
     $temporary = $Path + "." + [guid]::NewGuid().ToString("N") + ".tmp"
     try {
-        [IO.File]::WriteAllText($temporary, (@{ version = 1; profiles = $active } | ConvertTo-Json -Depth 5))
+        [IO.File]::WriteAllText($temporary, ($payload | ConvertTo-Json -Depth 5))
         [IO.File]::Move($temporary, $Path, $true)
     } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
+}
+
+function Write-DeskSelectedModel([string]$Path, [string]$SelectedModel) {
+    if ([string]::IsNullOrWhiteSpace($SelectedModel)) { return }
+    $profiles = @{}
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try { $profiles = Read-DeskModelProfiles $Path } catch { $profiles = @{} }
+    }
+    Write-DeskModelProfiles $Path $profiles $SelectedModel
+}
+
+function Get-DeskLiveModelId([string]$BaseUrl = "http://127.0.0.1:8888") {
+    try {
+        $models = Invoke-RestMethod -Uri "$BaseUrl/v1/models" -TimeoutSec 2 -ErrorAction Stop
+        if ($models.data -and $models.data.Count -gt 0 -and $models.data[0].id) {
+            return [string]$models.data[0].id
+        }
+    } catch {}
+    try {
+        $health = Invoke-RestMethod -Uri "$BaseUrl/health" -TimeoutSec 2 -ErrorAction Stop
+        if ($health.model) { return [string]$health.model }
+    } catch {}
+    return ""
+}
+
+function Get-DeskModelInventory {
+    param(
+        [string]$CatalogPath = (Get-DeskModelCatalogPath),
+        [string]$SettingsPath = "",
+        [string]$ScanRoot = (Get-DeskModelScanRoot),
+        [string]$LiveModelId = "",
+        [switch]$NoProbe
+    )
+    $live = if ($LiveModelId) { $LiveModelId } elseif ($NoProbe) { "" } else { Get-DeskLiveModelId }
+    $selected = if ($SettingsPath) { Read-DeskSelectedModel $SettingsPath } else { "" }
+    $entries = @(Read-DeskModelCatalog -CatalogPath $CatalogPath -InstalledOnly -ScanRoot $ScanRoot)
+    $list = [System.Collections.Generic.List[pscustomobject]]::new()
+    $idx = 1
+    foreach ($e in $entries) {
+        $mid = if ($e.ContainsKey("model_id") -and $e.model_id) { [string]$e.model_id } else { [string]$e.id }
+        $isActive = (-not [string]::IsNullOrWhiteSpace($live)) -and (
+            $live -ieq $mid -or $live -ieq [string]$e.id
+        )
+        $list.Add([pscustomobject]@{
+            Index      = $idx
+            Id         = [string]$e.id
+            Label      = [string]$e.label
+            Kind       = [string]$e.kind
+            ModelId    = $mid
+            ModelDir   = if ($e.ContainsKey("model_dir")) { [string]$e.model_dir } else { "" }
+            Launcher   = if ($e.ContainsKey("launcher")) { [string]$e.launcher } else { "" }
+            Mtp        = [bool]$e.supports_mtp
+            Discovered = [bool]$e.discovered
+            Specialty  = if ($e.ContainsKey("specialty") -and $e.specialty) { [string]$e.specialty } else { "" }
+            Active     = $isActive
+            Selected   = ($selected -ieq [string]$e.id)
+            Entry      = $e
+        })
+        $idx++
+    }
+    return $list.ToArray()
+}
+
+function Resolve-DeskModelTarget {
+    param(
+        [Parameter(Mandatory = $true)][string]$Query,
+        [Parameter(Mandatory = $true)]$Inventory
+    )
+    $q = $Query.Trim()
+    if ([string]::IsNullOrWhiteSpace($q)) { throw "Model selector cannot be empty." }
+    $items = @($Inventory)
+    if ($items.Count -eq 0) { throw "No installed models found in catalog or scan root." }
+    $num = 0
+    if ([int]::TryParse($q, [ref]$num)) {
+        $byIdx = @($items | Where-Object { $_.Index -eq $num })
+        if ($byIdx.Count -eq 1) { return $byIdx[0] }
+        throw "Model index '$num' is out of range (1..$($items.Count))."
+    }
+    foreach ($prop in @("Id", "ModelId", "Label")) {
+        $exact = @($items | Where-Object { $_.$prop -ieq $q })
+        if ($exact.Count -eq 1) { return $exact[0] }
+    }
+    $partial = @($items | Where-Object {
+        $_.Id -ilike "*$q*" -or $_.ModelId -ilike "*$q*" -or $_.Label -ilike "*$q*" -or ($_.Specialty -and $_.Specialty -ilike "*$q*")
+    })
+    if ($partial.Count -eq 1) { return $partial[0] }
+    if ($partial.Count -gt 1) {
+        $names = ($partial | ForEach-Object { "$($_.Index):$($_.Id)" }) -join ", "
+        throw "Ambiguous model '$q' matches multiple models: $names"
+    }
+    $avail = ($items | ForEach-Object { "$($_.Index):$($_.Id)" }) -join ", "
+    throw "Unknown model '$q'. Installed: $avail"
 }
 
 function Test-DeskModelLauncher([string]$File, [string[]]$Options) {

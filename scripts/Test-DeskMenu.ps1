@@ -652,7 +652,7 @@ $script:canResume = $false
         $script:fixtureModelProfiles = @{}
         $script:fixtureModelContext = [pscustomobject]@{ Text = $case.Context }
         $script:fixtureModelCache = [pscustomobject]@{ SelectedItem = $case.Cache }
-        $script:fixtureModelMtp = [pscustomobject]@{ Checked = $false }
+        $script:fixtureModelMtp = [pscustomobject]@{ SelectedItem = "Off" }
         $script:fixtureModelVision = [pscustomobject]@{ Checked = $false }
         $script:fixtureModelBudget = [pscustomobject]@{ Text = "13.5" }
         $script:fixtureModelCpuCache = [pscustomobject]@{ Text = "0" }
@@ -1442,8 +1442,8 @@ if ($UiSmoke) {
         $bitmap = New-Object System.Drawing.Bitmap($f.Width, $f.Height)
         try { $f.DrawToBitmap($bitmap, $f.ClientRectangle) } finally { $bitmap.Dispose() }
         Show-Page "Model"
-        if ($script:modelButtons.Count -lt 1) { throw "Expected at least one dynamic catalog model button." }
-        if ($script:modelCatalogGrid.Bottom -gt $script:modelContext.Top) { throw "Model catalog grid collided with context box." }
+        if (-not ($script:modelButtons.Count -ge 1)) { throw "Expected at least one dynamic catalog model button." }
+        if (-not ($script:modelCatalogGrid.Bottom -le $script:modelContext.Top)) { throw "Model catalog grid collided with context box." }
         foreach ($entry in $script:modelButtons.GetEnumerator()) {
             $button = $entry.Value
             Assert-Equal $button.Width 272
@@ -1455,6 +1455,11 @@ if ($UiSmoke) {
             }
         }
         Assert-Equal $script:modelButtons["uncensored"].Text "Qwen3.8-27B-Uncensored"
+        $switchNowBtn = @($pageModel.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Switch Now" })
+        Assert-Equal $switchNowBtn.Count 1
+        if ($switchNowBtn[0].Right -gt $pageModel.ClientSize.Width -or $switchNowBtn[0].Bottom -gt $script:modelCatalogGrid.Top) {
+            throw "Switch Now button collided with Model catalog grid or escaped page."
+        }
         foreach ($control in @($script:modelContext, $script:modelCache, $script:modelMtp, $script:modelBudget, $script:modelCpuCache, $script:modelSettingsHint, $script:modelLive,
                 $script:modelReasoning, $script:modelReasoningStatus)) {
             if ($control.Parent -ne $pageModel -or $control.Bounds.Bottom -gt $pageModel.ClientSize.Height) {
@@ -1474,16 +1479,20 @@ if ($UiSmoke) {
         Assert-Equal $script:modelCache.SelectedItem "fp16"
         Assert-Equal $script:modelCpuCache.Text "432"
         Assert-Equal $script:modelCpuLabel.Text "CPU experts (400/416/432/448/464)"
-        Assert-Equal $script:modelMtp.Text "MTP enabled (draft window 3)"
+        Assert-Equal $script:modelMtp.Enabled $true
+        Assert-Equal $script:modelMtp.SelectedItem "Off"
+        Assert-Equal $script:modelMtp.Items.Contains("3") $true
+        Assert-Equal $script:modelMtpNote.Text "MTP supported"
         $f.Show()
         [Windows.Forms.Application]::DoEvents()
         $quality = @($pageModel.Controls | Where-Object Text -eq "Quality preset")
         Assert-Equal $quality.Count 1
-        $script:modelContext.Text = "32768"; $script:modelCache.SelectedItem = "4"; $script:modelCpuCache.Text = "448"
+        $script:modelContext.Text = "32768"; $script:modelCache.SelectedItem = "4"; $script:modelCpuCache.Text = "448"; $script:modelMtp.SelectedItem = "3"
         $quality[0].PerformClick()
         Assert-Equal $script:modelContext.Text "16384"
         Assert-Equal $script:modelCache.SelectedItem "fp16"
         Assert-Equal $script:modelCpuCache.Text "432"
+        Assert-Equal $script:modelMtp.SelectedItem "Off"
         if ($ModelScreenshot) {
             $bitmap = [Drawing.Bitmap]::new($f.Width, $f.Height)
             try { $f.DrawToBitmap($bitmap, [Drawing.Rectangle]::new(0, 0, $f.Width, $f.Height)); $bitmap.Save($ModelScreenshot, [Drawing.Imaging.ImageFormat]::Png) }
@@ -1812,7 +1821,7 @@ if ($UiSmoke) {
         Assert-Equal $script:monitorCycle.Text "Cycle (F9)"
         Assert-Equal $script:monitorCycle.Left $script:monitorApply.brightness.Left
         Assert-Equal $script:monitorCycle.Size $script:monitorApply.brightness.Size
-        Assert-Equal $script:monitorCycle.Top ($script:monitorDarkLevels.Top - 2)
+        Assert-Equal $script:monitorCycle.Top ($script:monitorDarkLevels.Top - 3)
         if ([Windows.Forms.TextRenderer]::MeasureText($script:monitorCycle.Text, $script:monitorCycle.Font).Width + 12 -gt $script:monitorCycle.Width) {
             throw "Dark Stabilizer cycle button text is clipped."
         }
@@ -2216,3 +2225,84 @@ public static class DisplayHotkeyFixtureMessage {
         if (Test-Path -LiteralPath $uiCatalogFixture) { Remove-Item -LiteralPath $uiCatalogFixture -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
+
+# Offline EXL3 auto-discovery, selected_model persistence, and Switch-GodBrainModel.ps1 gate tests
+& {
+    . (Join-Path $PSScriptRoot "GodBrain-DeskModel.ps1")
+    $fix = Join-Path ([IO.Path]::GetTempPath()) ("desk-model-switch-" + [guid]::NewGuid().ToString("N"))
+    $scanDir = Join-Path $fix "nvme"
+    $catDir = Join-Path $scanDir "Qwen3.8-27B-Uncensored-exl3-3.07bpw"
+    $loraDir = Join-Path $scanDir "Qwen3.8-27B-CppLoRA-EXL3-3.5bpw"
+    $whisperDir = Join-Path $scanDir "faster-whisper-large-v3"
+    $catFile = Join-Path $fix "desk-models.json"
+    $settingsFile = Join-Path $fix "logs\desk-model-settings.json"
+    $prevCat = $env:GODBRAIN_DESK_MODELS_PATH
+    $prevScan = $env:GODBRAIN_DESK_MODELS_SCAN_ROOT
+    try {
+        foreach ($d in @($catDir, $loraDir, $whisperDir, (Join-Path $fix "logs"))) {
+            [void][IO.Directory]::CreateDirectory($d)
+        }
+        [IO.File]::WriteAllText((Join-Path $catDir "config.json"), '{"mtp_num_hidden_layers":1}')
+        [IO.File]::WriteAllText((Join-Path $catDir "quantization_config.json"), '{"format":"exl3"}')
+        [IO.File]::WriteAllText((Join-Path $catDir "model-00001.safetensors"), "stub")
+        [IO.File]::WriteAllText((Join-Path $loraDir "config.json"), '{"architectures":["Qwen3ForCausalLM"]}')
+        [IO.File]::WriteAllText((Join-Path $loraDir "quantization_config.json"), '{"format":"exl3"}')
+        [IO.File]::WriteAllText((Join-Path $loraDir "model-00001.safetensors"), "stub")
+        [IO.File]::WriteAllText((Join-Path $whisperDir "config.json"), '{"model_type":"whisper"}')
+        [IO.File]::WriteAllText($catFile, (@{
+            version = 1
+            models  = @(
+                @{
+                    id = "uncensored"; label = "Qwen3.8-27B-Uncensored"; kind = "exl3"
+                    model_dir = $catDir; model_id = "qwen3.8-27b-uncensored-exl3-3.07bpw"
+                    launcher = "scripts\Start-DeskExl3Model.ps1"; specialty = "general"
+                    supports_mtp = $true; supports_vision = $false; supports_large_preset = $true
+                    defaults = @{ Context = 65536; CacheQuant = "8,4"; Mtp = $false; Budget = 14.5; CpuCache = 4 }
+                }
+            )
+        } | ConvertTo-Json -Depth 6))
+
+        $env:GODBRAIN_DESK_MODELS_PATH = $catFile
+        $env:GODBRAIN_DESK_MODELS_SCAN_ROOT = $scanDir
+
+        $cat = @(Read-DeskModelCatalog -CatalogPath $catFile -InstalledOnly -ScanRoot $scanDir)
+        Assert-Equal $cat.Count 2
+        Assert-Equal $cat[0].id "uncensored"
+        Assert-Equal $cat[0].discovered $false
+        Assert-Equal $cat[1].id "qwen3.8-27b-cpplora-exl3-3.5bpw"
+        Assert-Equal $cat[1].discovered $true
+        Assert-Equal $cat[1].supports_mtp $false
+
+        Write-DeskModelProfiles $settingsFile @{ uncensored = @{ Context = 65536; CacheQuant = "8,4"; Mtp = $false; Budget = 14.5; CpuCache = 4 } } "qwen3.8-27b-cpplora-exl3-3.5bpw"
+        Assert-Equal (Read-DeskSelectedModel $settingsFile) "qwen3.8-27b-cpplora-exl3-3.5bpw"
+
+        $inv = @(Get-DeskModelInventory -CatalogPath $catFile -SettingsPath $settingsFile -ScanRoot $scanDir -LiveModelId "qwen3.8-27b-uncensored-exl3-3.07bpw" -NoProbe)
+        Assert-Equal $inv.Count 2
+        Assert-Equal $inv[0].Active $true
+        Assert-Equal $inv[1].Selected $true
+        Assert-Equal (Resolve-DeskModelTarget -Query "2" -Inventory $inv).Id "qwen3.8-27b-cpplora-exl3-3.5bpw"
+        Assert-Equal (Resolve-DeskModelTarget -Query "cpplora" -Inventory $inv).Id "qwen3.8-27b-cpplora-exl3-3.5bpw"
+        Assert-Throws { Resolve-DeskModelTarget -Query "qwen3.8" -Inventory $inv } "*Ambiguous*"
+        Assert-Throws { Resolve-DeskModelTarget -Query "nonexistent" -Inventory $inv } "*Unknown model*"
+
+        $switcher = Join-Path $PSScriptRoot "Switch-GodBrainModel.ps1"
+        $listJson = & $switcher -List -DryRun -Json -RepoRoot $fix | ConvertFrom-Json
+        Assert-Equal $listJson.models.Count 2
+
+        $dryJson = & $switcher -Model "cpplora" -DryRun -Json -RepoRoot $fix | ConvertFrom-Json
+        Assert-Equal $dryJson.id "qwen3.8-27b-cpplora-exl3-3.5bpw"
+        Assert-Equal $dryJson.discovered $true
+
+        # Fail-closed when CS2 pause hold is active (valid paused state and corrupt state)
+        [IO.File]::WriteAllText((Join-Path $fix "logs\cs2-pause.json"), '{"paused":true,"suspended":true,"last_error":null,"last_seen":null,"last_action":"pause","at":"2026-12-11T12:00:00Z"}')
+        Assert-Throws { & $switcher -Model "cpplora" -DryRun -RepoRoot $fix } "*CS2 pause hold*"
+        [IO.File]::WriteAllText((Join-Path $fix "logs\cs2-pause.json"), '{"paused":true}')
+        Assert-Throws { & $switcher -Model "cpplora" -DryRun -RepoRoot $fix } "*CS2 pause state is invalid*"
+        Write-Output "PASS: EXL3 auto-discovery, selected_model persistence, Switch-GodBrainModel.ps1 dry-run and CS2 gate."
+    } finally {
+        if ($null -eq $prevCat) { Remove-Item Env:GODBRAIN_DESK_MODELS_PATH -ErrorAction SilentlyContinue } else { $env:GODBRAIN_DESK_MODELS_PATH = $prevCat }
+        if ($null -eq $prevScan) { Remove-Item Env:GODBRAIN_DESK_MODELS_SCAN_ROOT -ErrorAction SilentlyContinue } else { $env:GODBRAIN_DESK_MODELS_SCAN_ROOT = $prevScan }
+        if (Test-Path -LiteralPath $fix) { Remove-Item -LiteralPath $fix -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+

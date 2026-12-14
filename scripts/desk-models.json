@@ -36,6 +36,44 @@
         "Budget": 14.5,
         "CpuCache": 4
       }
+    },
+    {
+      "id": "qwen4-317",
+      "label": "Qwen4-35B-A3B (3.17bpw)",
+      "kind": "exl3",
+      "model_dir": "C:\\nvme\\Qwen4-35B-A3B-EXL3-3.17bpw",
+      "model_id": "qwen4-35b-a3b-exl3-3.17bpw",
+      "launcher": "scripts\\Start-DeskExl3Model.ps1",
+      "supports_mtp": true,
+      "supports_vision": false,
+      "supports_large_preset": true,
+      "moe_cpu_offload": 4,
+      "defaults": {
+        "Context": 32768,
+        "CacheQuant": "8,4",
+        "Mtp": true,
+        "NumDraftTokens": 2,
+        "Budget": 15.0,
+        "CpuCache": 4
+      }
+    },
+    {
+      "id": "inkling2-mini",
+      "label": "Inkling-2-Mini (4.10bpw)",
+      "kind": "exl3",
+      "model_dir": "C:\\nvme\\Inkling-2-Mini-EXL3-4.10bpw",
+      "model_id": "inkling-2-mini-exl3-4.10bpw",
+      "launcher": "scripts\\Start-DeskExl3Model.ps1",
+      "supports_mtp": false,
+      "supports_vision": false,
+      "supports_large_preset": true,
+      "defaults": {
+        "Context": 16384,
+        "CacheQuant": "8,4",
+        "Mtp": false,
+        "Budget": 14.7,
+        "CpuCache": 4
+      }
     }
   ]
 }

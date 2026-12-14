@@ -38,6 +38,7 @@ footer{font-size:12px;color:#8298a8;margin-top:22px;line-height:1.6}.empty{font-
 <section class="card" aria-labelledby="model-title"><h2 id="model-title">Model / one GPU slot</h2><div id="models"><p class="empty">No status received yet.</p></div>
 <div class="memory"><div class="detail" id="gpu">VRAM not checked yet</div><div class="meter" aria-hidden="true"><span id="gpu-bar"></span></div></div></section>
 <div class="grid" id="services"></div>
+<section class="card core"><h2>Creation Lab / Gym</h2><div id="gym"><p class="empty">Waiting for gym status.</p></div></section>
 <section class="card core"><h2>Speech / OCR</h2><div id="speech"><p class="empty">Waiting for passive speech health.</p></div></section>
 <section class="card core"><h2>Core services</h2><div id="core"><p class="empty">Waiting for live probes.</p></div></section>
 <footer>Read-only. Opening or refreshing this page never starts, repairs or restarts a service or model.<br>Recovery stays in your explicit SSH Shortcuts. Private HTTPS access requires Tailscale.</footer>
@@ -69,6 +70,8 @@ function validate(data) {
       new Set(data.core.map(card => card.name)).size !== 3 || !data.core.every(card => ['Kernel','Alexandria / RAG','MongoDB'].includes(card.name)) ||
       (data.speech !== undefined && (!Array.isArray(data.speech) || data.speech.length !== 3 || !data.speech.every(validCard) ||
         new Set(data.speech.map(card => card.name)).size !== 3 || !data.speech.every(card => ['STT','TTS','CPU OCR'].includes(card.name)))) ||
+      (data.gym !== undefined && (!Array.isArray(data.gym) || data.gym.length !== 2 || !data.gym.every(validCard) ||
+        new Set(data.gym.map(card => card.name)).size !== 2 || !data.gym.every(card => ['Creation Lab','Systems University'].includes(card.name)))) ||
       !data.gpu || !['ready','unknown'].includes(data.gpu.state) ||
       (data.gpu.state === 'ready' && (!Number.isFinite(data.gpu.used_mib) || data.gpu.used_mib < 0 ||
         !Number.isFinite(data.gpu.total_mib) || data.gpu.total_mib <= 0 || data.gpu.used_mib > data.gpu.total_mib)))
@@ -91,6 +94,15 @@ function render(data) {
       element('p','detail',service.detail)); services.append(node);
   }
   $('services').replaceChildren(services);
+  const gym = document.createDocumentFragment();
+  for (const service of data.gym || ['Creation Lab','Systems University'].map(name => ({
+    name, state:'unknown', detail:'This kernel has not reported gym progress.',
+  }))) {
+    const row = element('div','core-row'), text = element('div','detail');
+    text.append(element('div','',service.name),element('div','muted',service.detail));
+    row.append(text,badge(service.state)); gym.append(row);
+  }
+  $('gym').replaceChildren(gym);
   const speech = document.createDocumentFragment();
   for (const service of data.speech || ['STT','TTS','CPU OCR'].map(name => ({
     name, state:'unknown', detail:'This kernel has not reported speech component health.',

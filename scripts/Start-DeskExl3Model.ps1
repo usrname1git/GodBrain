@@ -10,6 +10,7 @@ param(
     [ValidateRange(1, 12)][int]$NumDraftTokens = 4,
     [ValidateRange(1, 64)][double]$GpuMemoryGB = 14.5,
     [ValidateRange(0, 64)][double]$CpuCacheSizeGB = 4,
+    [ValidateRange(0, 64)][int]$MoeCpuOffload = 0,
     [ValidateSet("off", "auto")][string]$Vision = "off"
 )
 
@@ -54,6 +55,14 @@ foreach ($cudaVer in @("v13.4", "v13.3")) {
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
 $env:TRITON_CACHE_DIR = Join-Path $Kit "triton-cache"
+if ($MoeCpuOffload -gt 0) {
+    $env:EXL3_MOE_CPU_OFFLOAD = [string]$MoeCpuOffload
+    $env:EXL3_MOE_CPU_THREADS = "16"
+    $env:PYTORCH_CUDA_ALLOC_CONF = "max_split_size_mb:128"
+    $env:EXL3_AUTOSPLIT_MARGIN_MB = "128"
+} else {
+    Remove-Item Env:EXL3_MOE_CPU_OFFLOAD, Env:EXL3_MOE_CPU_THREADS -ErrorAction SilentlyContinue
+}
 try { $Host.UI.RawUI.WindowTitle = $ModelId } catch {}
 
 $log = Join-Path $ModelDir "serve.log"

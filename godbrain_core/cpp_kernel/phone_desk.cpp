@@ -438,6 +438,32 @@ json service_card(const wchar_t* name, const std::string& title) {
     }
 }
 
+std::string repo_root_dir() {
+    wchar_t exe[32768] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exe, 32768);
+    if (!n || n >= 32768) return {};
+    std::wstring path(exe, n);
+    for (int up = 0; up < 3; ++up) {
+        const auto sep = path.find_last_of(L"\\/");
+        if (sep == std::wstring::npos) return {};
+        path.resize(sep);
+    }
+    return utf8(path);
+}
+
+json read_local_json_bounded(const std::string& file_path, size_t max_bytes = 524288) {
+    if (file_path.empty()) return json();
+    std::ifstream in(file_path, std::ios::binary | std::ios::ate);
+    if (!in) return json();
+    const auto sz = in.tellg();
+    if (sz <= 0 || static_cast<size_t>(sz) > max_bytes) return json();
+    in.seekg(0, std::ios::beg);
+    std::string raw(static_cast<size_t>(sz), '\0');
+    if (!in.read(raw.data(), sz)) return json();
+    const json parsed = json::parse(raw, nullptr, false);
+    return parsed.is_discarded() || !parsed.is_object() ? json() : parsed;
+}
+
 json collect() {
     json models = json::array();
     for (int port : {8888, 8871, 8000}) {
@@ -501,6 +527,13 @@ json collect() {
                                  card("CPU OCR", "unknown", error.what())});
         }
     }
+    const bool gym_open = telemetry::tcp_loopback_open(4177, 150);
+    const std::string root = repo_root_dir();
+    const json pause_ctrl = root.empty() ? json()
+        : read_local_json_bounded(root + "\\godbrain_core\\skill_lab\\work\\gym\\training-pause.json", 16384);
+    const json systems_state = root.empty() ? json()
+        : read_local_json_bounded(root + "\\godbrain_core\\skill_lab\\work\\systems\\state.json", 524288);
+    const json gym = gym_status(gym_open, pause_ctrl, systems_state);
     SYSTEMTIME time{};
     GetSystemTime(&time);
     char timestamp[40];
@@ -512,6 +545,7 @@ json collect() {
     return {{"schema_version", 1}, {"read_only", true}, {"sampled_at", timestamp},
             {"models", models}, {"gpu", gpu_usage()},
             {"services", json::array({rust, tail, ssh})},
+            {"gym", gym},
             {"speech", speech},
             {"core", json::array({card("Kernel", "ready", "Remote Dashboard responds; no command dispatch"), rag, mongo})}};
 }
@@ -663,6 +697,89 @@ json tailscale_status(const json& status) {
         }
     }
     return result;
+}
+
+json gym_status(bool dashboard_open, const json& pause_control, const json& systems_state) {
+    std::string track = "frontend";
+    bool paused = false;
+    bool has_pause = pause_control.is_object();
+    if (has_pause) {
+        if (pause_control.contains("activeTrack") && pause_control["activeTrack"].is_string() &&
+            pause_control["activeTrack"] == "systems") {
+            track = "systems";
+        }
+        if (pause_control.contains("paused") && pause_control["paused"].is_boolean()) {
+            paused = pause_control["paused"].get<bool>();
+        }
+    }
+
+    std::string lab_state = dashboard_open ? (paused ? "paused" : "running") : "stopped";
+    std::string lab_detail = dashboard_open
+        ? (std::string(":4177 / ") + (track == "systems" ? "Systems track" : "Frontend track") + (paused ? " / paused" : " / active"))
+        : "Creation Lab :4177 is stopped";
+
+    std::string sys_state = "unknown";
+    std::string sys_detail = "No Systems University state recorded";
+    if (systems_state.is_object()) {
+        int mastered = 0;
+        int blocked = 0;
+        int attempts = 0;
+        int passed = 0;
+        if (systems_state.contains("courses") && systems_state["courses"].is_object()) {
+            for (const auto& kv : systems_state["courses"].items()) {
+                const json& rec = kv.value();
+                if (!rec.is_object()) continue;
+                if (rec.contains("masteredAt") && rec["masteredAt"].is_string() &&
+                    !rec["masteredAt"].get_ref<const std::string&>().empty()) {
+                    ++mastered;
+                } else if (rec.contains("blockedAt") && rec["blockedAt"].is_string() &&
+                           !rec["blockedAt"].get_ref<const std::string&>().empty()) {
+                    ++blocked;
+                }
+                if (rec.contains("attempts") && rec["attempts"].is_number_integer())
+                    attempts += rec["attempts"].get<int>();
+                if (rec.contains("passed") && rec["passed"].is_number_integer())
+                    passed += rec["passed"].get<int>();
+            }
+        }
+        const std::string raw_status = (systems_state.contains("status") && systems_state["status"].is_string())
+            ? systems_state["status"].get<std::string>() : "idle";
+        if (raw_status == "generating" || raw_status == "evaluating" || raw_status == "consulting_tutor") {
+            sys_state = dashboard_open ? "busy" : "stopped";
+        } else if (raw_status == "needs_review" || raw_status == "infra_error" || raw_status == "waiting_for_model") {
+            sys_state = "unready";
+        } else if (raw_status == "paused" || raw_status == "cs2_paused" || raw_status == "mouth_paused" || paused) {
+            sys_state = "paused";
+        } else {
+            sys_state = dashboard_open ? "ready" : "stopped";
+        }
+        sys_detail = std::to_string(mastered) + " mastered";
+        if (blocked > 0) sys_detail += " / " + std::to_string(blocked) + " blocked";
+        sys_detail += " / " + std::to_string(passed) + "/" + std::to_string(attempts) + " pass";
+        if (systems_state.contains("active") && systems_state["active"].is_object()) {
+            const json& active = systems_state["active"];
+            if (active.contains("courseId") && active["courseId"].is_string()) {
+                std::string cid = active["courseId"].get<std::string>();
+                if (cid.size() > 48) cid.resize(48);
+                sys_detail += " / " + raw_status + " " + cid;
+                if (active.contains("attempt") && active["attempt"].is_number_integer())
+                    sys_detail += " #" + std::to_string(active["attempt"].get<int>());
+            }
+        } else if (raw_status == "needs_review") {
+            sys_detail += " / 20-fail cap reached";
+        } else if (raw_status == "waiting_for_model") {
+            sys_detail += " / waiting for model";
+        }
+        if (dashboard_open && !paused && track == "systems" && sys_state == "busy") {
+            lab_state = "busy";
+        }
+        if (sys_detail.size() > 360) sys_detail.resize(360);
+    }
+
+    return json::array({
+        card("Creation Lab", lab_state, lab_detail),
+        card("Systems University", sys_state, sys_detail),
+    });
 }
 
 json speech_status(const json& health) {

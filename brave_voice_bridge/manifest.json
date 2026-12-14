@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "GodBrain Voice Bridge (Foodora)",
+  "version": "1.0.0",
+  "description": "Local loopback voice bridge for steering your real logged-in Foodora.se session. Cart-only: never clicks final Pay.",
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://www.foodora.se/*",
+    "https://foodora.se/*",
+    "http://127.0.0.1:8089/*"
+  ]
+}
