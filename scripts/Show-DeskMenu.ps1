@@ -3447,12 +3447,12 @@ $monitorHint = [Windows.Forms.Label]::new()
 $monitorHint.Text = "Dell S2522HG hardware controls. Apply uses readback; Cycle advances Dark Stabilizer without a current-level readout."
 $monitorHint.ForeColor = $mute
 $monitorHint.Location = [Drawing.Point]::new(20, 48)
-$monitorHint.Size = [Drawing.Size]::new(($script:pageW - 40), 36)
+$monitorHint.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
 $pageMonitor.Controls.Add($monitorHint)
 $script:monitorMessage = [Windows.Forms.Label]::new()
 $script:monitorMessage.Text = "Open this page to read the monitor."
 $script:monitorMessage.ForeColor = $mute
-$script:monitorMessage.Location = [Drawing.Point]::new(20, 336)
+$script:monitorMessage.Location = [Drawing.Point]::new(20, 340)
 $script:monitorMessage.Size = [Drawing.Size]::new(($script:pageW - 40), 96)
 $pageMonitor.Controls.Add($script:monitorMessage)
 $script:monitorWorker = [PowerShell]::Create()
@@ -3552,14 +3552,14 @@ $script:monitorHotkey.Add_Pressed({ Start-MonitorOperation "dark_stabilizer_cycl
 $script:monitorHotkeyHint = [Windows.Forms.Label]::new()
 $script:monitorHotkeyHint.Text = "F9 registration pending."
 $script:monitorHotkeyHint.ForeColor = $mute
-$script:monitorHotkeyHint.Location = [Drawing.Point]::new(20, 294)
-$script:monitorHotkeyHint.Size = [Drawing.Size]::new(($script:pageW - 40), 36)
+$script:monitorHotkeyHint.Location = [Drawing.Point]::new(20, 290)
+$script:monitorHotkeyHint.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
 $pageMonitor.Controls.Add($script:monitorHotkeyHint)
 $monitorNote = [Windows.Forms.Label]::new()
 $monitorNote.Text = "DDM is not required. F9 stays active while Command Center is hidden; quit releases it. No mouse hooks, automatic cycle retries or background monitor polling."
 $monitorNote.ForeColor = $mute
 $monitorNote.Location = [Drawing.Point]::new(20, 444)
-$monitorNote.Size = [Drawing.Size]::new(($script:pageW - 40), 54)
+$monitorNote.Size = [Drawing.Size]::new(($script:pageW - 40), 60)
 $pageMonitor.Controls.Add($monitorNote)
 
 function Set-MonitorEnabled {
@@ -3904,12 +3904,12 @@ function Start-SamsungMonitorOperation([string]$Control, [string]$Value = "") {
 }
 
 Add-Head $pageDisplayLayouts "Display layouts" 16
-Add-Button $pageDisplayLayouts "Samsung controls" 324 14 126 { Show-Page "SamsungMonitor" } $false 26
-Add-Button $pageDisplayLayouts "Dell controls" 458 14 110 { Show-Page "Monitor" } $false 26
+Add-Button $pageDisplayLayouts "Samsung controls" 300 14 148 { Show-Page "SamsungMonitor" } $false 26
+Add-Button $pageDisplayLayouts "Dell controls" 456 14 112 { Show-Page "Monitor" } $false 26
 $layoutHint = [Windows.Forms.Label]::new()
 $layoutHint.Text = "Save the layout configured in Windows. Apply switches directly to a saved profile, without a Keep popup. Monitor picture settings are separate."
 $layoutHint.Location = [Drawing.Point]::new(20, 48)
-$layoutHint.Size = [Drawing.Size]::new(($script:pageW - 40), 38)
+$layoutHint.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
 $layoutHint.ForeColor = $mute
 $pageDisplayLayouts.Controls.Add($layoutHint)
 $script:displayWorker = [PowerShell]::Create()
@@ -3965,12 +3965,12 @@ foreach ($spec in @(
     @{ Id = "apply"; Text = "Apply"; X = 476; Y = 96; W = 92 },
     @{ Id = "save"; Text = "Save"; X = 476; Y = 136; W = 92 },
     @{ Id = "hotkey"; Text = "Set hotkey"; X = 476; Y = 176; W = 92 },
-    @{ Id = "preview"; Text = "Preview"; X = 232; Y = 216; W = 74 },
-    @{ Id = "overwrite"; Text = "Overwrite"; X = 312; Y = 216; W = 80 },
-    @{ Id = "delete"; Text = "Delete"; X = 398; Y = 216; W = 72 },
+    @{ Id = "preview"; Text = "Preview"; X = 200; Y = 216; W = 84 },
+    @{ Id = "overwrite"; Text = "Overwrite"; X = 292; Y = 216; W = 92 },
+    @{ Id = "delete"; Text = "Delete"; X = 392; Y = 216; W = 76 },
     @{ Id = "list"; Text = "Refresh"; X = 476; Y = 216; W = 92 },
-    @{ Id = "current"; Text = "Read current"; X = 266; Y = 254; W = 112 },
-    @{ Id = "recover"; Text = "Recover previous layout"; X = 386; Y = 254; W = 182 }
+    @{ Id = "current"; Text = "Read current"; X = 248; Y = 254; W = 120 },
+    @{ Id = "recover"; Text = "Recover previous layout"; X = 376; Y = 254; W = 192 }
 )) {
     $button = [Windows.Forms.Button]::new()
     $button.Text = $spec.Text

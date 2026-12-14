@@ -652,7 +652,7 @@ $script:canResume = $false
         $script:fixtureModelProfiles = @{}
         $script:fixtureModelContext = [pscustomobject]@{ Text = $case.Context }
         $script:fixtureModelCache = [pscustomobject]@{ SelectedItem = $case.Cache }
-        $script:fixtureModelMtp = [pscustomobject]@{ Checked = $false }
+        $script:fixtureModelMtp = [pscustomobject]@{ SelectedItem = "Off" }
         $script:fixtureModelVision = [pscustomobject]@{ Checked = $false }
         $script:fixtureModelBudget = [pscustomobject]@{ Text = "13.5" }
         $script:fixtureModelCpuCache = [pscustomobject]@{ Text = "0" }
@@ -1479,16 +1479,20 @@ if ($UiSmoke) {
         Assert-Equal $script:modelCache.SelectedItem "fp16"
         Assert-Equal $script:modelCpuCache.Text "432"
         Assert-Equal $script:modelCpuLabel.Text "CPU experts (400/416/432/448/464)"
-        Assert-Equal $script:modelMtp.Text "MTP enabled (draft window 3)"
+        Assert-Equal $script:modelMtp.Enabled $true
+        Assert-Equal $script:modelMtp.SelectedItem "Off"
+        Assert-Equal $script:modelMtp.Items.Contains("3") $true
+        Assert-Equal $script:modelMtpNote.Text "MTP supported"
         $f.Show()
         [Windows.Forms.Application]::DoEvents()
         $quality = @($pageModel.Controls | Where-Object Text -eq "Quality preset")
         Assert-Equal $quality.Count 1
-        $script:modelContext.Text = "32768"; $script:modelCache.SelectedItem = "4"; $script:modelCpuCache.Text = "448"
+        $script:modelContext.Text = "32768"; $script:modelCache.SelectedItem = "4"; $script:modelCpuCache.Text = "448"; $script:modelMtp.SelectedItem = "3"
         $quality[0].PerformClick()
         Assert-Equal $script:modelContext.Text "16384"
         Assert-Equal $script:modelCache.SelectedItem "fp16"
         Assert-Equal $script:modelCpuCache.Text "432"
+        Assert-Equal $script:modelMtp.SelectedItem "Off"
         if ($ModelScreenshot) {
             $bitmap = [Drawing.Bitmap]::new($f.Width, $f.Height)
             try { $f.DrawToBitmap($bitmap, [Drawing.Rectangle]::new(0, 0, $f.Width, $f.Height)); $bitmap.Save($ModelScreenshot, [Drawing.Imaging.ImageFormat]::Png) }
@@ -1817,7 +1821,7 @@ if ($UiSmoke) {
         Assert-Equal $script:monitorCycle.Text "Cycle (F9)"
         Assert-Equal $script:monitorCycle.Left $script:monitorApply.brightness.Left
         Assert-Equal $script:monitorCycle.Size $script:monitorApply.brightness.Size
-        Assert-Equal $script:monitorCycle.Top ($script:monitorDarkLevels.Top - 2)
+        Assert-Equal $script:monitorCycle.Top ($script:monitorDarkLevels.Top - 3)
         if ([Windows.Forms.TextRenderer]::MeasureText($script:monitorCycle.Text, $script:monitorCycle.Font).Width + 12 -gt $script:monitorCycle.Width) {
             throw "Dark Stabilizer cycle button text is clipped."
         }
