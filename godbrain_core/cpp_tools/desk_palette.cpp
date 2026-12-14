@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -127,10 +128,7 @@ std::string lower_a(std::string s) {
     return s;
 }
 
-std::wstring quote_arg(const std::wstring& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) {
-        return arg;
-    }
+std::wstring quote_always(const std::wstring& arg) {
     std::wstring out = L"\"";
     size_t slashes = 0;
     for (wchar_t c : arg) {
@@ -146,6 +144,23 @@ std::wstring quote_arg(const std::wstring& arg) {
     }
     out.append(slashes * 2, L'\\');
     out += L'"';
+    return out;
+}
+
+std::wstring quote_arg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) {
+        return arg;
+    }
+    return quote_always(arg);
+}
+
+std::wstring normalize_crlf(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size() + 32);
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == L'\n' && (i == 0 || in[i - 1] != L'\r')) out += L"\r\n";
+        else out += in[i];
+    }
     return out;
 }
 
@@ -206,7 +221,7 @@ void copy_to_clipboard(HWND owner, const std::wstring& text) {
     CloseClipboard();
 }
 
-// ---------- Captured child process (exact handle, timeout, capped stdout) ----------
+// ---------- Captured child process (exact handle list, Job Object, timeout, capped stdout) ----------
 struct ProcOutput {
     bool ok = false;
     DWORD exit_code = 1;
@@ -214,56 +229,90 @@ struct ProcOutput {
     std::string error;
 };
 
-ProcOutput run_child_capture(const std::wstring& exe, const std::vector<std::wstring>& args,
-                             DWORD timeout_ms = 3000, size_t max_bytes = 262144) {
+std::mutex g_spawn_mu;
+
+ProcOutput run_child_capture_cmdline(const std::wstring& exe, const std::wstring& cmdline,
+                                     DWORD timeout_ms = 3000, size_t max_bytes = 262144) {
     ProcOutput res;
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
         res.error = "Executable not found: " + wide_to_utf8(exe);
         return res;
     }
 
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE r_raw = nullptr, w_raw = nullptr;
-    if (!CreatePipe(&r_raw, &w_raw, &sa, 0)) {
-        res.error = "CreatePipe failed";
-        return res;
+    ScopedHandle read_pipe;
+    ScopedHandle write_pipe;
+    ScopedHandle proc;
+    ScopedHandle thr;
+    ScopedHandle job;
+
+    {
+        // Serialize pipe creation + CreateProcessW so no unrelated thread's inheritable handle leaks.
+        std::lock_guard<std::mutex> lk(g_spawn_mu);
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE r_raw = nullptr, w_raw = nullptr;
+        if (!CreatePipe(&r_raw, &w_raw, &sa, 0)) {
+            res.error = "CreatePipe failed";
+            return res;
+        }
+        read_pipe.h = r_raw;
+        write_pipe.h = w_raw;
+        SetHandleInformation(read_pipe.h, HANDLE_FLAG_INHERIT, 0);
+
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<BYTE> attr_buf(attr_size);
+        auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        bool has_attr = (attr_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) != FALSE);
+        HANDLE inherit_handles[1] = {write_pipe.h};
+        if (has_attr) {
+            if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                           inherit_handles, sizeof(inherit_handles), nullptr, nullptr)) {
+                DeleteProcThreadAttributeList(attr_list);
+                has_attr = false;
+            }
+        }
+
+        std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+        mutable_cmd.push_back(L'\0');
+
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = has_attr ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.StartupInfo.wShowWindow = SW_HIDE;
+        si.StartupInfo.hStdOutput = write_pipe.h;
+        si.StartupInfo.hStdError = write_pipe.h;
+        si.StartupInfo.hStdInput = nullptr;
+        si.lpAttributeList = has_attr ? attr_list : nullptr;
+
+        DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (has_attr ? EXTENDED_STARTUPINFO_PRESENT : 0);
+        PROCESS_INFORMATION pi{};
+        BOOL started = CreateProcessW(
+            exe.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
+            flags, nullptr, nullptr, &si.StartupInfo, &pi);
+
+        if (has_attr) DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(write_pipe.h);
+        write_pipe.h = nullptr;
+
+        if (!started) {
+            res.error = "CreateProcessW failed (" + std::to_string(GetLastError()) + ")";
+            return res;
+        }
+        proc.h = pi.hProcess;
+        thr.h = pi.hThread;
+
+        job.h = CreateJobObjectW(nullptr, nullptr);
+        if (job.h) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            AssignProcessToJobObject(job.h, proc.h);
+        }
+        ResumeThread(thr.h);
     }
-    ScopedHandle read_pipe(r_raw);
-    ScopedHandle write_pipe(w_raw);
-    SetHandleInformation(read_pipe.h, HANDLE_FLAG_INHERIT, 0);
-
-    std::wstring cmd = quote_arg(exe);
-    for (const auto& a : args) {
-        cmd += L" ";
-        cmd += quote_arg(a);
-    }
-    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
-    mutable_cmd.push_back(L'\0');
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = write_pipe.h;
-    si.hStdError = write_pipe.h;
-    si.hStdInput = nullptr;
-
-    PROCESS_INFORMATION pi{};
-    BOOL started = CreateProcessW(
-        exe.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    // Close our write end immediately so EOF triggers when child exits.
-    CloseHandle(write_pipe.h);
-    write_pipe.h = nullptr;
-
-    if (!started) {
-        res.error = "CreateProcessW failed (" + std::to_string(GetLastError()) + ")";
-        return res;
-    }
-    ScopedHandle proc(pi.hProcess);
-    ScopedHandle thr(pi.hThread);
 
     std::string collected;
     std::thread reader([&]() {
@@ -279,6 +328,7 @@ ProcOutput run_child_capture(const std::wstring& exe, const std::vector<std::wst
 
     DWORD waited = WaitForSingleObject(proc.h, timeout_ms);
     if (waited == WAIT_TIMEOUT) {
+        if (job.h) TerminateJobObject(job.h, 124);
         TerminateProcess(proc.h, 124);
         WaitForSingleObject(proc.h, 500);
         res.error = "Timed out";
@@ -294,6 +344,16 @@ ProcOutput run_child_capture(const std::wstring& exe, const std::vector<std::wst
         res.error = "Exit code " + std::to_string(code);
     }
     return res;
+}
+
+ProcOutput run_child_capture(const std::wstring& exe, const std::vector<std::wstring>& args,
+                             DWORD timeout_ms = 3000, size_t max_bytes = 262144) {
+    std::wstring cmd = quote_always(exe);
+    for (const auto& a : args) {
+        cmd += L" ";
+        cmd += quote_arg(a);
+    }
+    return run_child_capture_cmdline(exe, cmd, timeout_ms, max_bytes);
 }
 
 // ---------- Data model ----------
@@ -674,17 +734,20 @@ std::wstring query_vault_context(const std::wstring& query) {
     try {
         json data = json::parse(resp.body);
         std::ostringstream oss;
-        if (data.contains("verified_manual") && data["verified_manual"].is_string()) {
-            std::string vm = trim_a(data["verified_manual"].get<std::string>());
-            if (!vm.empty() && vm != "no_matches") {
-                oss << "=== VERIFIED GOLDEN RECORDS ===\r\n" << vm << "\r\n\r\n";
+        std::string vm_status = data.value("verified_manual", std::string(""));
+        if (vm_status == "matched" && data.contains("context") && data["context"].is_string()) {
+            std::string ctx = trim_a(data["context"].get<std::string>());
+            if (!ctx.empty()) {
+                oss << "=== VERIFIED GOLDEN RECORDS & CONTEXT ===\n" << ctx << "\n\n";
             }
+        } else if (!vm_status.empty() && vm_status != "no_matches" && vm_status != "not_queried") {
+            oss << "=== VERIFIED MANUAL STATUS: " << vm_status << " ===\n\n";
         }
         if (data.contains("research") && data["research"].is_object() &&
             data["research"].contains("records") && data["research"]["records"].is_array()) {
             const auto& recs = data["research"]["records"];
             if (!recs.empty()) {
-                oss << "=== RESEARCH (" << recs.size() << ") ===\r\n";
+                oss << "=== RESEARCH (" << recs.size() << ") ===\n";
                 size_t idx = 1;
                 for (const auto& r : recs) {
                     std::string title = r.value("title", std::string("(untitled)"));
@@ -692,13 +755,13 @@ std::wstring query_vault_context(const std::wstring& query) {
                     std::string text = trim_a(r.value("text", std::string("")));
                     oss << "[" << idx++ << "] " << title;
                     if (!created.empty()) oss << " (" << created << ")";
-                    oss << "\r\n" << text << "\r\n\r\n";
+                    oss << "\n" << text << "\n\n";
                 }
             }
         }
         std::string out = trim_a(oss.str());
         if (out.empty()) return L"No vault matches for: " + query;
-        return utf8_to_wide(out);
+        return normalize_crlf(utf8_to_wide(out));
     } catch (const std::exception& e) {
         return utf8_to_wide(std::string("Invalid vault response: ") + e.what());
     }
@@ -789,7 +852,7 @@ std::vector<PaletteItem> build_home_items() {
     return {
         {ItemKind::Action, L"FILES", L"Type anything to search files via Everything", L"Instant NTFS search (C:\\Tools\\Everything\\es.exe) · Shift+Enter reveals in Explorer", L"", L"", false},
         {ItemKind::Action, L"VAULT", L"r <query>  —  0-GPU MongoDB Vault Recall", L"Search Golden Records + Research shelf on 127.0.0.1:8083/api/context", L"r ", L"", true},
-        {ItemKind::Action, L"AAI",   L"aai <prompt>  —  Ask Local AI (Qwen + Vault)", L"Query 127.0.0.1:8083/api/aai (read-only, no exec)", L"aai ", L"", false},
+        {ItemKind::Action, L"AAI",   L"aai <prompt>  —  Ask Local AI (Qwen + Vault)", L"Query 127.0.0.1:8083/api/aai (no exec_host)", L"aai ", L"", false},
         {ItemKind::Action, L"MON",   L"mon  —  Dell & Samsung DDC/CI Controls", L"Brightness, Dark Stabilizer cycle, live readback via desk-monitor.exe", L"mon ", L"", false},
         {ItemKind::Action, L"SVC",   L"svc <name>  —  Windows Services Search", L"Read-only Win32 SCM query (Running/Stopped/PID)", L"svc ", L"", false},
         {ItemKind::Action, L"SSH",   L"ssh <host>  —  SSH Config Launcher", L"Connect to hosts from ~/.ssh/config in Windows Terminal", L"ssh ", L"", false},
@@ -857,6 +920,24 @@ std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
     return out;
 }
 
+std::wstring build_es_cmdline(const std::wstring& es_exe, const std::wstring& query) {
+    // Hardcoded flags stay unquoted for es.exe's raw parser; user tokens are ALWAYS double-quoted
+    // so tokens starting with '-' or '/' cannot invoke side-effecting switches (-export-txt, -exit, etc.).
+    std::wstring cmd = quote_always(es_exe) + L" -n 20 -sort-date-modified-descending";
+    std::wistringstream qss(query);
+    std::wstring tok;
+    while (qss >> tok) {
+        // Strip outer quotes if the user typed them, then re-quote safely.
+        if (tok.size() >= 2 && tok.front() == L'"' && tok.back() == L'"') {
+            tok = tok.substr(1, tok.size() - 2);
+        }
+        if (tok.empty()) continue;
+        cmd += L" ";
+        cmd += quote_always(tok);
+    }
+    return cmd;
+}
+
 std::vector<PaletteItem> query_everything_files(const std::wstring& query) {
     std::vector<PaletteItem> out;
     std::wstring es = L"C:\\Tools\\Everything\\es.exe";
@@ -865,13 +946,7 @@ std::vector<PaletteItem> query_everything_files(const std::wstring& query) {
                        L"Expected at C:\\Tools\\Everything\\es.exe", L"", L"", false});
         return out;
     }
-    std::vector<std::wstring> es_args = {L"-n", L"20", L"-sort-date-modified-descending"};
-    std::wistringstream qss(query);
-    std::wstring tok;
-    while (qss >> tok) {
-        es_args.push_back(tok);
-    }
-    ProcOutput proc = run_child_capture(es, es_args, 2000, 65536);
+    ProcOutput proc = run_child_capture_cmdline(es, build_es_cmdline(es, query), 2000, 65536);
     if (!proc.ok) {
         out.push_back({ItemKind::Info, L"WARN", L"Everything search unavailable",
                        utf8_to_wide(proc.error + " (is Everything running?)"), L"", L"", false});
@@ -916,6 +991,24 @@ struct AsyncResult {
     std::wstring status_text;
 };
 
+struct AsyncSink {
+    std::mutex mu;
+    bool shutting_down = false;
+    HWND hwnd = nullptr;
+    std::vector<AsyncResult> queue;
+
+    void post(AsyncResult r) {
+        HWND target = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (shutting_down || !hwnd) return;
+            queue.push_back(std::move(r));
+            target = hwnd;
+        }
+        PostMessageW(target, WM_APP_ASYNC_DONE, 0, 0);
+    }
+};
+
 struct AppState {
     HWND hwnd = nullptr;
     HWND input = nullptr;
@@ -946,8 +1039,7 @@ struct AppState {
     bool detail_visible = false;
 
     std::atomic<uint64_t> seq{0};
-    std::mutex async_mu;
-    std::vector<AsyncResult> async_queue;
+    std::shared_ptr<AsyncSink> sink;
 };
 
 AppState g_app;
@@ -994,14 +1086,6 @@ void show_palette() {
 void hide_palette() {
     g_app.visible = false;
     ShowWindow(g_app.hwnd, SW_HIDE);
-}
-
-void post_async(AsyncResult r) {
-    {
-        std::lock_guard<std::mutex> lk(g_app.async_mu);
-        g_app.async_queue.push_back(std::move(r));
-    }
-    PostMessageW(g_app.hwnd, WM_APP_ASYNC_DONE, 0, 0);
 }
 
 void set_detail_text(const std::wstring& txt) {
@@ -1104,7 +1188,7 @@ void run_query_now() {
     }
 
     if (pq.mode == QueryMode::Aai) {
-        g_app.mode_hint = L"LOCAL AI (/api/aai, read-only)  |  Press Enter to ask  ·  Ctrl+C: Copy reply";
+        g_app.mode_hint = L"LOCAL AI (/api/aai, no exec_host)  |  Press Enter to ask  ·  Ctrl+C: Copy reply";
         g_app.items.clear();
         std::wstring q = pq.arg;
         g_app.items.push_back({ItemKind::AaiTrigger, L"AAI",
@@ -1117,7 +1201,8 @@ void run_query_now() {
     // Default: Everything file search asynchronously
     g_app.mode_hint = L"EVERYTHING SEARCH  |  Enter: Open  ·  Shift+Enter: Reveal in Explorer  ·  Ctrl+C: Copy path";
     std::wstring search_q = pq.arg;
-    std::thread([my_seq, search_q]() {
+    auto sink = g_app.sink;
+    std::thread([sink, my_seq, search_q]() {
         AsyncResult r;
         r.seq = my_seq;
         r.items = query_everything_files(search_q);
@@ -1125,7 +1210,7 @@ void run_query_now() {
             r.items.push_back({ItemKind::Info, L"NONE", L"No files matched: " + search_q,
                                L"Try prefix: r <vault>, aai <ai>, mon, svc, ssh, err", L"", L"", false});
         }
-        post_async(std::move(r));
+        if (sink) sink->post(std::move(r));
     }).detach();
 }
 
@@ -1178,11 +1263,12 @@ void execute_selected(bool shift_held) {
             break;
 
         case ItemKind::MonitorCmd: {
-            uint64_t my_seq = g_app.seq.load();
+            uint64_t my_seq = ++g_app.seq;
             std::wstring repo = g_app.repo_root;
             std::wstring payload = item.payload;
+            auto sink = g_app.sink;
             set_detail_text(L"Running desk-monitor.exe...");
-            std::thread([my_seq, repo, payload]() {
+            std::thread([sink, my_seq, repo, payload]() {
                 std::vector<std::wstring> parts;
                 size_t start = 0;
                 while (start <= payload.size()) {
@@ -1218,44 +1304,40 @@ void execute_selected(bool shift_held) {
                 } else {
                     r.detail_text = utf8_to_wide("Monitor command failed (" + pr.error + "):\r\n" + pr.stdout_text);
                 }
-                // Normalize LF->CRLF
-                std::wstring fixed;
-                for (size_t i = 0; i < r.detail_text.size(); ++i) {
-                    if (r.detail_text[i] == L'\n' && (i == 0 || r.detail_text[i - 1] != L'\r')) fixed += L"\r\n";
-                    else fixed += r.detail_text[i];
-                }
-                r.detail_text = std::move(fixed);
-                post_async(std::move(r));
+                r.detail_text = normalize_crlf(r.detail_text);
+                if (sink) sink->post(std::move(r));
             }).detach();
             break;
         }
 
         case ItemKind::VaultTrigger: {
             if (item.payload.empty()) break;
-            uint64_t my_seq = g_app.seq.load();
+            uint64_t my_seq = ++g_app.seq;
             std::wstring q = item.payload;
+            auto sink = g_app.sink;
             set_detail_text(L"Searching MongoDB Vault (0-GPU)...");
-            std::thread([my_seq, q]() {
+            std::thread([sink, my_seq, q]() {
                 AsyncResult r;
                 r.seq = my_seq;
                 r.set_detail = true;
                 r.detail_text = query_vault_context(q);
-                post_async(std::move(r));
+                if (sink) sink->post(std::move(r));
             }).detach();
             break;
         }
 
         case ItemKind::AaiTrigger: {
             if (item.payload.empty()) break;
-            uint64_t my_seq = g_app.seq.load();
+            uint64_t my_seq = ++g_app.seq;
             std::wstring q = item.payload;
+            auto sink = g_app.sink;
             set_detail_text(L"Asking local AI (/api/aai)...");
-            std::thread([my_seq, q]() {
+            std::thread([sink, my_seq, q]() {
                 AsyncResult r;
                 r.seq = my_seq;
                 r.set_detail = true;
                 r.detail_text = query_local_aai(q);
-                post_async(std::move(r));
+                if (sink) sink->post(std::move(r));
             }).detach();
             break;
         }
@@ -1442,9 +1524,9 @@ LRESULT CALLBACK PaletteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_ASYNC_DONE: {
             std::vector<AsyncResult> ready;
-            {
-                std::lock_guard<std::mutex> lk(g_app.async_mu);
-                ready.swap(g_app.async_queue);
+            if (g_app.sink) {
+                std::lock_guard<std::mutex> lk(g_app.sink->mu);
+                ready.swap(g_app.sink->queue);
             }
             uint64_t cur = g_app.seq.load();
             for (auto& r : ready) {
@@ -1512,6 +1594,12 @@ LRESULT CALLBACK PaletteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
+            if (g_app.sink) {
+                std::lock_guard<std::mutex> lk(g_app.sink->mu);
+                g_app.sink->shutting_down = true;
+                g_app.sink->hwnd = nullptr;
+                g_app.sink->queue.clear();
+            }
             if (g_app.hotkey_ok) UnregisterHotKey(hwnd, HOTKEY_ID);
             if (g_app.tray_added) Shell_NotifyIconW(NIM_DELETE, &g_app.nid);
             PostQuitMessage(0);
@@ -1564,10 +1652,16 @@ int run_self_test() {
     auto mons = build_monitor_items(L"55");
     check(mons.size() == 2 && mons[0].payload == L"dell|set|brightness|55", "Monitor brightness item");
 
-    // 4. Quoting for raw-cmdline tools like es.exe
+    // 4. Quoting & switch-injection protection for es.exe
     check(quote_arg(L"-n") == L"-n", "Flag without spaces must remain unquoted");
     check(quote_arg(L"xQc") == L"xQc", "Simple token must remain unquoted");
     check(quote_arg(L"foo bar") == L"\"foo bar\"", "Token with spaces must be quoted");
+    std::wstring es_cmd = build_es_cmdline(L"C:\\Tools\\Everything\\es.exe", L"-export-txt C:\\evil.txt /exit xQc");
+    check(es_cmd.find(L" -n 20 -sort-date-modified-descending ") != std::wstring::npos, "Hardcoded es flags stay unquoted");
+    check(es_cmd.find(L"\"-export-txt\"") != std::wstring::npos, "Leading '-' user token must be double-quoted");
+    check(es_cmd.find(L"\"/exit\"") != std::wstring::npos, "Leading '/' user token must be double-quoted");
+    check(es_cmd.find(L"\"xQc\"") != std::wstring::npos, "User query token must be double-quoted");
+    check(normalize_crlf(L"a\nb\r\nc") == L"a\r\nb\r\nc", "CRLF normalization");
 
     // 5. Read-only Windows Services enumeration
     auto svcs = query_services_readonly();
@@ -1647,6 +1741,9 @@ int wmain(int argc, wchar_t** argv) {
         100, 100, PAL_WIDTH, 380,
         nullptr, nullptr, hInst, nullptr);
     if (!g_app.hwnd) return 1;
+
+    g_app.sink = std::make_shared<AsyncSink>();
+    g_app.sink->hwnd = g_app.hwnd;
 
     g_app.input = CreateWindowExW(
         0, L"EDIT", L"",

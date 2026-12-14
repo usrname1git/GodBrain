@@ -32,8 +32,8 @@ document.addEventListener('DOMContentLoaded', () => {
     function fitPopupSize() {
         let maxChars = 0;
         let maxLine = 0;
-        history.querySelectorAll('.bubble').forEach(b => {
-            const t = b.textContent || '';
+        history.querySelectorAll('.msg:not(.sys) .bubble').forEach(b => {
+            const t = b.dataset.rawText || b.textContent || '';
             if (t.length > maxChars) maxChars = t.length;
             t.split('\n').forEach(line => {
                 if (line.length > maxLine) maxLine = line.length;
@@ -41,9 +41,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         let targetW = POPUP_MIN_W;
-        if (maxChars > 180 || maxLine > 52) {
-            const byChars = Math.min(POPUP_MAX_W, POPUP_MIN_W + Math.round((maxChars - 180) * 0.45));
-            const byLine = Math.min(POPUP_MAX_W, Math.round(maxLine * 7.8 + 72));
+        if (maxChars > 220 || maxLine > 64) {
+            const byChars = Math.min(POPUP_MAX_W, POPUP_MIN_W + Math.round(Math.max(0, maxChars - 220) * 0.45));
+            const byLine = Math.min(POPUP_MAX_W, Math.round(maxLine * 7.2 + 64));
             targetW = Math.max(POPUP_MIN_W, byChars, byLine);
         }
         document.documentElement.style.width = targetW + 'px';
@@ -110,6 +110,7 @@ document.addEventListener('DOMContentLoaded', () => {
         bubble.className = 'bubble';
 
         const raw = String(text || '');
+        bubble.dataset.rawText = raw;
         const thinkMatch = (kind === 'bot') ? raw.match(/^<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/) : null;
         if (thinkMatch) {
             const thought = thinkMatch[1].trim();
