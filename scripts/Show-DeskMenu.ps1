@@ -136,6 +136,7 @@ function Get-TokLine {
 function Update-MicMark {
     if (-not $script:micRail) { return }
     try {
+        $prevHot = $script:micHot
         $st = [MicDesk]::State()
         $script:micHot = ($st[1] -gt 0)
         if ($st[0] -eq 0) {
@@ -147,6 +148,9 @@ function Update-MicMark {
         } else {
             $script:micRail.ForeColor = $teal
             $script:micTip.SetToolTip($script:micRail, "Voice Assistant (Mic MUTED in Windows) — click to open")
+        }
+        if ($prevHot -ne $script:micHot -and $pageVoice -and $pageVoice.Visible -and -not $script:voiceRefreshingState) {
+            Refresh-VoicePageState
         }
     } catch {
         $script:micRail.ForeColor = $mute
@@ -182,6 +186,16 @@ function Get-WhisperLine {
         }
         if ([string]$health.ocr -eq "qwen") { return "CPU up :8001 OCR=tower" }
         return "CPU up :8001"
+    } catch { return "health unread" }
+}
+
+function Get-VoiceBridgeLine {
+    if (-not (Test-Port 8089)) { return "down" }
+    try {
+        $health = Invoke-RestMethod http://127.0.0.1:8089/health -TimeoutSec 2
+        if ([string]$health.service -ne "voice-assistant") { return "down (other)" }
+        if ($health.bridge -and [bool]$health.bridge.connected) { return "up :8089 (Brave)" }
+        return "up :8089 (waiting Brave)"
     } catch { return "health unread" }
 }
 
@@ -781,6 +795,7 @@ function Get-DeskSnapshot {
             Watch = Get-WatchLine
             Web = Get-HttpLine
             Whisper = Get-WhisperLine
+            VoiceBridge = Get-VoiceBridgeLine
             AirPlay = Get-GodBrainAirPlayLine
             ClipShare = Get-GodBrainClipShareLine
             Csda = Get-GodBrainCsdaLine
@@ -2088,7 +2103,7 @@ function Add-Pair([System.Windows.Forms.Control]$parent, [string]$name, [int]$y,
     $l.ForeColor = $mute
     $l.Font = New-Object System.Drawing.Font("Segoe UI", 9)
     $l.Location = New-Object System.Drawing.Point(12, $y)
-    $l.Size = New-Object System.Drawing.Size(78, 22)
+    $l.Size = New-Object System.Drawing.Size(84, 22)
     $v = New-Object System.Windows.Forms.Label
     $v.Text = "..."
     $v.ForeColor = $ink
@@ -2195,9 +2210,9 @@ function Update-DeskAction {
 }
 
 Add-Head $pageStatus "Workstation && AI control" 16
-Add-Button $pageStatus "Workspace" ($script:pageW - 110) 8 94 { Start-Process "http://127.0.0.1:8083/workspace" } $false
+Add-Button $pageStatus "Workspace" ($script:pageW - 110) 10 94 { Start-Process "http://127.0.0.1:8083/workspace" } $false 26
 ($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Workspace" }).Anchor = "Top, Right"
-$rowModel = Add-Pair $pageStatus "Model" 46 { Start-SelectedModel } {
+$rowModel = Add-Pair $pageStatus "Model" 44 { Start-SelectedModel } {
     if (Test-Port 8871) {
         if (-not (Confirm-Stop "Stop Qwen-Image-2.1 on :8871?" "Model")) { return }
         Start-DeskAction ([pscustomobject]@{ Kind = "stop_image_8871"; Title = "Model" }) $rowModel "Stopping..."
@@ -2210,70 +2225,71 @@ $rowModel = Add-Pair $pageStatus "Model" 46 { Start-SelectedModel } {
     }
     Start-DeskAction ([pscustomobject]@{ Kind = "check_stop_model_8888"; Title = "Model" }) $rowModel "Checking..."
 }
-$rowGpu = Add-Row $pageStatus "GPU" 76
-$rowTok = Add-Row $pageStatus "Rate" 106
-$rowKernel = Add-Pair $pageStatus "Kernel" 136 { Start-DeskListener "kernel" } {
+$rowGpu = Add-Row $pageStatus "GPU" 73
+$rowTok = Add-Row $pageStatus "Rate" 102
+$rowKernel = Add-Pair $pageStatus "Kernel" 131 { Start-DeskListener "kernel" } {
     if (-not (Confirm-Stop "Stop the kernel on :8083 so the exe can be rebuilt? Watch leaves it down until you press Start." "Kernel")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8083; Needle = "godbrain-kernel.exe"; Label = "Kernel"; Title = "Kernel" }) $rowKernel "Stopping..."
 }
-$rowRag = Add-Pair $pageStatus "RAG" 166 { Start-DeskListener "rag" } {
+$rowRag = Add-Pair $pageStatus "RAG" 160 { Start-DeskListener "rag" } {
     if (-not (Confirm-Stop "Stop rag-service on :8084 so the exe can be rebuilt? Watch leaves it down until you press Start." "RAG")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8084; Needle = "rag-service.exe"; Label = "RAG"; Title = "RAG" }) $rowRag "Stopping..."
 }
-$rowMongo = Add-Pair $pageStatus "Mongo" 196 {
+$rowMongo = Add-Pair $pageStatus "Mongo" 189 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "start"; Title = "Mongo" }) $rowMongo "Starting..."
 } {
     if (-not (Confirm-Stop "Stop the MongoDB service? RAG and the kernel lose the database until you start it again." "Mongo")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "stop"; Title = "Mongo" }) $rowMongo "Stopping..."
 }
-$rowGym = Add-Pair $pageStatus "Gym" 226 { Start-GymDashboard } {
+$rowGym = Add-Pair $pageStatus "Gym" 218 { Start-GymDashboard } {
     if (-not (Confirm-Stop "Stop the gym on :4177? The practice loop and the dashboard both go down." "Gym")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_gym"; Title = "Gym" }) $rowGym "Stopping..."
 }
-$rowCs2 = Add-Pair $pageStatus "CS2" 256 { Start-Cs2Desk } { Stop-Cs2Desk }
-$rowMouth = Add-Pair $pageStatus "Llama :8000" 286 { Show-MouthHoldInfo } {
+$rowCs2 = Add-Pair $pageStatus "CS2" 247 { Start-Cs2Desk } { Stop-Cs2Desk }
+$rowMouth = Add-Pair $pageStatus "Llama :8000" 276 { Show-MouthHoldInfo } {
     if (-not (Confirm-Stop "Hold legacy llama-server startup and stop its :8000 process? Qwen (:8888) and Qwen-Image (:8871) are unchanged." "Legacy llama :8000")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_mouth_hold"; Title = "Legacy llama :8000" }) $rowMouth "Holding..."
 } -startText "Info" -stopText "Hold"
-$rowRust = Add-Pair $pageStatus "RustDesk" 316 {
+$rowRust = Add-Pair $pageStatus "RustDesk" 305 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "start"; Title = "RustDesk" }) $rowRust "Starting..."
 } {
     if (-not (Confirm-Stop "Stop RustDesk (service or installed app)? Remote desktop will drop; AFK recovery leaves it paused until Start." "RustDesk")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "stop"; Title = "RustDesk" }) $rowRust "Stopping..."
 }
-$rowSsh = Add-Pair $pageStatus "SSH" 346 {
+$rowSsh = Add-Pair $pageStatus "SSH" 334 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "start"; Title = "SSH" }) $rowSsh "Starting..."
 } {
     if (-not (Confirm-Stop "Stop sshd? Remote shells on :2222 drop." "SSH")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "stop"; Title = "SSH" }) $rowSsh "Stopping..."
 }
-$rowTail = Add-Pair $pageStatus "Tailscale" 376 {
+$rowTail = Add-Pair $pageStatus "Tailscale" 363 {
     Start-DeskAction ([pscustomobject]@{ Kind = "tailscale_start"; Title = "Tailscale" }) $rowTail "Starting..."
 } {
     if (-not (Confirm-Stop "Stop the Tailscale service? This machine leaves the tailnet until you start the service again. This does not log out or reset Tailscale." "Tailscale")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "Tailscale"; Action = "stop"; Title = "Tailscale" }) $rowTail "Stopping..."
 }
-$rowServe = Add-Row $pageStatus "Serve" 406
-$rowWatch = Add-Pair $pageStatus "AFK Watch" 436 {
+$rowServe = Add-Row $pageStatus "Serve" 392
+$rowWatch = Add-Pair $pageStatus "AFK Watch" 421 {
     Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "ENABLE"; Title = "AFK Watch" }) $rowWatch "Starting..."
 } {
     if (-not (Confirm-Stop "Stop AFK Watch? Automatic host/gym recovery stays off until you enable it again. A Heal already running may finish; running services/models are left alone." "Watch")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "DISABLE"; Title = "AFK Watch" }) $rowWatch "Stopping..."
 }
-$rowWeb = Add-Pair $pageStatus "Web" 466 { Start-WebDoor } { Stop-WebDoor }
-$rowWhisper = Add-Pair $pageStatus "Speech/OCR" 496 { Start-VoiceDoor } { Stop-VoiceDoor }
+$rowWeb = Add-Pair $pageStatus "Web" 450 { Start-WebDoor } { Stop-WebDoor }
+$rowWhisper = Add-Pair $pageStatus "Speech/OCR" 479 { Start-VoiceDoor } { Stop-VoiceDoor }
+$rowVoiceBridge = Add-Pair $pageStatus "Voice Bridge" 508 { Start-VoiceBridgeServer } { Stop-VoiceBridgeServer }
 $script:airPlayWorker = [PowerShell]::Create()
 $script:airPlayJob = $null
 $script:airPlayButtons = [ordered]@{}
-$rowAirPlay = Add-Pair $pageStatus "AirPlay" 526 { Start-AirPlayOperation 'Start' } { Start-AirPlayOperation 'Stop' }
+$rowAirPlay = Add-Pair $pageStatus "AirPlay" 537 { Start-AirPlayOperation 'Start' } { Start-AirPlayOperation 'Stop' }
 $rowAirPlay.Width = 246
-foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 524 })) {
+foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 535 })) {
     $script:airPlayButtons[$button.Text] = $button
 }
 $airPlayOpen = New-Object System.Windows.Forms.Button
 $airPlayOpen.Text = 'Open'
 $airPlayOpen.Font = New-Object System.Drawing.Font('Segoe UI', 8)
-$airPlayOpen.Location = [Drawing.Point]::new(354, 524)
+$airPlayOpen.Location = [Drawing.Point]::new(354, 535)
 $airPlayOpen.Size = [Drawing.Size]::new(70, 24)
 $airPlayOpen.Anchor = "Top, Right"
 Paint-Button $airPlayOpen $false
@@ -2283,14 +2299,14 @@ $script:airPlayButtons.Open = $airPlayOpen
 $script:clipShareWorker = [PowerShell]::Create()
 $script:clipShareJob = $null
 $script:clipShareButtons = @()
-$rowClipShare = Add-Pair $pageStatus "ClipShare" 556 { Start-ClipShareOperation 'Start' } { Start-ClipShareOperation 'Stop' }
-foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 554 })) {
+$rowClipShare = Add-Pair $pageStatus "ClipShare" 566 { Start-ClipShareOperation 'Start' } { Start-ClipShareOperation 'Stop' }
+foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 564 })) {
     $script:clipShareButtons += $button
 }
-$rowCsda = Add-Row $pageStatus "CSDA" 586
+$rowCsda = Add-Row $pageStatus "CSDA" 595
 $afkGym = New-Object System.Windows.Forms.CheckBox
 $afkGym.Text = "Recover Qwen + gym while AFK (opt-in)"
-$afkGym.Location = New-Object System.Drawing.Point(16, 616)
+$afkGym.Location = New-Object System.Drawing.Point(16, 619)
 $afkGym.Size = New-Object System.Drawing.Size(($script:pageW - 32), 24)
 $afkGym.Anchor = "Top, Left, Right"
 $afkGym.ForeColor = $ink
@@ -2309,7 +2325,7 @@ $script:statusRows = [ordered]@{
     Model = $rowModel; Tok = $rowTok; Kernel = $rowKernel; Rag = $rowRag
     Mongo = $rowMongo; Gym = $rowGym; Cs2 = $rowCs2; Mouth = $rowMouth
     Gpu = $rowGpu; Rust = $rowRust; Ssh = $rowSsh; Tail = $rowTail
-    Serve = $rowServe; Watch = $rowWatch; Web = $rowWeb; Whisper = $rowWhisper; AirPlay = $rowAirPlay; ClipShare = $rowClipShare; Csda = $rowCsda
+    Serve = $rowServe; Watch = $rowWatch; Web = $rowWeb; Whisper = $rowWhisper; VoiceBridge = $rowVoiceBridge; AirPlay = $rowAirPlay; ClipShare = $rowClipShare; Csda = $rowCsda
 }
 $script:statusWorker = [PowerShell]::Create()
 $script:statusJob = $null
@@ -2412,30 +2428,39 @@ $shareHint.ForeColor = $mute
 $shareHint.Text = "PNG/JPEG/WebP still images become metadata-stripped PNG (32 MiB input, 32 MP, 8192 px/side). Originals stay untouched. Serial CPU-only; no GPU.`r`n`r`nLibrary login: owner (Copy login). Sharing uses configured HTTPS; external Browser Bro access needs a separate outside-network check. Desk Copy link selects the newest live share; use the sender for an exact file. Default expiry: 7 days; files are not auto-deleted."
 $pageShare.Controls.Add($shareHint)
 
-Add-Head $pageVoice "Voice Assistant & Brave Bridge" 16
+Add-Head $pageVoice "Voice assistant" 16
+Add-Button $pageVoice "Overview" 358 14 100 { Show-Page "Status" } $false 26
+Add-Button $pageVoice "Copy token" 466 14 102 { Copy-VoiceBridgeToken } $false 26
 $script:voiceStatusLabel = New-Object System.Windows.Forms.Label
-$script:voiceStatusLabel.Location = [Drawing.Point]::new(20, 46)
-$script:voiceStatusLabel.Size = [Drawing.Size]::new(($script:pageW - 40), 22)
+$script:voiceStatusLabel.UseMnemonic = $false
+$script:voiceStatusLabel.Location = [Drawing.Point]::new(20, 48)
+$script:voiceStatusLabel.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
 $script:voiceStatusLabel.ForeColor = $mute
-$script:voiceStatusLabel.Text = "Speech :8001 / Bridge :8089 status pending..."
+$script:voiceStatusLabel.Text = "Manage Speech/OCR and Voice Bridge from Workstation & AI control. Foodora runs cart-only (never clicks final Pay)."
 $pageVoice.Controls.Add($script:voiceStatusLabel)
 
-$script:voiceMicLabel = New-Object System.Windows.Forms.Label
-$script:voiceMicLabel.Text = "Input mic"
-$script:voiceMicLabel.ForeColor = $mute
-$script:voiceMicLabel.Location = [Drawing.Point]::new(20, 78)
-$script:voiceMicLabel.Size = [Drawing.Size]::new(76, 24)
-$pageVoice.Controls.Add($script:voiceMicLabel)
+foreach ($spec in @(@{ Text = "Input mic"; Y = 96 }, @{ Text = "Command"; Y = 136 }, @{ Text = "PTT hotkey"; Y = 176 })) {
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $spec.Text
+    $label.ForeColor = $ink
+    $label.Location = [Drawing.Point]::new(20, ($spec.Y + 3))
+    $label.Size = [Drawing.Size]::new(124, 22)
+    $pageVoice.Controls.Add($label)
+}
 
 $script:voiceDeviceBox = New-Object System.Windows.Forms.ComboBox
 $script:voiceDeviceBox.DropDownStyle = "DropDownList"
-$script:voiceDeviceBox.Location = [Drawing.Point]::new(100, 76)
-$script:voiceDeviceBox.Size = [Drawing.Size]::new(236, 26)
+$script:voiceDeviceBox.Location = [Drawing.Point]::new(152, 96)
+$script:voiceDeviceBox.Size = [Drawing.Size]::new(316, 26)
+$script:voiceDeviceBox.BackColor = $fieldBg
+$script:voiceDeviceBox.ForeColor = $ink
 $script:voiceDeviceBox.Items.Add("default") | Out-Null
 $script:voiceDeviceBox.SelectedIndex = 0
 $pageVoice.Controls.Add($script:voiceDeviceBox)
 
 $script:voiceDeviceIds = @("default")
+$script:voiceRefreshingDevices = $false
+$script:voiceRefreshingState = $false
 $script:voicePrefsPath = Join-Path $Repo "logs\voice-ui-prefs.json"
 $script:voiceStopFile = Join-Path $env:TEMP "godbrain-voice-ptt.stop"
 $script:voiceWorker = [PowerShell]::Create()
@@ -2448,11 +2473,11 @@ function Get-VoicePythonExe {
 }
 
 function Read-VoiceUiPrefs {
-    $def = @{ Hotkey = "Ctrl+Alt+V"; Speak = $true; Device = "default" }
+    $def = @{ Hotkey = "Win+V"; Speak = $true; Device = "default" }
     if (-not (Test-Path -LiteralPath $script:voicePrefsPath -PathType Leaf)) { return $def }
     try {
         $p = Get-Content -LiteralPath $script:voicePrefsPath -Raw | ConvertFrom-Json
-        if ($p.Hotkey -in @("Off", "Ctrl+Alt+V", "Ctrl+Shift+Space", "F8")) { $def.Hotkey = [string]$p.Hotkey }
+        if ($p.Hotkey -in @("Off", "Win+V", "Ctrl+Alt+V", "Ctrl+Shift+Space", "F8")) { $def.Hotkey = [string]$p.Hotkey }
         if ($null -ne $p.Speak) { $def.Speak = [bool]$p.Speak }
         if ($p.Device) { $def.Device = [string]$p.Device }
     } catch {}
@@ -2488,6 +2513,7 @@ function Register-VoicePttHotkey {
         return
     }
     $spec = switch ($choice) {
+        "Win+V"            { @{ Key = [uint32]0x56; Mod = [uint32]8 } }
         "Ctrl+Alt+V"       { @{ Key = [uint32]0x56; Mod = [uint32]3 } }
         "Ctrl+Shift+Space" { @{ Key = [uint32]0x20; Mod = [uint32]6 } }
         "F8"               { @{ Key = [uint32]0x77; Mod = [uint32]0 } }
@@ -2505,54 +2531,67 @@ function Register-VoicePttHotkey {
 }
 
 function Refresh-VoiceDevices([string]$PreferredId = "") {
-    $exe = Join-Path $Repo "godbrain_core\cpp_tools\desk-voice.exe"
-    $prevSel = if (-not [string]::IsNullOrWhiteSpace($PreferredId)) {
-        $PreferredId
-    } elseif ($script:voiceDeviceBox.SelectedIndex -ge 0 -and $script:voiceDeviceBox.SelectedIndex -lt $script:voiceDeviceIds.Count) {
-        $script:voiceDeviceIds[$script:voiceDeviceBox.SelectedIndex]
-    } else { $script:voiceSavedDevice }
-    $script:voiceDeviceBox.Items.Clear()
-    $script:voiceDeviceIds = @("default")
-    [void]$script:voiceDeviceBox.Items.Add("Default Windows microphone")
-    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+    if ($script:voiceRefreshingDevices) { return }
+    $script:voiceRefreshingDevices = $true
+    try {
+        $exe = Join-Path $Repo "godbrain_core\cpp_tools\desk-voice.exe"
+        $prevSel = if (-not [string]::IsNullOrWhiteSpace($PreferredId)) {
+            $PreferredId
+        } elseif ($script:voiceDeviceBox.SelectedIndex -ge 0 -and $script:voiceDeviceBox.SelectedIndex -lt $script:voiceDeviceIds.Count) {
+            $script:voiceDeviceIds[$script:voiceDeviceBox.SelectedIndex]
+        } else { $script:voiceSavedDevice }
+        $script:voiceDeviceBox.BeginUpdate()
         try {
-            $raw = & $exe devices 2>$null
-            $parsed = ($raw -join "`n") | ConvertFrom-Json
-            if ($parsed.ok -and $parsed.devices) {
-                foreach ($d in @($parsed.devices)) {
-                    $label = [string]$d.name
-                    if ($d.muted) { $label += " [MUTED]" }
-                    if ($d.is_default) { $label = "* " + $label }
-                    [void]$script:voiceDeviceBox.Items.Add($label)
-                    $script:voiceDeviceIds += [string]$d.id
-                }
+            $script:voiceDeviceBox.Items.Clear()
+            $script:voiceDeviceIds = @("default")
+            [void]$script:voiceDeviceBox.Items.Add("Default Windows microphone")
+            if (Test-Path -LiteralPath $exe -PathType Leaf) {
+                try {
+                    $raw = & $exe devices 2>$null
+                    $parsed = ($raw -join "`n") | ConvertFrom-Json
+                    if ($parsed.ok -and $parsed.devices) {
+                        foreach ($d in @($parsed.devices)) {
+                            $label = [string]$d.name
+                            if ($d.muted) { $label += " [MUTED]" }
+                            if ($d.is_default) { $label = "* " + $label }
+                            [void]$script:voiceDeviceBox.Items.Add($label)
+                            $script:voiceDeviceIds += [string]$d.id
+                        }
+                    }
+                } catch {}
             }
-        } catch {}
+            $idx = [Array]::IndexOf($script:voiceDeviceIds, $prevSel)
+            $script:voiceDeviceBox.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+        } finally {
+            $script:voiceDeviceBox.EndUpdate()
+        }
+    } finally {
+        $script:voiceRefreshingDevices = $false
     }
-    $idx = [Array]::IndexOf($script:voiceDeviceIds, $prevSel)
-    $script:voiceDeviceBox.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
 }
 
 function Refresh-VoicePageState {
-    Update-MicMark
-    $speechUp = Test-Port 8001
-    $bridgeUp = Test-Port 8089
-    $bridgeDetail = if ($bridgeUp) {
-        try {
-            $h = Invoke-RestMethod "http://127.0.0.1:8089/health" -TimeoutSec 2
-            $tab = if ($h.bridge -and $h.bridge.connected) { "Brave connected" } else { "waiting for Brave ext" }
-            "Bridge :8089 UP ($tab)"
-        } catch { "Bridge :8089 UP" }
-    } else { "Bridge :8089 down" }
-    $speechDetail = if ($speechUp) { "Speech :8001 UP" } else { "Speech :8001 down" }
-    $micDetail = if ($script:micHot) { "Mic LIVE" } else { "Mic MUTED" }
-    $script:voiceStatusLabel.Text = "$speechDetail  |  $bridgeDetail  |  $micDetail"
+    if ($script:voiceRefreshingState) { return }
+    $script:voiceRefreshingState = $true
+    try {
+        Update-MicMark
+        if (-not $CaptureView -and -not $script:DeskUiSmoke -and $script:voiceDeviceBox -and -not $script:voiceDeviceBox.DroppedDown) {
+            Refresh-VoiceDevices
+        }
+        $speechLine = Get-WhisperLine
+        $bridgeLine = Get-VoiceBridgeLine
+        $micDetail = if ($script:micHot) { "Mic LIVE" } else { "Mic MUTED" }
+        $script:voiceStatusLabel.Text = "Speech/OCR: $speechLine  |  Voice Bridge: $bridgeLine  |  $micDetail`r`nStart or stop services from Workstation & AI control. Foodora runs cart-only."
+    } finally {
+        $script:voiceRefreshingState = $false
+    }
 }
 
 function Start-VoiceBridgeServer {
     if (Test-Port 8089) {
+        Update-Status
         Refresh-VoicePageState
-        $script:voiceLogBox.AppendText("[Bridge] Already listening on 127.0.0.1:8089.`r`n")
+        if ($script:voiceLogBox) { $script:voiceLogBox.AppendText("[Bridge] Already listening on 127.0.0.1:8089.`r`n") }
         return
     }
     $py = Get-VoicePythonExe
@@ -2570,25 +2609,28 @@ function Start-VoiceBridgeServer {
     $proc.StartInfo = $info
     try {
         if (-not $proc.Start()) { throw "Voice bridge process did not start." }
-        $script:voiceLogBox.AppendText("[Bridge] Started voice_assistant.py server on :8089 (PID $($proc.Id)).`r`n")
+        if ($script:voiceLogBox) { $script:voiceLogBox.AppendText("[Bridge] Started voice_assistant.py server on :8089 (PID $($proc.Id)).`r`n") }
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Voice bridge failed: $($_.Exception.Message)", "Voice Bridge")
     } finally { $proc.Dispose() }
     Start-Sleep -Milliseconds 350
+    Update-Status
     Refresh-VoicePageState
 }
 
 function Stop-VoiceBridgeServer {
     $proc = Get-PortListener 8089
     if (-not $proc -or [string]$proc.CommandLine -notlike "*voice_assistant.py*") {
-        $script:voiceLogBox.AppendText("[Bridge] :8089 is already stopped.`r`n")
+        if ($script:voiceLogBox) { $script:voiceLogBox.AppendText("[Bridge] :8089 is already stopped.`r`n") }
+        Update-Status
         Refresh-VoicePageState
         return
     }
     if (-not (Confirm-Stop "Stop Voice Bridge on :8089? Brave Voice Bridge disconnects until started again." "Voice Bridge")) { return }
     Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-    $script:voiceLogBox.AppendText("[Bridge] Stopped :8089 (PID $($proc.ProcessId)).`r`n")
+    if ($script:voiceLogBox) { $script:voiceLogBox.AppendText("[Bridge] Stopped :8089 (PID $($proc.ProcessId)).`r`n") }
     Start-Sleep -Milliseconds 250
+    Update-Status
     Refresh-VoicePageState
 }
 
@@ -2713,52 +2755,10 @@ function Update-VoiceCommandJob {
     }
 }
 
-Add-Button $pageVoice "Refresh" 342 74 72 { Refresh-VoiceDevices; Refresh-VoicePageState } $false 28
-Add-Button $pageVoice "Unmute" 420 74 76 { try { [MicDesk]::UnmuteDefault() } catch {}; Refresh-VoicePageState } $false 28
-Add-Button $pageVoice "Mute" 502 74 74 { try { [MicDesk]::SetAll($true) } catch {}; Refresh-VoicePageState } $false 28
-
-Add-Button $pageVoice "Speech Start" 20 116 106 { Start-VoiceDoor; Refresh-VoicePageState } $true 30
-Add-Button $pageVoice "Speech Stop" 132 116 96 { Stop-VoiceDoor; Refresh-VoicePageState } $false 30
-Add-Button $pageVoice "Bridge Start" 236 116 106 { Start-VoiceBridgeServer } $true 30
-Add-Button $pageVoice "Bridge Stop" 348 116 96 { Stop-VoiceBridgeServer } $false 30
-Add-Button $pageVoice "Copy Token" 452 116 124 { Copy-VoiceBridgeToken } $true 30
-
-$voiceHkLabel = New-Object System.Windows.Forms.Label
-$voiceHkLabel.Text = "PTT hotkey"
-$voiceHkLabel.ForeColor = $mute
-$voiceHkLabel.Location = [Drawing.Point]::new(20, 162)
-$voiceHkLabel.Size = [Drawing.Size]::new(76, 22)
-$pageVoice.Controls.Add($voiceHkLabel)
-
-$script:voiceHotkeyBox = New-Object System.Windows.Forms.ComboBox
-$script:voiceHotkeyBox.DropDownStyle = "DropDownList"
-$script:voiceHotkeyBox.Items.AddRange(@("Off", "Ctrl+Alt+V", "Ctrl+Shift+Space", "F8"))
-$script:voiceHotkeyBox.Location = [Drawing.Point]::new(100, 158)
-$script:voiceHotkeyBox.Size = [Drawing.Size]::new(148, 26)
-$pageVoice.Controls.Add($script:voiceHotkeyBox)
-
-$script:voiceSpeakBox = New-Object System.Windows.Forms.CheckBox
-$script:voiceSpeakBox.Text = "Speak replies (Piper EN)"
-$script:voiceSpeakBox.ForeColor = $ink
-$script:voiceSpeakBox.BackColor = $bg
-$script:voiceSpeakBox.Location = [Drawing.Point]::new(260, 160)
-$script:voiceSpeakBox.Size = [Drawing.Size]::new(178, 24)
-$pageVoice.Controls.Add($script:voiceSpeakBox)
-
-Add-Button $pageVoice "Record (PTT)" 444 156 132 { Start-VoicePttRecord } $true 30
-
-$script:voiceHotkeyStatus = New-Object System.Windows.Forms.Label
-$script:voiceHotkeyStatus.Location = [Drawing.Point]::new(20, 192)
-$script:voiceHotkeyStatus.Size = [Drawing.Size]::new(($script:pageW - 40), 20)
-$script:voiceHotkeyStatus.ForeColor = $mute
-$script:voiceHotkeyStatus.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
-$script:voiceHotkeyStatus.Text = "PTT hotkey: not registered"
-$pageVoice.Controls.Add($script:voiceHotkeyStatus)
-
 $script:voiceCmdInput = New-Object System.Windows.Forms.TextBox
-$script:voiceCmdInput.Location = [Drawing.Point]::new(20, 220)
-$script:voiceCmdInput.Size = [Drawing.Size]::new(466, 26)
-$script:voiceCmdInput.PlaceholderText = "Test command (e.g. status, launch notepad, find burger deals on foodora)"
+$script:voiceCmdInput.Location = [Drawing.Point]::new(152, 136)
+$script:voiceCmdInput.Size = [Drawing.Size]::new(316, 26)
+$script:voiceCmdInput.PlaceholderText = "status, launch notepad, find burger deals on foodora"
 Style-Box $script:voiceCmdInput
 $script:voiceCmdInput.Add_KeyDown({
     param($s, $e)
@@ -2771,22 +2771,58 @@ $script:voiceCmdInput.Add_KeyDown({
 })
 $pageVoice.Controls.Add($script:voiceCmdInput)
 
-Add-Button $pageVoice "Send" 494 218 82 {
+$script:voiceHotkeyBox = New-Object System.Windows.Forms.ComboBox
+$script:voiceHotkeyBox.DropDownStyle = "DropDownList"
+$script:voiceHotkeyBox.Items.AddRange(@("Off", "Win+V", "Ctrl+Alt+V", "Ctrl+Shift+Space", "F8"))
+$script:voiceHotkeyBox.Location = [Drawing.Point]::new(152, 176)
+$script:voiceHotkeyBox.Size = [Drawing.Size]::new(316, 26)
+$script:voiceHotkeyBox.BackColor = $fieldBg
+$script:voiceHotkeyBox.ForeColor = $ink
+$pageVoice.Controls.Add($script:voiceHotkeyBox)
+
+Add-Button $pageVoice "Record" 476 96 92 { Start-VoicePttRecord } $true 26
+Add-Button $pageVoice "Send" 476 136 92 {
     $txt = $script:voiceCmdInput.Text
     $script:voiceCmdInput.Clear()
     Start-VoiceTextCommand $txt
-} $true 28
+} $true 26
+Add-Button $pageVoice "Set hotkey" 476 176 92 {
+    Write-VoiceUiPrefs
+    if (-not $CaptureView -and -not $script:DeskUiSmoke) { Register-VoicePttHotkey }
+    Refresh-VoicePageState
+} $true 26
+
+$script:voiceSpeakBox = New-Object System.Windows.Forms.CheckBox
+$script:voiceSpeakBox.Text = "Speak replies (Piper EN)"
+$script:voiceSpeakBox.ForeColor = $ink
+$script:voiceSpeakBox.BackColor = $bg
+$script:voiceSpeakBox.Location = [Drawing.Point]::new(20, 218)
+$script:voiceSpeakBox.Size = [Drawing.Size]::new(236, 22)
+$pageVoice.Controls.Add($script:voiceSpeakBox)
+
+Add-Button $pageVoice "Unmute" 292 216 84 { try { [MicDesk]::UnmuteDefault() } catch {}; Refresh-VoicePageState } $false 26
+Add-Button $pageVoice "Mute" 384 216 84 { try { [MicDesk]::SetAll($true) } catch {}; Refresh-VoicePageState } $false 26
+Add-Button $pageVoice "Refresh" 476 216 92 { Refresh-VoiceDevices; Refresh-VoicePageState } $false 26
+
+$script:voiceHotkeyStatus = New-Object System.Windows.Forms.Label
+$script:voiceHotkeyStatus.Location = [Drawing.Point]::new(20, 257)
+$script:voiceHotkeyStatus.Size = [Drawing.Size]::new(444, 22)
+$script:voiceHotkeyStatus.ForeColor = $mute
+$script:voiceHotkeyStatus.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$script:voiceHotkeyStatus.Text = "PTT hotkey: not registered"
+$pageVoice.Controls.Add($script:voiceHotkeyStatus)
+
+Add-Button $pageVoice "Clear log" 476 254 92 { $script:voiceLogBox.Clear() } $false 26
 
 $script:voiceLogBox = New-Object System.Windows.Forms.TextBox
 $script:voiceLogBox.Multiline = $true
 $script:voiceLogBox.ReadOnly = $true
 $script:voiceLogBox.ScrollBars = "Vertical"
-$script:voiceLogBox.Location = [Drawing.Point]::new(20, 256)
-$script:voiceLogBox.Size = [Drawing.Size]::new(($script:pageW - 40), 348)
+$script:voiceLogBox.Location = [Drawing.Point]::new(20, 294)
+$script:voiceLogBox.Size = [Drawing.Size]::new(($script:pageW - 40), 294)
 $script:voiceLogBox.Anchor = "Top, Bottom, Left, Right"
-$script:voiceLogBox.Font = New-Object System.Drawing.Font("Consolas", 9.5)
 Style-Box $script:voiceLogBox
-$script:voiceLogBox.Text = "Voice Assistant ready.`r`n1. Click 'Bridge Start' (:8089) + 'Copy Token' -> paste into Brave Voice Bridge popup.`r`n2. Click 'Speech Start' (:8001) for Whisper STT + Piper TTS.`r`n3. Use 'Record (PTT)' or your global PTT hotkey. Foodora runs cart-only (never clicks final Pay).`r`n`r`n"
+$script:voiceLogBox.Text = "Voice assistant ready.`r`n1. Start Speech/OCR (:8001) and Voice Bridge (:8089) from Workstation & AI control.`r`n2. Click Copy token and paste it into the Brave Voice Bridge popup.`r`n3. Use Record, your PTT hotkey, or type a command above. Foodora stops before Pay."
 $pageVoice.Controls.Add($script:voiceLogBox)
 
 $voicePrefs = Read-VoiceUiPrefs
@@ -2802,7 +2838,11 @@ $script:voiceHotkeyBox.Add_SelectedIndexChanged({
     if (-not $CaptureView -and -not $script:DeskUiSmoke) { Register-VoicePttHotkey }
 })
 $script:voiceSpeakBox.Add_CheckedChanged({ Write-VoiceUiPrefs })
+$script:voiceDeviceBox.Add_DropDown({
+    if (-not $CaptureView -and -not $script:DeskUiSmoke) { Refresh-VoiceDevices }
+})
 $script:voiceDeviceBox.Add_SelectedIndexChanged({
+    if ($script:voiceRefreshingDevices) { return }
     $idx = $script:voiceDeviceBox.SelectedIndex
     if ($idx -ge 0 -and $idx -lt $script:voiceDeviceIds.Count) { $script:voiceSavedDevice = $script:voiceDeviceIds[$idx] }
     Write-VoiceUiPrefs
