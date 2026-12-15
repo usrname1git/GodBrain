@@ -1360,6 +1360,17 @@ if ($UiSmoke) {
         Assert-Equal $script:voiceHotkeyBox.Left 152
         Assert-Equal $script:voiceHotkeyBox.Items.Contains('Win+V') $true
         Assert-Equal $script:voiceLogBox.Top 294
+        foreach ($control in $pageMedia.Controls) {
+            if ($control.Bounds.Bottom -gt $pageMedia.ClientSize.Height -or $control.Bounds.Right -gt $pageMedia.ClientSize.Width) {
+                throw "Media page control is outside the page: $($control.GetType().Name)"
+            }
+            if ($control -is [Windows.Forms.Button] -and
+                    [Windows.Forms.TextRenderer]::MeasureText($control.Text, $control.Font).Width + 12 -gt $control.Width) {
+                throw "Media page button text is clipped: $($control.Text)"
+            }
+        }
+        Assert-Equal $script:mediaUrlBox.Left 152
+        Assert-Equal $script:mediaLogBox.Top 294
         if ([Windows.Forms.TextRenderer]::MeasureText($legacyLabel[0].Text, $legacyLabel[0].Font).Width -gt $legacyLabel[0].Width) {
             throw 'Legacy llama label is clipped.'
         }

@@ -1950,6 +1950,7 @@ $pageSamsungMonitor = New-Page
 $pageDisplayLayouts = New-Page
 $pageShare = New-Page
 $pageVoice = New-Page
+$pageMedia = New-Page
 $pages.Status = $pageStatus
 $pages.Model = $pageModel
 $pages.Ask = $pageAsk
@@ -1960,6 +1961,7 @@ $pages.SamsungMonitor = $pageSamsungMonitor
 $pages.Layouts = $pageDisplayLayouts
 $pages.Share = $pageShare
 $pages.Voice = $pageVoice
+$pages.Media = $pageMedia
 
 $script:railMarks = @()
 $script:railTip = New-Object System.Windows.Forms.ToolTip
@@ -2046,6 +2048,8 @@ $script:micRail.Add_Click({
 })
 $rail.Controls.Add($script:micRail)
 $script:micTip = New-Object System.Windows.Forms.ToolTip
+
+Add-Rail "Media" ([char]0xE896) 392
 
 $exitRail = New-Object System.Windows.Forms.Button
 $exitRail.Text = [char]0xE7E8
@@ -2378,7 +2382,7 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 100
 $timer.Add_Tick({
     if ($script:deskShowEvent -and $script:deskShowEvent.WaitOne(0)) { Show-DeskFromTray }
-    Update-Status -Poll; Update-DeskAction; Update-Ask; Update-Monitor; Update-MonitorPrewarm; Update-DisplayOperation; Update-AirPlayOperation; Update-ClipShareOperation; Update-VoiceCommandJob
+    Update-Status -Poll; Update-DeskAction; Update-Ask; Update-Monitor; Update-MonitorPrewarm; Update-DisplayOperation; Update-AirPlayOperation; Update-ClipShareOperation; Update-VoiceCommandJob; Update-MediaJob
 })
 if (-not $CaptureView) { $timer.Start() }
 
@@ -2847,6 +2851,230 @@ $script:voiceDeviceBox.Add_SelectedIndexChanged({
     if ($idx -ge 0 -and $idx -lt $script:voiceDeviceIds.Count) { $script:voiceSavedDevice = $script:voiceDeviceIds[$idx] }
     Write-VoiceUiPrefs
 })
+
+Add-Head $pageMedia "Media studio" 16
+$script:mediaOutDir = Join-Path $HOME "Downloads\Media"
+Add-Button $pageMedia "Open folder" 466 14 102 {
+    [void][IO.Directory]::CreateDirectory($script:mediaOutDir)
+    Start-Process explorer.exe -ArgumentList $script:mediaOutDir
+} $false 26
+$mediaHint = New-Object System.Windows.Forms.Label
+$mediaHint.UseMnemonic = $false
+$mediaHint.Location = [Drawing.Point]::new(20, 48)
+$mediaHint.Size = [Drawing.Size]::new(($script:pageW - 40), 44)
+$mediaHint.ForeColor = $mute
+$mediaHint.Text = "Download via yt-dlp or edit local clips via ffmpeg / media-cut. Originals are never overwritten."
+$pageMedia.Controls.Add($mediaHint)
+
+foreach ($spec in @(@{ Text = "Video URL"; Y = 96 }, @{ Text = "Local file"; Y = 136 }, @{ Text = "Edit mode"; Y = 176 })) {
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $spec.Text
+    $label.ForeColor = $ink
+    $label.Location = [Drawing.Point]::new(20, ($spec.Y + 3))
+    $label.Size = [Drawing.Size]::new(124, 22)
+    $pageMedia.Controls.Add($label)
+}
+
+$script:mediaUrlBox = New-Object System.Windows.Forms.TextBox
+$script:mediaUrlBox.Location = [Drawing.Point]::new(152, 96)
+$script:mediaUrlBox.Size = [Drawing.Size]::new(316, 26)
+$script:mediaUrlBox.PlaceholderText = "https://www.youtube.com/watch?v=..."
+Style-Box $script:mediaUrlBox
+$pageMedia.Controls.Add($script:mediaUrlBox)
+
+$script:mediaFileBox = New-Object System.Windows.Forms.TextBox
+$script:mediaFileBox.Location = [Drawing.Point]::new(152, 136)
+$script:mediaFileBox.Size = [Drawing.Size]::new(316, 26)
+$script:mediaFileBox.PlaceholderText = "Browse or auto-filled after Download"
+Style-Box $script:mediaFileBox
+$pageMedia.Controls.Add($script:mediaFileBox)
+
+$script:mediaModeBox = New-Object System.Windows.Forms.ComboBox
+$script:mediaModeBox.DropDownStyle = "DropDownList"
+$script:mediaModeBox.Items.AddRange(@(
+    "Extract range (Start -> End)",
+    "Trim edges (Drop Start / Drop End)",
+    "Remove silence (media-cut)",
+    "Download Audio (MP3)",
+    "Download Video (MP4)"
+))
+$script:mediaModeBox.SelectedIndex = 0
+$script:mediaModeBox.Location = [Drawing.Point]::new(152, 176)
+$script:mediaModeBox.Size = [Drawing.Size]::new(316, 26)
+$script:mediaModeBox.BackColor = $fieldBg
+$script:mediaModeBox.ForeColor = $ink
+$pageMedia.Controls.Add($script:mediaModeBox)
+
+$mediaStartLbl = New-Object System.Windows.Forms.Label
+$mediaStartLbl.Text = "Start / Drop"
+$mediaStartLbl.ForeColor = $ink
+$mediaStartLbl.Location = [Drawing.Point]::new(20, 219)
+$mediaStartLbl.Size = [Drawing.Size]::new(124, 22)
+$pageMedia.Controls.Add($mediaStartLbl)
+
+$script:mediaStartBox = New-Object System.Windows.Forms.TextBox
+$script:mediaStartBox.Location = [Drawing.Point]::new(152, 216)
+$script:mediaStartBox.Size = [Drawing.Size]::new(112, 26)
+$script:mediaStartBox.PlaceholderText = "3:00 or 15s"
+Style-Box $script:mediaStartBox
+$pageMedia.Controls.Add($script:mediaStartBox)
+
+$mediaEndLbl = New-Object System.Windows.Forms.Label
+$mediaEndLbl.Text = "End / Tail"
+$mediaEndLbl.ForeColor = $ink
+$mediaEndLbl.Location = [Drawing.Point]::new(274, 219)
+$mediaEndLbl.Size = [Drawing.Size]::new(74, 22)
+$pageMedia.Controls.Add($mediaEndLbl)
+
+$script:mediaEndBox = New-Object System.Windows.Forms.TextBox
+$script:mediaEndBox.Location = [Drawing.Point]::new(356, 216)
+$script:mediaEndBox.Size = [Drawing.Size]::new(112, 26)
+$script:mediaEndBox.PlaceholderText = "10:00 or 30s"
+Style-Box $script:mediaEndBox
+$pageMedia.Controls.Add($script:mediaEndBox)
+
+$script:mediaReencodeBox = New-Object System.Windows.Forms.CheckBox
+$script:mediaReencodeBox.Text = "Frame-accurate re-encode (H.264/AAC)"
+$script:mediaReencodeBox.ForeColor = $ink
+$script:mediaReencodeBox.BackColor = $bg
+$script:mediaReencodeBox.Location = [Drawing.Point]::new(20, 256)
+$script:mediaReencodeBox.Size = [Drawing.Size]::new(300, 22)
+$pageMedia.Controls.Add($script:mediaReencodeBox)
+
+$script:mediaWorker = [PowerShell]::Create()
+$script:mediaJob = $null
+$script:mediaLastOutput = ""
+
+function Start-MediaBackgroundJob([string]$Kind, [hashtable]$Params) {
+    if ($script:mediaJob) {
+        $script:mediaLogBox.AppendText("[Media] Busy: wait for current download/edit to finish.`r`n")
+        return
+    }
+    $mediaScript = Join-Path $Repo "scripts\Media-Tools.ps1"
+    $script:mediaLogBox.AppendText("[Media] Running $Kind...`r`n")
+    $script:mediaWorker.Commands.Clear()
+    $script:mediaWorker.Streams.Error.Clear()
+    [void]$script:mediaWorker.AddScript({
+        param($ScriptPath, $OpKind, $OpParams)
+        $ErrorActionPreference = 'Stop'
+        . $ScriptPath
+        switch ($OpKind) {
+            'download' {
+                $path = Save-WebVideo -Url $OpParams.Url -Directory $OpParams.Directory -Format $OpParams.Format
+                return [pscustomobject]@{ ok = $true; kind = 'download'; output = [string]$path; detail = "Downloaded -> $path" }
+            }
+            'extract' {
+                $r = Edit-MediaTrim -InputFile $OpParams.InputFile -Mode Extract -Start $OpParams.Start -End $OpParams.End -Reencode:([bool]$OpParams.Reencode)
+                return [pscustomobject]@{ ok = $true; kind = 'edit'; output = [string]$r.output; detail = "Extracted $($r.start_seconds)s..$($r.end_seconds)s ($($r.output_seconds)s) -> $($r.output)" }
+            }
+            'trim' {
+                $r = Edit-MediaTrim -InputFile $OpParams.InputFile -Mode TrimEdges -Start $OpParams.Start -End $OpParams.End -Reencode:([bool]$OpParams.Reencode)
+                return [pscustomobject]@{ ok = $true; kind = 'edit'; output = [string]$r.output; detail = "Trimmed edges ($($r.start_seconds)s..$($r.end_seconds)s, $($r.output_seconds)s) -> $($r.output)" }
+            }
+            'silence' {
+                $r = Remove-MediaSilence -InputFile $OpParams.InputFile
+                $msg = if ($r.status -eq 'created') { "Removed silence ($($r.output_seconds)s) -> $($r.output)" } else { "Status: $($r.status)" }
+                return [pscustomobject]@{ ok = $true; kind = 'edit'; output = [string]$r.output; detail = $msg }
+            }
+        }
+    }).AddArgument($mediaScript).AddArgument($Kind).AddArgument($Params)
+    $script:mediaJob = $script:mediaWorker.BeginInvoke()
+}
+
+function Update-MediaJob {
+    if (-not $script:mediaJob -or -not $script:mediaJob.IsCompleted) { return }
+    try {
+        $res = @($script:mediaWorker.EndInvoke($script:mediaJob))
+        if ($script:mediaWorker.HadErrors) {
+            throw ($script:mediaWorker.Streams.Error | Out-String).Trim()
+        }
+        if ($res.Count -gt 0 -and $res[-1].ok) {
+            $item = $res[-1]
+            $script:mediaLogBox.AppendText("[OK] $($item.detail)`r`n")
+            if ($item.output) {
+                $script:mediaLastOutput = [string]$item.output
+                if ($item.kind -eq 'download' -and (Test-Path -LiteralPath $item.output -PathType Leaf)) {
+                    $script:mediaFileBox.Text = [string]$item.output
+                }
+            }
+        }
+    } catch {
+        $script:mediaLogBox.AppendText("[ERROR] $($_.Exception.GetBaseException().Message)`r`n")
+    } finally {
+        $script:mediaJob = $null
+    }
+}
+
+Add-Button $pageMedia "Download" 476 96 92 {
+    $url = $script:mediaUrlBox.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($url)) {
+        $script:mediaLogBox.AppendText("[Media] Paste an HTTP(S) video URL first.`r`n")
+        return
+    }
+    $fmt = switch ($script:mediaModeBox.SelectedIndex) {
+        3 { 'mp3' }
+        4 { 'mp4' }
+        default { 'mkv' }
+    }
+    Start-MediaBackgroundJob 'download' @{ Url = $url; Directory = $script:mediaOutDir; Format = $fmt }
+} $true 26
+
+Add-Button $pageMedia "Browse" 476 136 92 {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.InitialDirectory = if (Test-Path -LiteralPath $script:mediaOutDir) { $script:mediaOutDir } else { $HOME }
+    $dlg.Filter = "Media files|*.mp4;*.mkv;*.webm;*.mov;*.wav;*.mp3;*.m4a;*.flac|All files|*.*"
+    if ($dlg.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {
+        $script:mediaFileBox.Text = $dlg.FileName
+    }
+    $dlg.Dispose()
+} $false 26
+
+Add-Button $pageMedia "Run edit" 476 176 92 {
+    $idx = $script:mediaModeBox.SelectedIndex
+    if ($idx -in @(3, 4)) {
+        $url = $script:mediaUrlBox.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($url)) { $script:mediaLogBox.AppendText("[Media] Paste an HTTP(S) URL first.`r`n"); return }
+        Start-MediaBackgroundJob 'download' @{ Url = $url; Directory = $script:mediaOutDir; Format = $(if ($idx -eq 3) { 'mp3' } else { 'mp4' }) }
+        return
+    }
+    $file = $script:mediaFileBox.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($file)) { $script:mediaLogBox.AppendText("[Media] Choose a local file (or Download one) first.`r`n"); return }
+    $kind = switch ($idx) {
+        0 { 'extract' }
+        1 { 'trim' }
+        2 { 'silence' }
+        default { 'extract' }
+    }
+    Start-MediaBackgroundJob $kind @{
+        InputFile = $file
+        Start     = $script:mediaStartBox.Text.Trim()
+        End       = $script:mediaEndBox.Text.Trim()
+        Reencode  = $script:mediaReencodeBox.Checked
+    }
+} $true 26
+
+Add-Button $pageMedia "Reveal out" 476 216 92 {
+    $target = if ($script:mediaLastOutput -and (Test-Path -LiteralPath $script:mediaLastOutput -PathType Leaf)) {
+        $script:mediaLastOutput
+    } elseif ($script:mediaFileBox.Text -and (Test-Path -LiteralPath $script:mediaFileBox.Text -PathType Leaf)) {
+        $script:mediaFileBox.Text
+    } else { "" }
+    if ($target) { Start-Process explorer.exe -ArgumentList @("/select,`"$target`"") }
+    else { [void][IO.Directory]::CreateDirectory($script:mediaOutDir); Start-Process explorer.exe -ArgumentList $script:mediaOutDir }
+} $false 26
+
+Add-Button $pageMedia "Clear log" 476 254 92 { $script:mediaLogBox.Clear() } $false 26
+
+$script:mediaLogBox = New-Object System.Windows.Forms.TextBox
+$script:mediaLogBox.Multiline = $true
+$script:mediaLogBox.ReadOnly = $true
+$script:mediaLogBox.ScrollBars = "Vertical"
+$script:mediaLogBox.Location = [Drawing.Point]::new(20, 294)
+$script:mediaLogBox.Size = [Drawing.Size]::new(($script:pageW - 40), 294)
+$script:mediaLogBox.Anchor = "Top, Bottom, Left, Right"
+Style-Box $script:mediaLogBox
+$script:mediaLogBox.Text = "Media studio ready.`r`n- Paste URL + Download (auto-loads file into Local file).`r`n- Extract range: Start=3:00, End=10:00 -> extracts minute 3 to 10.`r`n- Trim edges: Start=15s, End=30s -> removes 15s from start and 30s from end.`r`n- Remove silence: sample-accurate native C++ media-cut. Originals untouched.`r`n"
+$pageMedia.Controls.Add($script:mediaLogBox)
 
 Add-Head $pageModel "Model" 16
 $modelHint = New-Object System.Windows.Forms.Label
