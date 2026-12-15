@@ -52,13 +52,13 @@ try {
     await source('scripts\\Start-RustDesk.ps1');
     assert.ok(docs.includes('Run Script Over SSH') && docs.includes('RustDesk remote-desktop service ready'), 'Workflow evidence changed');
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>iOS Shortcut Workflows</title><style>
-      *{box-sizing:border-box}body{margin:0;background:#0d1727;color:#eef4ff;font:20px system-ui;padding:64px}
-      small{color:#91bddc;letter-spacing:.12em}h1{font-size:54px;margin:18px 0}p{color:#afbed0;line-height:1.65}
-      .flow{display:flex;gap:24px;margin:48px 0}.step{flex:1;border:1px solid #395370;background:#142339;border-radius:24px;padding:30px}
-      .number{color:#73d0cc;font-weight:700;font-size:32px}.step h2{font-size:25px}code{font-size:17px;color:#9adbd7;overflow-wrap:anywhere}
-      .boundary{border-left:4px solid #73d0cc;padding:20px 28px;background:#162b3b;border-radius:0 18px 18px 0}
-      footer{margin-top:34px;color:#899fb7;font-size:16px}
-      </style></head><body><small>IPHONE + WINDOWS / EXISTING PRIVATE BRIDGES</small><h1>Your PC in your pocket.</h1>
+      *{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 12% 0%,#162b5488 0,transparent 46%),radial-gradient(circle at 90% 10%,#5e081c55 0,transparent 42%),#08101e;color:#f4f6f8;font:20px "Segoe UI",system-ui,sans-serif;padding:64px}
+      small{color:#60a5fa;letter-spacing:.14em;font-weight:700}h1{font-size:54px;margin:18px 0;letter-spacing:-.02em}p{color:#b7c7dc;line-height:1.65}
+      .flow{display:flex;gap:24px;margin:48px 0}.step{flex:1;border:1px solid #3c65a666;background:linear-gradient(145deg,#0d182b,#0a1324);border-radius:24px;padding:30px;box-shadow:0 18px 44px #0000004d}
+      .number{color:#e0314b;font-weight:800;font-size:32px}.step h2{font-size:25px}code{font-size:17px;color:#60a5fa;overflow-wrap:anywhere}
+      .boundary{border-left:4px solid #bf0a30;padding:20px 28px;background:#111f38;border-radius:0 18px 18px 0;border-top:1px solid #3c65a644;border-right:1px solid #3c65a644;border-bottom:1px solid #3c65a644}
+      footer{margin-top:34px;color:#9eb1cb;font-size:16px}
+      </style></head><body><small>IPHONE + ANDROID / EXISTING PRIVATE BRIDGES</small><h1>Your PC in your pocket.</h1>
       <p>RustDesk does not need to remain running. An explicit authenticated action starts and verifies its Windows backend before you connect.</p>
       <div class="flow"><section class="step"><div class="number">01</div><h2>Tap the Shortcut</h2><p>Run Script Over SSH<br>Key-authenticated, over Tailscale.</p><code>Start-RustDesk.ps1</code></section>
       <section class="step"><div class="number">02</div><h2>Verify the backend</h2><p>The Windows helper checks the service and its SYSTEM-owned backend, not just a GUI window.</p><code>remote-desktop service ready</code></section>
