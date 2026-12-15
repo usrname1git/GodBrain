@@ -648,6 +648,81 @@ $('environment-refresh').addEventListener('click', async () => {
     if (state.shelf === 'environment') await loadShelf();
   } catch (error) { $('system-output').textContent = 'Environment refresh failed: ' + error.message; }
 });
+const themePresets = [
+  {id: 'old-glory', label: 'Old Glory'},
+  {id: 'tidal', label: 'Tidal'},
+  {id: 'amber-crt', label: 'Amber CRT'},
+  {id: 'tactical-olive', label: 'Tactical Olive'},
+  {id: 'crimson-carbon', label: 'Crimson Carbon'},
+  {id: 'nordic-ice', label: 'Nordic Ice'},
+];
+const randomThemeVars = [
+  '--bg', '--ink', '--muted', '--line', '--panel', '--panel-solid',
+  '--accent', '--accent-hover', '--accent-ink', '--accent-soft', '--edge',
+  '--node-fill', '--node-hover', '--node-sel', '--node-stroke', '--node-sel-stroke',
+  '--root-fill', '--root-stroke', '--backdrop-grad', '--sre', '--research',
+];
+function clearRandomThemeVars() {
+  for (const v of randomThemeVars) document.documentElement.style.removeProperty(v);
+}
+function applyPresetTheme(id) {
+  const preset = themePresets.find(t => t.id === id) || themePresets[0];
+  clearRandomThemeVars();
+  document.body.dataset.theme = preset.id;
+  if ($('theme-cycle')) $('theme-cycle').textContent = 'Theme: ' + preset.label;
+  try { localStorage.setItem('godbrain-workspace-theme', JSON.stringify({mode: 'preset', id: preset.id})); } catch {}
+}
+function applyRandomTheme(seed) {
+  const bytes = new Uint16Array(2);
+  crypto.getRandomValues(bytes);
+  const baseHue = seed && Number.isFinite(seed.baseHue) ? ((seed.baseHue % 360) + 360) % 360 : bytes[0] % 360;
+  const shift = seed && Number.isFinite(seed.shift) ? seed.shift : (135 + (bytes[1] % 95));
+  const accentHue = (baseHue + shift) % 360;
+  const secondaryHue = (accentHue + 38) % 360;
+  const root = document.documentElement.style;
+  root.setProperty('--bg', `hsl(${baseHue} 36% 7%)`);
+  root.setProperty('--ink', `hsl(${baseHue} 25% 95%)`);
+  root.setProperty('--muted', `hsl(${baseHue} 20% 68%)`);
+  root.setProperty('--line', `hsla(${accentHue}, 65%, 70%, 0.16)`);
+  root.setProperty('--panel', `hsla(${baseHue}, 34%, 11%, 0.92)`);
+  root.setProperty('--panel-solid', `hsl(${baseHue} 34% 13%)`);
+  root.setProperty('--accent', `hsl(${accentHue} 78% 58%)`);
+  root.setProperty('--accent-hover', `hsl(${accentHue} 84% 66%)`);
+  root.setProperty('--accent-ink', `hsl(${baseHue} 40% 7%)`);
+  root.setProperty('--accent-soft', `hsla(${accentHue}, 78%, 58%, 0.18)`);
+  root.setProperty('--edge', `hsla(${accentHue}, 72%, 64%, 0.55)`);
+  root.setProperty('--node-fill', `hsl(${baseHue} 32% 14%)`);
+  root.setProperty('--node-hover', `hsl(${baseHue} 34% 19%)`);
+  root.setProperty('--node-sel', `hsl(${baseHue} 38% 22%)`);
+  root.setProperty('--node-stroke', `hsla(${accentHue}, 58%, 55%, 0.45)`);
+  root.setProperty('--node-sel-stroke', `hsl(${accentHue} 82% 66%)`);
+  root.setProperty('--root-fill', `hsl(${baseHue} 38% 18%)`);
+  root.setProperty('--root-stroke', `hsla(${accentHue}, 80%, 60%, 0.72)`);
+  root.setProperty('--backdrop-grad', `linear-gradient(155deg, hsla(${baseHue}, 44%, 7%, 0.92) 0%, hsla(${baseHue}, 38%, 14%, 0.82) 55%, hsla(${accentHue}, 55%, 16%, 0.58) 100%)`);
+  root.setProperty('--sre', `hsl(${accentHue} 78% 66%)`);
+  root.setProperty('--research', `hsl(${secondaryHue} 76% 68%)`);
+  document.body.dataset.theme = 'custom';
+  if ($('theme-cycle')) $('theme-cycle').textContent = `Theme: Custom (${baseHue}°/${accentHue}°)`;
+  try { localStorage.setItem('godbrain-workspace-theme', JSON.stringify({mode: 'random', baseHue, shift})); } catch {}
+}
+if ($('theme-cycle')) {
+  $('theme-cycle').addEventListener('click', () => {
+    const idx = themePresets.findIndex(t => t.id === document.body.dataset.theme);
+    applyPresetTheme(themePresets[(idx + 1) % themePresets.length].id);
+  });
+}
+if ($('theme-random')) {
+  $('theme-random').addEventListener('click', () => applyRandomTheme());
+}
+try {
+  const savedTheme = JSON.parse(localStorage.getItem('godbrain-workspace-theme') || 'null');
+  if (savedTheme && savedTheme.mode === 'random') applyRandomTheme(savedTheme);
+  else if (savedTheme && savedTheme.mode === 'preset') applyPresetTheme(savedTheme.id);
+  else applyPresetTheme('old-glory');
+} catch {
+  applyPresetTheme('old-glory');
+}
+
 function setWallpaper(name) {
   document.body.dataset.wallpaper = name;
   $('wallpaper').textContent = 'Wallpaper: ' + (name === 'tidal' ? 'Tidal' : 'Courtyard');
