@@ -3506,6 +3506,7 @@ $script:monitorOperation = $null
 $script:monitorTarget = "dell"
 $script:monitorControls = @{}
 $script:monitorSliders = @{}
+$script:monitorSliderDirty = @{}
 $script:monitorSliderSyncing = $false
 $script:monitorApply = @{}
 $script:monitorNames = @{}
@@ -3558,13 +3559,18 @@ foreach ($spec in @(
             param($sender, $event)
             if ($script:monitorSliderSyncing) { return }
             $id = [string]$sender.Tag
+            $script:monitorSliderDirty[$id] = $true
             $script:monitorSliderSyncing = $true
             try { $script:monitorControls[$id].Value = $sender.Value } finally { $script:monitorSliderSyncing = $false }
         })
         $slider.Add_MouseUp({
             param($sender, $event)
             $id = [string]$sender.Tag
-            if ($sender.Enabled) { Start-MonitorOperation $id ([string][int]$sender.Value) }
+            $wasDirty = [bool]$script:monitorSliderDirty[$id]
+            $script:monitorSliderDirty[$id] = $false
+            if (-not $sender.Enabled -or $event.Button -ne [Windows.Forms.MouseButtons]::Left -or -not $wasDirty) { return }
+            if ($script:monitorSnapshot -and $script:monitorSnapshot.$id.supported -and [int]$script:monitorSnapshot.$id.current -eq [int]$sender.Value) { return }
+            Start-MonitorOperation $id ([string][int]$sender.Value)
         })
         $control.Add_ValueChanged({
             param($sender, $event)
@@ -3877,6 +3883,7 @@ $pageSamsungMonitor.Controls.Add($samsungHint)
 $script:samsungSnapshot = $null
 $script:samsungControls = @{}
 $script:samsungSliders = @{}
+$script:samsungSliderDirty = @{}
 $script:samsungApply = @{}
 $script:samsungNames = @{}
 foreach ($spec in @(
@@ -3920,13 +3927,18 @@ foreach ($spec in @(
             param($sender, $event)
             if ($script:monitorSliderSyncing) { return }
             $id = [string]$sender.Tag
+            $script:samsungSliderDirty[$id] = $true
             $script:monitorSliderSyncing = $true
             try { $script:samsungControls[$id].Value = $sender.Value } finally { $script:monitorSliderSyncing = $false }
         })
         $slider.Add_MouseUp({
             param($sender, $event)
             $id = [string]$sender.Tag
-            if ($sender.Enabled) { Start-SamsungMonitorOperation $id ([string][int]$sender.Value) }
+            $wasDirty = [bool]$script:samsungSliderDirty[$id]
+            $script:samsungSliderDirty[$id] = $false
+            if (-not $sender.Enabled -or $event.Button -ne [Windows.Forms.MouseButtons]::Left -or -not $wasDirty) { return }
+            if ($script:samsungSnapshot -and $script:samsungSnapshot.$id.supported -and [int]$script:samsungSnapshot.$id.current -eq [int]$sender.Value) { return }
+            Start-SamsungMonitorOperation $id ([string][int]$sender.Value)
         })
         $control.Add_ValueChanged({
             param($sender, $event)
