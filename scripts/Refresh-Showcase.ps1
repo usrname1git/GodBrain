@@ -55,8 +55,7 @@ try {
                     $palExe = Join-Path $RepoRoot 'godbrain_core\cpp_tools\desk-palette.exe'
                     $palQuery = if ($id -eq 'PALETTEMON') { 'mon' } else { '' }
                     $palArgs = if ($palQuery) { @('--capture-png', $output, '--capture-query', $palQuery) } else { @('--capture-png', $output) }
-                    $p = Start-Process -FilePath $palExe -ArgumentList $palArgs -Wait -PassThru
-                    $global:LASTEXITCODE = $p.ExitCode
+                    & $palExe @palArgs | Out-Null
                 }
                 'SHAREDMEMORY' { & node (Join-Path $RepoRoot 'godbrain_core\frontend\capture-shared-memory.mjs') --output $output }
                 'PHONEDASHBOARD' { & node (Join-Path $RepoRoot 'godbrain_core\frontend\capture-phone.mjs') --output $output }
