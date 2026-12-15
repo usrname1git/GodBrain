@@ -32,7 +32,7 @@ struct SamsungControl {
 };
 static constexpr std::array<SamsungControl, 6> samsung_controls{{
     {"brightness", 0x10, 0},
-    {"contrast", 0x12, 25},
+    {"contrast", 0x12, 0},
     {"volume", 0x62, 0},
     {"red_gain", 0x16, 0},
     {"green_gain", 0x18, 0},
@@ -807,14 +807,11 @@ static json self_test() {
         samsung_ids({{L"\\\\?\\DISPLAY#SAM0D35#one#g", DISPLAY_DEVICE_ACTIVE},
                      {L"\\\\?\\DISPLAY#SAM0D35#two#g", DISPLAY_DEVICE_ACTIVE}});
     });
-    for (const auto& ctrl : {"brightness", "volume", "red_gain", "green_gain", "blue_gain"}) {
+    for (const auto& ctrl : {"brightness", "contrast", "volume", "red_gain", "green_gain", "blue_gain"}) {
         validate_change_for_target(MonitorTarget::Samsung, ctrl, "0");
         validate_change_for_target(MonitorTarget::Samsung, ctrl, "100");
         rejects([&]() { validate_change_for_target(MonitorTarget::Samsung, ctrl, "101"); });
     }
-    validate_change_for_target(MonitorTarget::Samsung, "contrast", "25");
-    validate_change_for_target(MonitorTarget::Samsung, "contrast", "100");
-    rejects([]() { validate_change_for_target(MonitorTarget::Samsung, "contrast", "24"); });
     rejects([]() { validate_change_for_target(MonitorTarget::Samsung, "preset", "standard"); });
     rejects([]() { validate_change_for_target(MonitorTarget::Samsung, "dark_stabilizer", "1"); });
     rejects([]() { validate_change_for_target(MonitorTarget::Dell, "volume", "50"); });

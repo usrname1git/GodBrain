@@ -3505,6 +3505,8 @@ $script:monitorSnapshot = $null
 $script:monitorOperation = $null
 $script:monitorTarget = "dell"
 $script:monitorControls = @{}
+$script:monitorSliders = @{}
+$script:monitorSliderSyncing = $false
 $script:monitorApply = @{}
 $script:monitorNames = @{}
 foreach ($spec in @(
@@ -3530,16 +3532,55 @@ foreach ($spec in @(
         continue
     }
     if ($spec.Id -in @("brightness", "contrast")) {
+        $minVal = if ($spec.Id -eq "contrast") { 25 } else { 0 }
+        $slider = [Windows.Forms.TrackBar]::new()
+        $slider.Minimum = $minVal
+        $slider.Maximum = 100
+        $slider.Value = $minVal
+        $slider.TickStyle = "None"
+        $slider.AutoSize = $false
+        $slider.Location = [Drawing.Point]::new(152, $spec.Y)
+        $slider.Size = [Drawing.Size]::new(236, 26)
+        $slider.BackColor = $bg
+        $slider.Enabled = $false
+        $slider.Tag = $spec.Id
+        $pageMonitor.Controls.Add($slider)
+        $script:monitorSliders[$spec.Id] = $slider
+
         $control = [Windows.Forms.NumericUpDown]::new()
         $control.Maximum = 100
-        $control.Minimum = if ($spec.Id -eq "contrast") { 25 } else { 0 }
+        $control.Minimum = $minVal
         $control.DecimalPlaces = 0
+        $control.Location = [Drawing.Point]::new(396, $spec.Y)
+        $control.Size = [Drawing.Size]::new(72, 26)
+        $control.Tag = $spec.Id
+        $slider.Add_Scroll({
+            param($sender, $event)
+            if ($script:monitorSliderSyncing) { return }
+            $id = [string]$sender.Tag
+            $script:monitorSliderSyncing = $true
+            try { $script:monitorControls[$id].Value = $sender.Value } finally { $script:monitorSliderSyncing = $false }
+        })
+        $slider.Add_MouseUp({
+            param($sender, $event)
+            $id = [string]$sender.Tag
+            if ($sender.Enabled) { Start-MonitorOperation $id ([string][int]$sender.Value) }
+        })
+        $control.Add_ValueChanged({
+            param($sender, $event)
+            if ($script:monitorSliderSyncing) { return }
+            $id = [string]$sender.Tag
+            if ($script:monitorSliders.ContainsKey($id)) {
+                $script:monitorSliderSyncing = $true
+                try { $script:monitorSliders[$id].Value = [int]$sender.Value } finally { $script:monitorSliderSyncing = $false }
+            }
+        })
     } else {
         $control = [Windows.Forms.ComboBox]::new()
         $control.DropDownStyle = "DropDownList"
+        $control.Location = [Drawing.Point]::new(152, $spec.Y)
+        $control.Size = [Drawing.Size]::new(316, 26)
     }
-    $control.Location = [Drawing.Point]::new(152, $spec.Y)
-    $control.Size = [Drawing.Size]::new(316, 26)
     $control.BackColor = $fieldBg
     $control.ForeColor = $ink
     $control.Enabled = $false
@@ -3607,6 +3648,7 @@ function Set-MonitorEnabled {
         $enabled = -not $script:monitorJob -and -not $script:displayJob -and $script:monitorSnapshot -and
             $script:monitorSnapshot.$id.supported
         $script:monitorControls[$id].Enabled = [bool]$enabled
+        if ($script:monitorSliders.ContainsKey($id)) { $script:monitorSliders[$id].Enabled = [bool]$enabled }
         $script:monitorApply[$id].Enabled = [bool]$enabled
         if ($id -eq "preset" -and $script:monitorControls[$id].SelectedIndex -lt 0) {
             $script:monitorApply[$id].Enabled = $false
@@ -3834,11 +3876,12 @@ $samsungHint.Size = [Drawing.Size]::new(($script:pageW - 40), 30)
 $pageSamsungMonitor.Controls.Add($samsungHint)
 $script:samsungSnapshot = $null
 $script:samsungControls = @{}
+$script:samsungSliders = @{}
 $script:samsungApply = @{}
 $script:samsungNames = @{}
 foreach ($spec in @(
     @{ Id = "brightness"; Name = "Brightness"; Y = 88; Min = 0 },
-    @{ Id = "contrast"; Name = "Contrast"; Y = 126; Min = 25 },
+    @{ Id = "contrast"; Name = "Contrast"; Y = 126; Min = 0 },
     @{ Id = "volume"; Name = "Volume"; Y = 164; Min = 0 },
     @{ Id = "red_gain"; Name = "Red gain"; Y = 202; Min = 0 },
     @{ Id = "green_gain"; Name = "Green gain"; Y = 240; Min = 0 },
@@ -3855,8 +3898,49 @@ foreach ($spec in @(
     $control.Maximum = 100
     $control.Minimum = [int]$spec.Min
     $control.DecimalPlaces = 0
-    $control.Location = [Drawing.Point]::new(152, $spec.Y)
-    $control.Size = [Drawing.Size]::new(316, 26)
+    $control.Tag = $spec.Id
+    if ($spec.Id -in @("brightness", "contrast")) {
+        $slider = [Windows.Forms.TrackBar]::new()
+        $slider.Minimum = [int]$spec.Min
+        $slider.Maximum = 100
+        $slider.Value = [int]$spec.Min
+        $slider.TickStyle = "None"
+        $slider.AutoSize = $false
+        $slider.Location = [Drawing.Point]::new(152, $spec.Y)
+        $slider.Size = [Drawing.Size]::new(236, 26)
+        $slider.BackColor = $bg
+        $slider.Enabled = $false
+        $slider.Tag = $spec.Id
+        $pageSamsungMonitor.Controls.Add($slider)
+        $script:samsungSliders[$spec.Id] = $slider
+
+        $control.Location = [Drawing.Point]::new(396, $spec.Y)
+        $control.Size = [Drawing.Size]::new(72, 26)
+        $slider.Add_Scroll({
+            param($sender, $event)
+            if ($script:monitorSliderSyncing) { return }
+            $id = [string]$sender.Tag
+            $script:monitorSliderSyncing = $true
+            try { $script:samsungControls[$id].Value = $sender.Value } finally { $script:monitorSliderSyncing = $false }
+        })
+        $slider.Add_MouseUp({
+            param($sender, $event)
+            $id = [string]$sender.Tag
+            if ($sender.Enabled) { Start-SamsungMonitorOperation $id ([string][int]$sender.Value) }
+        })
+        $control.Add_ValueChanged({
+            param($sender, $event)
+            if ($script:monitorSliderSyncing) { return }
+            $id = [string]$sender.Tag
+            if ($script:samsungSliders.ContainsKey($id)) {
+                $script:monitorSliderSyncing = $true
+                try { $script:samsungSliders[$id].Value = [int]$sender.Value } finally { $script:monitorSliderSyncing = $false }
+            }
+        })
+    } else {
+        $control.Location = [Drawing.Point]::new(152, $spec.Y)
+        $control.Size = [Drawing.Size]::new(316, 26)
+    }
     $control.BackColor = $fieldBg
     $control.ForeColor = $ink
     $control.Enabled = $false
@@ -3902,6 +3986,7 @@ function Set-SamsungMonitorEnabled {
         $enabled = -not $script:monitorJob -and -not $script:displayJob -and $script:samsungSnapshot -and
             $script:samsungSnapshot.$id.supported
         $script:samsungControls[$id].Enabled = [bool]$enabled
+        if ($script:samsungSliders.ContainsKey($id)) { $script:samsungSliders[$id].Enabled = [bool]$enabled }
         $script:samsungApply[$id].Enabled = [bool]$enabled
         Paint-Button $script:samsungApply[$id] $script:samsungApply[$id].Enabled
     }
@@ -3913,7 +3998,7 @@ function Start-SamsungMonitorOperation([string]$Control, [string]$Value = "") {
         return
     }
     if ($Control -eq "contrast") {
-        try { Assert-DeskMonitorContrast $Value }
+        try { Assert-DeskMonitorContrast $Value -Target "samsung" }
         catch {
             $script:samsungMessage.Text = "$($_.Exception.Message) No command sent."
             return
