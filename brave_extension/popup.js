@@ -24,6 +24,52 @@ document.addEventListener('DOMContentLoaded', () => {
     let busy = false;
     let cachedToken = '';
 
+    const POPUP_MIN_W = 420;
+    const POPUP_MAX_W = 760;
+    const POPUP_MIN_H = 360;
+    const POPUP_MAX_H = 600;
+
+    function fitPopupSize() {
+        let maxChars = 0;
+        let maxLine = 0;
+        history.querySelectorAll('.msg:not(.sys) .bubble').forEach(b => {
+            const t = b.dataset.rawText || b.textContent || '';
+            if (t.length > maxChars) maxChars = t.length;
+            t.split('\n').forEach(line => {
+                if (line.length > maxLine) maxLine = line.length;
+            });
+        });
+
+        let targetW = POPUP_MIN_W;
+        if (maxChars > 220 || maxLine > 64) {
+            const byChars = Math.min(POPUP_MAX_W, POPUP_MIN_W + Math.round(Math.max(0, maxChars - 220) * 0.45));
+            const byLine = Math.min(POPUP_MAX_W, Math.round(maxLine * 7.2 + 64));
+            targetW = Math.max(POPUP_MIN_W, byChars, byLine);
+        }
+        document.documentElement.style.width = targetW + 'px';
+        document.body.style.width = targetW + 'px';
+
+        // Measure chrome + true message height (works for both growing and shrinking) up to Chromium's 600px cap.
+        let chromeH = 0;
+        Array.from(document.body.children).forEach(el => {
+            if (el === history || el.tagName === 'SCRIPT') return;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none') return;
+            chromeH += el.offsetHeight + parseFloat(cs.marginTop || 0) + parseFloat(cs.marginBottom || 0);
+        });
+        const prevFlex = history.style.flex;
+        const prevHeight = history.style.height;
+        history.style.flex = '0 0 auto';
+        history.style.height = 'auto';
+        const contentH = history.scrollHeight;
+        history.style.flex = prevFlex;
+        history.style.height = prevHeight;
+
+        const targetH = Math.max(POPUP_MIN_H, Math.min(POPUP_MAX_H, Math.ceil(chromeH + contentH + 4)));
+        document.documentElement.style.height = targetH + 'px';
+        document.body.style.height = targetH + 'px';
+    }
+
     // Pure DOM text rendering — never parses untrusted text as HTML.
     function appendTextLines(parent, text) {
         const lines = String(text).split('\n');
@@ -64,6 +110,7 @@ document.addEventListener('DOMContentLoaded', () => {
         bubble.className = 'bubble';
 
         const raw = String(text || '');
+        bubble.dataset.rawText = raw;
         const thinkMatch = (kind === 'bot') ? raw.match(/^<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/) : null;
         if (thinkMatch) {
             const thought = thinkMatch[1].trim();
@@ -75,6 +122,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 summary.textContent = 'Thinking';
                 details.appendChild(summary);
                 appendTextLines(details, thought);
+                details.addEventListener('toggle', fitPopupSize);
                 bubble.appendChild(details);
             }
             appendTextLines(bubble, answer || '(empty response)');
@@ -84,7 +132,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
         wrap.appendChild(bubble);
         history.appendChild(wrap);
-        history.scrollTop = history.scrollHeight;
+        fitPopupSize();
+        if (kind === 'bot' && wrap.offsetHeight > history.clientHeight) {
+            history.scrollTop = wrap.offsetTop - 8;
+        } else {
+            history.scrollTop = history.scrollHeight;
+        }
         return wrap;
     }
 
@@ -98,7 +151,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function removeLoading() {
         const el = document.getElementById('loading-msg');
-        if (el) el.remove();
+        if (el) {
+            el.remove();
+            fitPopupSize();
+        }
     }
 
     function setBusy(state) {
@@ -388,11 +444,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (data && typeof data.verified_manual === 'string' && data.verified_manual.trim() && data.verified_manual.trim() !== 'no_matches') {
                 blocks.push('=== VERIFIED GOLDEN RECORDS ===\n' + data.verified_manual.trim());
             }
-            const recs = (data && data.research && Array.isArray(data.research.records)) ? data.research.records.slice(0, 4) : [];
+            const recs = (data && data.research && Array.isArray(data.research.records)) ? data.research.records : [];
             if (recs.length) {
                 const lines = recs.map((r, i) => {
                     const t = (r && r.title) ? String(r.title) : '(untitled)';
-                    const body = (r && r.text) ? String(r.text).trim().slice(0, 500) : '';
+                    const body = (r && r.text) ? String(r.text).trim() : '';
                     return '[' + (i + 1) + '] ' + t + (body ? ('\n' + body) : '');
                 });
                 blocks.push('=== RESEARCH (' + recs.length + ') ===\n' + lines.join('\n\n'));
@@ -420,6 +476,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     keyToggleBtn.addEventListener('click', () => {
         keyDrawer.classList.toggle('open');
+        fitPopupSize();
         if (keyDrawer.classList.contains('open')) tokenInput.focus();
     });
     saveKeyBtn.addEventListener('click', () => {

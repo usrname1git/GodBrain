@@ -12,7 +12,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot "Show-DeskMenu.ps1"), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join "`n") }
 $script:fixtureRoot = $PSScriptRoot
-foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-WhisperLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
+foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-WhisperLine", "Get-VoiceBridgeLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
     "Invoke-DeskTailscale", "Get-DeskServeMapping", "Read-DeskServeMapping", "Get-TailscaleServeLine", "Start-DeskPhoneServe",
     "Get-DeskJailRoots", "ConvertTo-DeskAskPath", "Test-DeskGrantedPath", "Test-DeskPathToken", "Read-DeskGrantedBytes", "Get-DeskImagePayload", "Wait-DeskImageResult", "Test-DeskWriteSlash", "Test-DeskVisionImage", "Test-DeskNeedsCompleteReview", "Invoke-DeskVisionAsk", "Invoke-DeskAsk", "Show-Page")) {
     $definition = $ast.Find({
@@ -450,6 +450,9 @@ if ($ast.Extent.Text -notmatch '\$rowTok = Add-Row \$pageStatus "Rate"') {
 if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "Speech/OCR" \d+ \{ Start-VoiceDoor \} \{ Stop-VoiceDoor \}') {
     throw "Speech/OCR is missing its shared Start and Stop actions."
 }
+if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "Voice Bridge" \d+ \{ Start-VoiceBridgeServer \} \{ Stop-VoiceBridgeServer \}') {
+    throw "Voice Bridge is missing its shared Start and Stop actions on Status."
+}
 if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "AirPlay"' -or
     $ast.Extent.Text -notmatch 'AirPlay = Get-GodBrainAirPlayLine' -or
     $ast.Extent.Text -notmatch 'AddParameter\(''AirPlayRequest'', \$Action\)' -or
@@ -471,6 +474,19 @@ $script:response = @{ service = "other"; device = "cpu"; ocr = "cpu" }
 Assert-Equal (Get-WhisperLine) "down (other)"
 $script:httpFails = $true
 Assert-Equal (Get-WhisperLine) "health unread"
+$script:httpFails = $false
+$script:ports = @()
+
+Assert-Equal (Get-VoiceBridgeLine) "down"
+$script:ports = @(8089)
+$script:response = @{ service = "voice-assistant"; bridge = @{ connected = $false } }
+Assert-Equal (Get-VoiceBridgeLine) "up :8089 (waiting Brave)"
+$script:response = @{ service = "voice-assistant"; bridge = @{ connected = $true } }
+Assert-Equal (Get-VoiceBridgeLine) "up :8089 (Brave)"
+$script:response = @{ service = "other" }
+Assert-Equal (Get-VoiceBridgeLine) "down (other)"
+$script:httpFails = $true
+Assert-Equal (Get-VoiceBridgeLine) "health unread"
 $script:httpFails = $false
 $script:ports = @()
 
@@ -1321,6 +1337,29 @@ if ($UiSmoke) {
         if ([Windows.Forms.TextRenderer]::MeasureText($speechLabel[0].Text, $speechLabel[0].Font).Width -gt $speechLabel[0].Width) {
             throw 'Shared Speech/OCR label is clipped.'
         }
+        $voiceBridgeLabel = @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Label] -and $_.Text -eq 'Voice Bridge' })
+        Assert-Equal $voiceBridgeLabel.Count 1
+        if ([Windows.Forms.TextRenderer]::MeasureText($voiceBridgeLabel[0].Text, $voiceBridgeLabel[0].Font).Width -gt $voiceBridgeLabel[0].Width) {
+            throw 'Voice Bridge label is clipped.'
+        }
+        $voiceBridgeButtons = @($statusButtons | Where-Object { $_.Top -eq ($rowVoiceBridge.Top - 2) } | Sort-Object Left)
+        Assert-Equal (($voiceBridgeButtons | ForEach-Object { $_.Text }) -join ',') 'Start,Stop'
+        $voiceServiceButtons = @($pageVoice.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -in @('Speech Start', 'Speech Stop', 'Bridge Start', 'Bridge Stop') })
+        Assert-Equal $voiceServiceButtons.Count 0
+        foreach ($control in $pageVoice.Controls) {
+            if ($control.Bounds.Bottom -gt $pageVoice.ClientSize.Height -or $control.Bounds.Right -gt $pageVoice.ClientSize.Width) {
+                throw "Voice page control is outside the page: $($control.GetType().Name)"
+            }
+            if ($control -is [Windows.Forms.Button] -and
+                    [Windows.Forms.TextRenderer]::MeasureText($control.Text, $control.Font).Width + 12 -gt $control.Width) {
+                throw "Voice page button text is clipped: $($control.Text)"
+            }
+        }
+        Assert-Equal $script:voiceDeviceBox.Left 152
+        Assert-Equal $script:voiceCmdInput.Left 152
+        Assert-Equal $script:voiceHotkeyBox.Left 152
+        Assert-Equal $script:voiceHotkeyBox.Items.Contains('Win+V') $true
+        Assert-Equal $script:voiceLogBox.Top 294
         if ([Windows.Forms.TextRenderer]::MeasureText($legacyLabel[0].Text, $legacyLabel[0].Font).Width -gt $legacyLabel[0].Width) {
             throw 'Legacy llama label is clipped.'
         }

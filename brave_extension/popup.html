@@ -18,10 +18,18 @@
       --err: #ff6b7a;
     }
     * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+    }
     body {
       width: 420px;
-      height: 560px;
-      margin: 0;
+      min-width: 420px;
+      max-width: 760px;
+      min-height: 360px;
+      max-height: 600px;
+      height: 360px;
       display: flex;
       flex-direction: column;
       background: var(--bg);
@@ -29,6 +37,7 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       font-size: 13px;
       line-height: 1.45;
+      overflow: hidden;
     }
     header {
       display: flex;
@@ -38,8 +47,10 @@
       padding: 10px 12px;
       background: var(--panel-2);
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
     .brand {
+      flex: 1;
       min-width: 0;
       display: flex;
       flex-direction: column;
@@ -70,7 +81,7 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 245px;
+      max-width: 100%;
     }
     .hdr-actions {
       display: flex;
@@ -170,7 +181,9 @@
     .toolbar button { padding: 5px 8px; font-size: 11px; }
     .spacer { flex: 1; }
     #chat-history {
-      flex: 1;
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 80px;
       overflow-y: auto;
       padding: 10px;
       display: flex;
