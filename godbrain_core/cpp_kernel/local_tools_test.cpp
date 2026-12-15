@@ -839,6 +839,12 @@ int main() {
                 "path: C:\\Tools\\TeamM2\\wsudo.exe\n<<<<\nx\n>>>>\n*** END\n")
                 .find("denied") != std::string::npos,
             "wsudo.exe not mouth-writable");
+        pass &= expect(
+            local_tools::run_tools_from_text(
+                "*** TOOL\nname: write_local_file\n"
+                "path: C:\\nvme\\probe-denied.txt\n<<<<\nx\n>>>>\n*** END\n")
+                .find("denied") != std::string::npos,
+            "C:\\nvme is read-only and not mouth-writable");
     }
 
     const std::string clock =

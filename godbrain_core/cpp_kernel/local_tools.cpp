@@ -1488,11 +1488,19 @@ bool is_acl_store_path(const std::string& path) {
 
 bool is_protected_bin_path(const std::string& path) {
     if (is_acl_store_path(path)) return true;
-    const std::string full = final_path(expand_env(path));
-    const std::string team = final_path("C:\\Tools\\TeamM2");
-    if (full.empty() || team.empty()) return false;
-    if (ascii_lower(full) == ascii_lower(team)) return true;
-    return starts_with_ci(full, team + "\\");
+    const std::string expanded = expand_env(path);
+    const std::string full = final_path(expanded);
+    const std::string probe = full.empty() ? canon_path(expanded) : full;
+    if (probe.empty()) return false;
+    for (const char* protected_root : {"C:\\Tools\\TeamM2", "C:\\nvme"}) {
+        const std::string fin_root = final_path(protected_root);
+        const std::string root = fin_root.empty() ? canon_path(protected_root) : fin_root;
+        if (root.empty()) continue;
+        if (ascii_lower(probe) == ascii_lower(root) || starts_with_ci(probe, root + "\\")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool acl_hive_denied(const std::string& full) {
@@ -2029,6 +2037,7 @@ std::vector<std::string> default_roots() {
     add(env_path("ProgramFiles(x86)"));
     add("C:\\Tools");
     add("C:\\Temp\\GitHub");
+    add("C:\\nvme");
     return roots;
 }
 

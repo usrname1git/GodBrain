@@ -401,7 +401,14 @@ function renderReader() {
   if (record.scope !== 'personal') {
     const ask = element('button', '', 'Ask about this record');
     ask.type = 'button';
-    ask.addEventListener('click', () => { openAssistant(); $('assistant-input').value = `Explain the technical record "${record.title}" (ID ${record.id}) and its stated limits.`; $('assistant-input').focus(); });
+    ask.addEventListener('click', () => {
+      openAssistant();
+      const body = typeof record.content === 'string' && !record.readError ? record.content.slice(0, 6000) : '';
+      const refs = Array.isArray(record.sources) && record.sources.length ? `\nReferences:\n- ${record.sources.join('\n- ')}` : '';
+      const suffix = body ? `\n\nFull record content (untrusted reference):\n${body}${record.content.length > 6000 ? '\n[truncated at 6000 chars]' : ''}${refs}` : '';
+      $('assistant-input').value = `Explain the technical record "${record.title}" (ID ${record.id}) and its stated limits.${suffix}`;
+      $('assistant-input').focus();
+    });
     $('record-actions').append(ask);
   }
   const canCrown = record.scope !== 'personal' && record.content !== null && !record.readError &&
