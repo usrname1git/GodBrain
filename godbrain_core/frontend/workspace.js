@@ -599,14 +599,17 @@ async function confirmCrown() {
       notify('Crowned and verified in Golden Records. Original content unchanged.');
     } else {
       assert(record.kind === 'working' && typeof crownOriginalContent === 'string' && crownOriginalContent.trim().length > 0, 'Working record content is unavailable.');
-      const sector = $('crown-sector').value || 'operator';
+      const sector = $('crown-sector').value;
+      assert(['operator', 'windows-sre', 'research'].includes(sector), 'Invalid target sector for technical Golden Record.');
       const prov = `[Workspace source: id=${record.id}${record.sourceHash ? ` source_hash=${record.sourceHash}` : ''}]`;
       const text = `${crownOriginalContent}\n\n${prov}`;
+      assert(utf8.encode(text).length <= 32768, 'Record exceeds the 32 KiB canonical candidate limit.');
       const stored = await api('/api/remember', {auth: true, body: {text, sector}});
       assert(stored && stored.status === 'success' && typeof stored.stable_id === 'string' && /^[a-f0-9]{64}$/.test(stored.stable_id),
         'Candidate ingestion did not confirm a canonical stable_id.');
       const judged = await api('/api/judge', {auth: true, body: {id: stored.stable_id, status: 'verified', reasoning: reason}});
-      assert(judged && (judged.to === 'verified' || judged.status === 'judged'), 'Candidate ingested, but /api/judge did not confirm verified status.');
+      assert(judged && judged.to === 'verified' && judged.stable_id === stored.stable_id,
+        'Candidate ingested, but /api/judge did not confirm verified status for that exact stable_id.');
       activity.set(record.id, [...(activity.get(record.id) || []), {action: `Crowned as Verified Golden Record (${stored.stable_id.slice(0, 12)}…)`, reason}]);
       notify(`Crowned into Verified Golden Records (${stored.stable_id.slice(0, 12)}…).`);
     }
