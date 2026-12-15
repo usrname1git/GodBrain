@@ -90,6 +90,18 @@
       <p id="review-error" class="dialog-error" role="alert"></p><div class="dialog-actions"><button id="review-cancel" type="button">Cancel</button><button id="review-confirm" class="primary" type="submit">Save decision</button></div>
     </form>
   </dialog>
+  <dialog id="crown-dialog">
+    <form id="crown-form">
+      <p class="eyebrow">CROWN GOLDEN RECORD</p><h2 id="crown-title">&#9819; Crown as Verified Golden Record</h2><p id="crown-target"></p>
+      <div id="crown-sector-wrap">
+        <label for="crown-sector">Target sector</label>
+        <select id="crown-sector"><option value="operator" selected>Operator / general technical</option><option value="windows-sre">Windows SRE</option><option value="research">Research</option></select>
+      </div>
+      <label for="crown-reason">Why this belongs in Verified Golden Records</label><textarea id="crown-reason" required minlength="8" maxlength="2000" rows="4" placeholder="What was verified, and what does this establish?"></textarea>
+      <p id="crown-notice" class="dialog-notice">Working records are first ingested as immutable canonical candidates with their source hash, then verified via authenticated /api/judge. Personal records cannot be crowned into technical RAG.</p>
+      <p id="crown-error" class="dialog-error" role="alert"></p><div class="dialog-actions"><button id="crown-cancel" type="button">Cancel</button><button id="crown-confirm" class="crown-btn" type="submit">&#9819; Confirm Crown</button></div>
+    </form>
+  </dialog>
   <dialog id="note-dialog">
     <form id="note-form"><p class="eyebrow">WORKING MEMORY</p><h2 id="note-heading">Add a note</h2><label for="note-title">Title</label><input id="note-title" maxlength="128" required><label for="note-text">Note</label><textarea id="note-text" rows="7" maxlength="16000" required></textarea><p class="dialog-notice">A new immutable working record, not a Golden Record or permission to run tools. Personal scope stays isolated.</p><p id="note-error" class="dialog-error" role="alert"></p><div class="dialog-actions"><button id="note-cancel" type="button">Cancel</button><button id="note-save" class="primary" type="submit">Save note</button></div></form>
   </dialog>
