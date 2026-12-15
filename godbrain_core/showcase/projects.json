@@ -51,7 +51,7 @@
         },
         {
           "id": "CMDMODELS",
-          "description": "Local model selection, context budget, and per-request reasoning controls.",
+          "description": "Dynamic EXL3 model catalog, context & KV precision, auto-detected MTP draft window, and per-request reasoning controls.",
           "capture_kind": "live-sanitized-ui"
         },
         {
@@ -61,12 +61,42 @@
         },
         {
           "id": "MONITORCONTROLS",
-          "description": "Native hardware DDC monitor controls (Dell S2522HG & Samsung C32F391) — brightness, contrast, presets, and Dark Stabilizer without vendor bloat.",
+          "description": "Native hardware DDC monitor controls for Dell S2522HG — brightness, contrast, presets, and F9 Dark Stabilizer without vendor bloat.",
+          "capture_kind": "sanitized-source-ui"
+        },
+        {
+          "id": "SAMSUNGCONTROLS",
+          "description": "Native hardware DDC/CI controls for Samsung C32F391 — EDID-identified brightness, contrast, volume, and RGB gain with verified readback.",
           "capture_kind": "sanitized-source-ui"
         },
         {
           "id": "DISPLAYLAYOUTS",
-          "description": "Instant multi-monitor layout profiles with capture, preview, hotkey switching, and automatic rollback recovery.",
+          "description": "Instant multi-monitor layout profiles with Save, Apply, preview, hotkey switching, and automatic rollback recovery.",
+          "capture_kind": "sanitized-source-ui"
+        },
+        {
+          "id": "CMDVOICE",
+          "description": "Local CPU Voice Assistant (Whisper STT + Piper TTS + native WASAPI mic control) with global Win+V push-to-talk and a cart-only Brave Foodora bridge.",
+          "capture_kind": "sanitized-source-ui"
+        }
+      ]
+    },
+    {
+      "id": "desk-palette",
+      "title": "GodBrain Desk Palette (0-VRAM Launcher)",
+      "description": "Native Win32/GDI command palette toggled globally with Alt+Space at 0.0 MB dedicated VRAM and ~11 MB RAM — replacing 570 MB VRAM WinUI launchers. Unifies instant Voidtools Everything NTFS file search, Dell/Samsung hardware DDC/CI monitor controls, read-only Windows Services, NTSTATUS/HRESULT lookup, ~/.ssh/config, 0-GPU MongoDB vault recall, and local AI.",
+      "url": "https://github.com/usrname1git/GodBrain/blob/main/godbrain_core/cpp_tools/desk_palette.cpp",
+      "source_url": "https://github.com/usrname1git/GodBrain/blob/main/godbrain_core/cpp_tools/desk_palette.cpp",
+      "cover": "PALETTEHOME",
+      "images": [
+        {
+          "id": "PALETTEHOME",
+          "description": "Zero-VRAM Win32/GDI command palette (Alt+Space) uniting Everything NTFS search, 0-GPU MongoDB vault recall, local AI, hardware DDC/CI monitor controls, Services, SSH, and Windows error codes.",
+          "capture_kind": "sanitized-source-ui"
+        },
+        {
+          "id": "PALETTEMON",
+          "description": "Instant 'mon' monitor mode controlling Dell S2522HG & Samsung C32F391 brightness and Dark Stabilizer via native desk-monitor.exe with hardware readback.",
           "capture_kind": "sanitized-source-ui"
         }
       ]

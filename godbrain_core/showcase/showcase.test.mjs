@@ -25,10 +25,13 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
   const summary = projects => `${projects.length} project${projects.length === 1 ? '' : 's'} / ${projects.reduce((sum, project) => sum + project.images.length, 0)} visuals`;
   const commandCenter = catalog.projects.find(project => project.id === 'command-center');
   assert.ok(commandCenter, 'Reviewed batch must include Command Center');
-  assert.deepEqual(commandCenter.images.map(image => image.id), ['CMDSTATUS', 'CMDMODELS', 'CMDASK', 'MONITORCONTROLS', 'DISPLAYLAYOUTS']);
-  for (const id of ['CMDASK', 'DISPLAYLAYOUTS']) {
+  assert.deepEqual(commandCenter.images.map(image => image.id), ['CMDSTATUS', 'CMDMODELS', 'CMDASK', 'MONITORCONTROLS', 'SAMSUNGCONTROLS', 'DISPLAYLAYOUTS', 'CMDVOICE']);
+  for (const id of ['CMDASK', 'DISPLAYLAYOUTS', 'CMDVOICE']) {
     assert.equal(commandCenter.images.find(image => image.id === id).captureKind, 'sanitized-source-ui');
   }
+  const deskPalette = catalog.projects.find(project => project.id === 'desk-palette');
+  assert.ok(deskPalette, 'Reviewed batch must include Desk Palette');
+  assert.deepEqual(deskPalette.images.map(image => image.id), ['PALETTEHOME', 'PALETTEMON']);
   const searchable = project => `${project.title} ${project.description} ${project.images.map(image => image.description).join(' ')}`.toLowerCase();
   const reclaimed = catalog.projects.filter(project => searchable(project).includes('reclaim11'));
   assert.ok(reclaimed.length, 'Reviewed batch must include Reclaim11');
@@ -79,7 +82,7 @@ test('actual static batch loads all bound images, filters, zooms and preserves b
     await page.getByLabel('Filter projects').fill('Command Center');
     await page.getByText(summary([commandCenter]), { exact: true }).waitFor();
     const commandImages = page.locator('#projects article figure img');
-    assert.equal(await commandImages.count(), 5);
+    assert.equal(await commandImages.count(), 7);
     assert.equal(await commandImages.evaluateAll(images => images.some(image => image.src.includes('AIRPLAYCONTROLS'))), false);
     const monitorBounds = await page.locator('figure:has(img[src*="/MONITORCONTROLS.webp"])').boundingBox();
     const layoutBounds = await page.locator('figure:has(img[src*="/DISPLAYLAYOUTS.webp"])').boundingBox();
