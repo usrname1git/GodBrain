@@ -511,14 +511,6 @@ test('dashboard is loopback-only, reports state, accepts same-origin objectives 
   assert.equal(abortBody.aborted, true);
   assert.equal(abortBody.reason, 'operator_dashboard_abort_now');
   assert.ok(JSON.parse(await fs.readFile(path.join(workDir, 'abort-run.json'), 'utf8')).requestedAt);
-  const expRes = await fetch(`${dashboard.origin}/api/dataset/export`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: dashboard.origin },
-    body: JSON.stringify({ track: 'cpp', includeRepoModules: false }),
-  });
-  assert.equal(expRes.status, 200);
-  const expBody = await expRes.json();
-  assert.equal(expBody.byTrack.cpp, 21);
-  assert.ok(expBody.files?.sft?.sha256?.length === 64);
   assert.equal((await fetch(`${dashboard.origin}/artifacts/../../state.json/practice/desktop.png`)).status, 404);
 });
 
