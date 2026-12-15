@@ -89,13 +89,42 @@ try {
         return "C:\Tools\ffmpeg\$Name.exe"
     }
     $literal = 'https://example.invalid/video?id=one&literal=$(throw "must not evaluate")'
-    Save-WebVideo $literal -Directory (Join-Path $work 'downloads')
+    Save-WebVideo $literal -Directory (Join-Path $work 'downloads') | Out-Null
     if ($global:CapturedDownloadArguments[-1] -cne $literal -or
         $global:CapturedDownloadArguments[-2] -cne '--' -or
         $global:CapturedDownloadArguments -notcontains '--ignore-config' -or
         $global:CapturedDownloadArguments -contains '--cookies-from-browser') { throw 'Download URL was interpreted or cookie access introduced.' }
     Must-Fail { Save-WebVideo 'file:///C:/private.txt' }
-    'PASS: padded/sample-bound cuts, edges, stereo, no/all-silence, Unicode/literal paths, source/receipt/no-overwrite, VFR and delayed A/V event alignment, unsupported/no-audio failures, and literal download arguments. CPU synthetic fixtures only.'
+
+    # Timestamp parsing + non-destructive Extract & TrimEdges tests
+    if ((ConvertTo-MediaSeconds '90') -ne 90 -or (ConvertTo-MediaSeconds '1:30') -ne 90 -or
+        (ConvertTo-MediaSeconds '1m30s') -ne 90 -or (ConvertTo-MediaSeconds '01:02:03') -ne 3723) {
+        throw 'ConvertTo-MediaSeconds parsed valid timestamps incorrectly.'
+    }
+    Must-Fail { ConvertTo-MediaSeconds '-5' }
+    Must-Fail { ConvertTo-MediaSeconds '1:99' }
+
+    $trimSrc = Join-Path $work 'ten-sec.wav'
+    Run-MediaFixture @('-f','lavfi','-i','sine=frequency=440:duration=10','-c:a','pcm_s16le',$trimSrc) | Out-Null
+    $trimSrcHash = (Get-FileHash -LiteralPath $trimSrc).Hash
+    $extRes = Edit-MediaTrim -InputFile $trimSrc -Mode Extract -Start '2s' -End '6s'
+    if ($extRes.status -ne 'created' -or [Math]::Abs($extRes.output_seconds - 4.0) -gt 0.15) {
+        throw "Extract range (stream copy) failed: $($extRes.output_seconds)s"
+    }
+    $extAcc = Edit-MediaTrim -InputFile $trimSrc -Mode Extract -Start '2s' -End '6s' -Reencode
+    if ($extAcc.status -ne 'created' -or [Math]::Abs($extAcc.output_seconds - 4.0) -gt 0.05) {
+        throw "Extract range (re-encode) failed: $($extAcc.output_seconds)s"
+    }
+    $edgeRes = Edit-MediaTrim -InputFile $trimSrc -Mode TrimEdges -Start '1s' -End '2s'
+    if ($edgeRes.status -ne 'created' -or [Math]::Abs($edgeRes.output_seconds - 7.0) -gt 0.15) {
+        throw "TrimEdges failed: $($edgeRes.output_seconds)s"
+    }
+    if ((Get-FileHash -LiteralPath $trimSrc).Hash -ne $trimSrcHash) { throw 'Trim mutated the original media file.' }
+    Must-Fail { Edit-MediaTrim -InputFile $trimSrc -Mode Extract -Start '8s' -End '4s' }
+    Must-Fail { Edit-MediaTrim -InputFile $trimSrc -Mode TrimEdges -Start '6s' -End '6s' }
+    Must-Fail { Edit-MediaTrim -InputFile $trimSrc -Mode Extract -Start '1s' -End '2s' -OutputFile $trimSrc }
+
+    'PASS: padded/sample-bound cuts, edges, stereo, no/all-silence, Unicode/literal paths, source/receipt/no-overwrite, VFR and delayed A/V event alignment, unsupported/no-audio failures, literal download arguments, and non-destructive Extract/TrimEdges. CPU synthetic fixtures only.'
 } finally {
     if ((Split-Path $work -Leaf) -notmatch '^fixtures-[a-f0-9]{32}$') { throw 'Refusing unknown cleanup scope.' }
     Remove-Item -LiteralPath $work -Recurse -Force
