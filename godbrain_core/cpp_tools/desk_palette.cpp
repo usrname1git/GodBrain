@@ -769,7 +769,7 @@ std::wstring query_vault_context(const std::wstring& query) {
     }
 }
 
-std::wstring query_local_aai(const std::wstring& prompt) {
+std::wstring query_local_aai(const std::wstring& prompt, bool force_gpu = false) {
     std::string token = wide_to_utf8(get_env_w(L"GODBRAIN_API_TOKEN"));
     if (token.empty()) return L"GODBRAIN_API_TOKEN is not set in User or process environment.";
     json req = {
@@ -777,6 +777,7 @@ std::wstring query_local_aai(const std::wstring& prompt) {
         {"scope", "technical"},
         {"thread_id", "desk-palette"},
         {"allow_exec", false},
+        {"force_gpu", force_gpu},
     };
     HttpResp resp = post_kernel_loopback(L"/api/aai", req.dump(), token, 120000);
     if (!resp.ok) {
@@ -839,6 +840,10 @@ ParsedQuery parse_query(const std::wstring& raw) {
     if (split_prefix(L"mon", QueryMode::Monitor, pq) || split_prefix(L"monitor", QueryMode::Monitor, pq)) return pq;
     if (split_prefix(L"r", QueryMode::Vault, pq) || split_prefix(L"vault", QueryMode::Vault, pq) ||
         split_prefix(L"recall", QueryMode::Vault, pq)) return pq;
+    if (split_prefix(L"aai!", QueryMode::Aai, pq)) {
+        pq.arg = L"!" + pq.arg;
+        return pq;
+    }
     if (split_prefix(L"aai", QueryMode::Aai, pq)) return pq;
     if (split_prefix(L"f", QueryMode::FilesAndHome, pq)) return pq;
 
@@ -854,7 +859,7 @@ std::vector<PaletteItem> build_home_items() {
     return {
         {ItemKind::Action, L"FILES", L"Type anything to search files via Everything", L"Instant NTFS search (C:\\Tools\\Everything\\es.exe) · Shift+Enter reveals in Explorer", L"", L"", false},
         {ItemKind::Action, L"VAULT", L"r <query>  —  0-GPU MongoDB Vault Recall", L"Search Golden Records + Research shelf on 127.0.0.1:8083/api/context", L"r ", L"", true},
-        {ItemKind::Action, L"AAI",   L"aai <prompt>  —  Ask Local AI (Qwen + Vault)", L"Query 127.0.0.1:8083/api/aai (no exec_host)", L"aai ", L"", false},
+        {ItemKind::Action, L"AAI",   L"aai <prompt>  —  Ask Local AI (0-GPU Vault/Sensors first, Qwen fallback)", L"0-GPU host & MongoDB first; use 'aai! <prompt>' to force GPU Qwen", L"aai ", L"", false},
         {ItemKind::Action, L"MON",   L"mon  —  Dell & Samsung DDC/CI Controls", L"Brightness, Dark Stabilizer cycle, live readback via desk-monitor.exe", L"mon ", L"", false},
         {ItemKind::Action, L"SVC",   L"svc <name>  —  Windows Services Search", L"Read-only Win32 SCM query (Running/Stopped/PID)", L"svc ", L"", false},
         {ItemKind::Action, L"SSH",   L"ssh <host>  —  SSH Config Launcher", L"Connect to hosts from ~/.ssh/config in Windows Terminal", L"ssh ", L"", false},
@@ -1230,12 +1235,20 @@ void run_query_now() {
     }
 
     if (pq.mode == QueryMode::Aai) {
-        g_app.mode_hint = L"LOCAL AI (/api/aai, no exec_host)  |  Press Enter to ask  ·  Ctrl+C: Copy reply";
+        const bool force_gpu = (!pq.arg.empty() && pq.arg[0] == L'!');
+        const std::wstring clean_q = force_gpu ? trim_w(pq.arg.substr(1)) : pq.arg;
+        g_app.mode_hint = force_gpu
+            ? L"LOCAL AI (FORCE GPU Qwen /api/aai, no exec_host)  |  Press Enter to ask  ·  Ctrl+C: Copy"
+            : L"LOCAL AI (0-GPU MongoDB/Sensors first, Qwen fallback)  |  'aai! ' forces GPU  ·  Enter to ask";
         g_app.items.clear();
-        std::wstring q = pq.arg;
-        g_app.items.push_back({ItemKind::AaiTrigger, L"AAI",
-                               q.empty() ? L"Type a prompt after 'aai ' and press Enter" : (L"Ask Local AI: " + q),
-                               L"127.0.0.1:8083/api/aai · allow_exec=false", q, L"", false});
+        g_app.items.push_back({ItemKind::AaiTrigger, force_gpu ? L"GPU" : L"AAI",
+                               clean_q.empty()
+                                   ? (force_gpu ? L"Type a prompt after 'aai! ' to force GPU Qwen" : L"Type a prompt after 'aai ' and press Enter")
+                                   : ((force_gpu ? L"Ask Local AI (Force GPU): " : L"Ask Local AI (0-GPU first): ") + clean_q),
+                               force_gpu
+                                   ? L"127.0.0.1:8083/api/aai · force_gpu=true · allow_exec=false"
+                                   : L"127.0.0.1:8083/api/aai · 0-GPU host/MongoDB first · Qwen fallback",
+                               pq.arg, L"", !force_gpu});
         update_layout();
         return;
     }
@@ -1370,15 +1383,19 @@ void execute_selected(bool shift_held) {
 
         case ItemKind::AaiTrigger: {
             if (item.payload.empty()) break;
+            const bool force_gpu = (item.payload[0] == L'!');
+            const std::wstring q = force_gpu ? trim_w(item.payload.substr(1)) : item.payload;
+            if (q.empty()) break;
             uint64_t my_seq = ++g_app.seq;
-            std::wstring q = item.payload;
             auto sink = g_app.sink;
-            set_detail_text(L"Asking local AI (/api/aai)...");
-            std::thread([sink, my_seq, q]() {
+            set_detail_text(force_gpu
+                ? L"Asking local AI on GPU (/api/aai, force_gpu=true)..."
+                : L"Querying 0-GPU sensors/MongoDB first (Qwen fallback if needed)...");
+            std::thread([sink, my_seq, q, force_gpu]() {
                 AsyncResult r;
                 r.seq = my_seq;
                 r.set_detail = true;
-                r.detail_text = query_local_aai(q);
+                r.detail_text = query_local_aai(q, force_gpu);
                 if (sink) sink->post(std::move(r));
             }).detach();
             break;
@@ -1819,6 +1836,8 @@ int run_self_test() {
     check(p1.mode == QueryMode::Vault && p1.arg == L"voice bridge", "Vault prefix route");
     auto p2 = parse_query(L"aai hello world");
     check(p2.mode == QueryMode::Aai && p2.arg == L"hello world", "AAI prefix route");
+    auto p2g = parse_query(L"aai! force gpu check");
+    check(p2g.mode == QueryMode::Aai && p2g.arg == L"!force gpu check", "AAI force-GPU prefix route");
     auto p3 = parse_query(L"0xC0000005");
     check(p3.mode == QueryMode::Errors && p3.arg == L"0xC0000005", "Auto hex error route");
     auto p4 = parse_query(L"mon 55");

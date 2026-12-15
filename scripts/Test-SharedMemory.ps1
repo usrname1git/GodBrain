@@ -59,6 +59,14 @@ function Invoke-RestMethod {
             return @{ backend = "exl3"; busy = $script:busy; model = "fixture-model" }
         }
         "http://127.0.0.1:8083/api/aai" {
+            if ($script:zeroGpuReply) {
+                return @{
+                    response = "[0-GPU · Live Host Sensor]`nBIOS: AMI 1801"; zero_gpu = $true
+                    route = "zero_gpu_host_sensor"; shared_saved = $false
+                    scope = $payload.scope; thread_id = $payload.thread_id
+                    request_receipt = @{ tool_attempts = @() }
+                }
+            }
             if ($script:busy) { throw "EXL3 must already be running and idle." }
             if ($script:contextFails) { throw "Fixture context unavailable." }
             if ($script:saveFails) { throw "Generated answer was not confirmed saved. Answer: Fixture answer." }
@@ -169,8 +177,15 @@ try {
     $script:badAaiReceipt = $false; $script:badAaiScope = $true
     Assert-Fails { . $client "Cross-scope receipt" } "*confirmed shared-memory persistence*"
     $script:badAaiScope = $false; $script:toolAttempts = @(@{ executor_ok = $false })
-    Assert-Fails { . $client "Failed tool" } "*failed or invalid tool receipt*"
+    Assert ((. $client "Negative probe tool") -eq "Fixture answer.") "Negative diagnostic tool probe should still return the answer."
+    $script:toolAttempts = @(@{ executor_ok = "bad" })
+    Assert-Fails { . $client "Invalid tool receipt" } "*failed or invalid tool receipt*"
     $script:toolAttempts = @()
+    $script:zeroGpuReply = $true; $script:calls = @()
+    Assert ((. $client "What is my BIOS?") -match "AMI 1801") "0-GPU fast-path receipt should return directly without Discussion persistence."
+    $script:zeroGpuReply = $false; $script:calls = @()
+    [void](. $client "What is my BIOS?" -Gpu)
+    Assert ($script:calls[0].payload.force_gpu -eq $true) "-Gpu did not forward force_gpu=true to /api/aai."
     $script:saveFails = $false; $script:finish = "length"; $script:calls = @()
     Assert-Fails { . $client "Truncated" -NoSharedMemory } "*did not finish*"
     Assert (@($script:calls | Where-Object uri -like "*/api/shelf").Count -eq 0) "Incomplete answer was saved."
