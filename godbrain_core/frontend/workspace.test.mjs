@@ -32,7 +32,7 @@ function fixtures() {
     nodes, documents, links: [{source: id(1), target: id(2), kind: 'supports'}, {source: id(1), target: id(99), kind: 'source'}],
     rows: [row(100, 'technical', 'Open research', 'Working observation, not instructions.'),
       row(101, 'personal', 'model-evaluation PRIVATE WORKING', 'PRIVATE CONTENT NEVER ATTACHED')],
-    requests: [], errors: [], nextId: 200, failure: null, delay: null, chat: null,
+    requests: [], errors: [], cspViolations: [], nextId: 200, failure: null, delay: null, chat: null,
   };
 }
 function envelope(rows) {
@@ -42,6 +42,10 @@ async function setup(browser, options = {}) {
   const data = fixtures();
   const page = await browser.newPage({viewport: options.viewport || {width: 1440, height: 1000}});
   page.on('pageerror', error => data.errors.push(error.message));
+  await page.exposeFunction('__recordCspViolation', directive => data.cspViolations.push(directive));
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', event => window.__recordCspViolation(event.effectiveDirective));
+  });
   if (options.auth) await page.addInitScript(() => sessionStorage.setItem('godbrain_write_token', 'workspace-fixture-token'));
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url());
@@ -248,7 +252,7 @@ test('Workspace real-contract UI, trust boundaries and responsive interactions',
         await page.waitForFunction(() => document.getElementById('assistant-messages').textContent.includes('Completed UTF-8 result: \u00e9.'));
         assert.equal(await page.locator('#review-reply').isVisible(), true);
         data.chat = 'data: {"type":"token","text":"Interrupted partial answer"}\n\n';
-        await page.locator('#assistant-mode').selectOption({label: 'Answer / read-only'});
+        await page.locator('#assistant-mode').selectOption('answer');
         await page.locator('#assistant-input').fill('Another fixture question');
         await page.locator('#assistant-send').click();
         await page.waitForFunction(() => document.getElementById('assistant-messages').textContent.includes('without a completed answer'));
@@ -257,6 +261,27 @@ test('Workspace real-contract UI, trust boundaries and responsive interactions',
         assert.equal(chats[0].body.tool_mode, 'research');
         assert.equal(chats[1].body.tool_mode, 'answer');
         assert.deepEqual(data.errors, []);
+      } finally { await page.close(); }
+    });
+    await t.test('Old Glory default, curated theme cycling, and Shuffle colors randomizer persist without CSP errors', async () => {
+      const {page, data} = await setup(browser);
+      try {
+        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
+        assert.equal(await page.locator('#theme-cycle').textContent(), 'Theme: Old Glory');
+        await page.locator('#theme-cycle').click();
+        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'tidal');
+        await page.locator('#theme-random').click();
+        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'custom');
+        const customAccent = await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent'));
+        assert.match(customAccent, /^hsl\(\d+ 78% \d+%\)$/);
+        await page.reload();
+        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'custom');
+        assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent')), customAccent);
+        await page.locator('#theme-cycle').click();
+        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
+        assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent')), '');
+        assert.deepEqual(data.errors, []);
+        assert.deepEqual(data.cspViolations, []);
       } finally { await page.close(); }
     });
   } finally { await browser.close(); }

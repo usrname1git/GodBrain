@@ -648,6 +648,127 @@ $('environment-refresh').addEventListener('click', async () => {
     if (state.shelf === 'environment') await loadShelf();
   } catch (error) { $('system-output').textContent = 'Environment refresh failed: ' + error.message; }
 });
+const themePresets = [
+  {id: 'old-glory', label: 'Old Glory'},
+  {id: 'tidal', label: 'Tidal'},
+  {id: 'amber-crt', label: 'Amber CRT'},
+  {id: 'tactical-olive', label: 'Tactical Olive'},
+  {id: 'crimson-carbon', label: 'Crimson Carbon'},
+  {id: 'nordic-ice', label: 'Nordic Ice'},
+];
+const randomThemeVars = [
+  '--bg', '--ink', '--muted', '--line', '--panel', '--panel-solid',
+  '--accent', '--accent-hover', '--accent-ink', '--accent-soft', '--edge',
+  '--node-fill', '--node-hover', '--node-sel', '--node-stroke', '--node-sel-stroke',
+  '--root-fill', '--root-stroke', '--backdrop-grad', '--sre', '--research',
+];
+function clearRandomThemeVars() {
+  for (const v of randomThemeVars) document.documentElement.style.removeProperty(v);
+}
+function applyPresetTheme(id) {
+  const preset = themePresets.find(t => t.id === id) || themePresets[0];
+  clearRandomThemeVars();
+  document.body.dataset.theme = preset.id;
+  if ($('theme-cycle')) $('theme-cycle').textContent = 'Theme: ' + preset.label;
+  try { localStorage.setItem('godbrain-workspace-theme', JSON.stringify({mode: 'preset', id: preset.id})); } catch {}
+}
+function hslToRgb(h, s, l) {
+  const sn = s / 100, ln = l / 100;
+  const c = (1 - Math.abs(2 * ln - 1)) * sn;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = ln - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [r + m, g + m, b + m];
+}
+function relLuminance([r, g, b]) {
+  const lin = v => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+function contrastRatio(rgbA, rgbB) {
+  const l1 = relLuminance(rgbA), l2 = relLuminance(rgbB);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+function ensureLightnessContrast(h, s, startL, bgRgb, minRatio = 4.6) {
+  let l = startL;
+  while (l < 92 && contrastRatio(hslToRgb(h, s, l), bgRgb) < minRatio) l += 2;
+  return l;
+}
+function applyRandomTheme(seed) {
+  const bytes = new Uint16Array(2);
+  crypto.getRandomValues(bytes);
+  const baseHue = seed && Number.isFinite(seed.baseHue) ? ((seed.baseHue % 360) + 360) % 360 : bytes[0] % 360;
+  const shift = seed && Number.isFinite(seed.shift) ? seed.shift : (135 + (bytes[1] % 95));
+  const accentHue = (baseHue + shift) % 360;
+  const secondaryHue = (accentHue + 38) % 360;
+
+  const darkInkRgb = hslToRgb(baseHue, 40, 7);
+  const whiteInkRgb = [1, 1, 1];
+  let accentL = 56;
+  const cDark = contrastRatio(hslToRgb(accentHue, 78, accentL), darkInkRgb);
+  const cLight = contrastRatio(hslToRgb(accentHue, 78, accentL), whiteInkRgb);
+  const useDarkInk = cDark >= cLight;
+  const inkRgb = useDarkInk ? darkInkRgb : whiteInkRgb;
+  const accentInk = useDarkInk ? `hsl(${baseHue} 40% 7%)` : '#ffffff';
+  if (useDarkInk) {
+    while (accentL < 86 && contrastRatio(hslToRgb(accentHue, 78, accentL), inkRgb) < 4.7) accentL += 2;
+  } else {
+    while (accentL > 28 && contrastRatio(hslToRgb(accentHue, 78, accentL), inkRgb) < 4.7) accentL -= 2;
+  }
+  const hoverL = useDarkInk ? Math.min(90, accentL + 7) : Math.max(24, accentL - 7);
+  const nodeSelRgb = hslToRgb(baseHue, 38, 22);
+  const sreL = ensureLightnessContrast(accentHue, 78, 66, nodeSelRgb, 4.7);
+  const resL = ensureLightnessContrast(secondaryHue, 76, 68, nodeSelRgb, 4.7);
+
+  const root = document.documentElement.style;
+  root.setProperty('--bg', `hsl(${baseHue} 36% 7%)`);
+  root.setProperty('--ink', `hsl(${baseHue} 25% 95%)`);
+  root.setProperty('--muted', `hsl(${baseHue} 20% 72%)`);
+  root.setProperty('--line', `hsla(${accentHue}, 65%, 70%, 0.16)`);
+  root.setProperty('--panel', `hsla(${baseHue}, 34%, 11%, 0.92)`);
+  root.setProperty('--panel-solid', `hsl(${baseHue} 34% 13%)`);
+  root.setProperty('--accent', `hsl(${accentHue} 78% ${accentL}%)`);
+  root.setProperty('--accent-hover', `hsl(${accentHue} 80% ${hoverL}%)`);
+  root.setProperty('--accent-ink', accentInk);
+  root.setProperty('--accent-soft', `hsla(${accentHue}, 78%, ${accentL}%, 0.18)`);
+  root.setProperty('--edge', `hsla(${accentHue}, 72%, ${sreL}%, 0.55)`);
+  root.setProperty('--node-fill', `hsl(${baseHue} 32% 14%)`);
+  root.setProperty('--node-hover', `hsl(${baseHue} 34% 19%)`);
+  root.setProperty('--node-sel', `hsl(${baseHue} 38% 22%)`);
+  root.setProperty('--node-stroke', `hsla(${accentHue}, 58%, 55%, 0.45)`);
+  root.setProperty('--node-sel-stroke', `hsl(${accentHue} 82% ${sreL}%)`);
+  root.setProperty('--root-fill', `hsl(${baseHue} 38% 18%)`);
+  root.setProperty('--root-stroke', `hsla(${accentHue}, 80%, ${sreL}%, 0.72)`);
+  root.setProperty('--backdrop-grad', `linear-gradient(155deg, hsla(${baseHue}, 44%, 7%, 0.92) 0%, hsla(${baseHue}, 38%, 14%, 0.82) 55%, hsla(${accentHue}, 55%, 16%, 0.58) 100%)`);
+  root.setProperty('--sre', `hsl(${accentHue} 78% ${sreL}%)`);
+  root.setProperty('--research', `hsl(${secondaryHue} 76% ${resL}%)`);
+  document.body.dataset.theme = 'custom';
+  if ($('theme-cycle')) $('theme-cycle').textContent = `Theme: Custom (${baseHue}°/${accentHue}°)`;
+  try { localStorage.setItem('godbrain-workspace-theme', JSON.stringify({mode: 'random', baseHue, shift})); } catch {}
+}
+if ($('theme-cycle')) {
+  $('theme-cycle').addEventListener('click', () => {
+    const idx = themePresets.findIndex(t => t.id === document.body.dataset.theme);
+    applyPresetTheme(themePresets[(idx + 1) % themePresets.length].id);
+  });
+}
+if ($('theme-random')) {
+  $('theme-random').addEventListener('click', () => applyRandomTheme());
+}
+try {
+  const savedTheme = JSON.parse(localStorage.getItem('godbrain-workspace-theme') || 'null');
+  if (savedTheme && savedTheme.mode === 'random') applyRandomTheme(savedTheme);
+  else if (savedTheme && savedTheme.mode === 'preset') applyPresetTheme(savedTheme.id);
+  else applyPresetTheme('old-glory');
+} catch {
+  applyPresetTheme('old-glory');
+}
+
 function setWallpaper(name) {
   document.body.dataset.wallpaper = name;
   $('wallpaper').textContent = 'Wallpaper: ' + (name === 'tidal' ? 'Tidal' : 'Courtyard');
