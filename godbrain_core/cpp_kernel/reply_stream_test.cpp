@@ -323,6 +323,51 @@ int main() {
             check(failed.status == 503 && json::parse(failed.body).at("error").get<std::string>().find(
                       "tool failed") != std::string::npos,
                   "aai hid a failed write behind model-generated success");
+            {
+                httplib::Request bios_req;
+                bios_req.headers.emplace("Authorization", "Bearer fixture-aai-token");
+                bios_req.body = R"({"message":"What is my BIOS?","scope":"technical","thread_id":"zero-gpu-bios"})";
+                httplib::Response bios_res;
+                handle_aai(bios_req, bios_res, 1, &reader);
+                const auto bios_json = json::parse(bios_res.body);
+                check(bios_res.status == 200 && bios_json.at("zero_gpu") == true &&
+                      bios_json.at("route") == "zero_gpu_host_sensor" &&
+                      bios_json.at("response").get<std::string>().find("BIOS:") != std::string::npos,
+                      "aai BIOS query woke GPU instead of answering via 0-GPU host sensor");
+            }
+            {
+                httplib::Request recall_req;
+                recall_req.headers.emplace("Authorization", "Bearer fixture-aai-token");
+                recall_req.body = R"({"message":"recall aai-fixture-remember","scope":"technical","thread_id":"zero-gpu-mongo"})";
+                httplib::Response recall_res;
+                handle_aai(recall_req, recall_res, 1, &reader);
+                const auto recall_json = json::parse(recall_res.body);
+                check(recall_res.status == 200 && recall_json.at("zero_gpu") == true &&
+                      recall_json.at("route") == "zero_gpu_mongodb" &&
+                      recall_json.at("response").get<std::string>().find("CORRECT_MEMORY_NEEDLE") != std::string::npos,
+                      "aai recall query failed to answer straight from MongoDB without GPU");
+            }
+            {
+                httplib::Request fb_req;
+                fb_req.headers.emplace("Authorization", "Bearer fixture-aai-token");
+                fb_req.body = R"({"message":"tell me about general topic","scope":"technical","thread_id":"zero-gpu-fb"})";
+                httplib::Response fb_res;
+                handle_aai(fb_req, fb_res, 1, &reader);
+                const auto fb_json = json::parse(fb_res.body);
+                check(fb_res.status == 200 && fb_json.at("zero_gpu") == true &&
+                      fb_json.at("route") == "zero_gpu_mongodb_fallback" &&
+                      fb_json.at("response").get<std::string>().find("TECHNICAL_RESEARCH_NEEDLE") != std::string::npos,
+                      "aai did not fall back to 0-GPU MongoDB matches when EXL3 was offline");
+            }
+            {
+                httplib::Request fg_req;
+                fg_req.headers.emplace("Authorization", "Bearer fixture-aai-token");
+                fg_req.body = R"({"message":"What is my BIOS?","scope":"technical","thread_id":"force-gpu","force_gpu":true})";
+                httplib::Response fg_res;
+                handle_aai(fg_req, fg_res, 1, &reader);
+                check(fg_res.status == 503,
+                      "force_gpu=true did not bypass 0-GPU fast path");
+            }
             std::ifstream ledger_after(logs / "last-chain.json", std::ios::binary);
             check(std::string((std::istreambuf_iterator<char>(ledger_after)), {}) == original_ledger,
                   "aai overwrote the Workspace ledger or exposed personal continuity");

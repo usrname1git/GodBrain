@@ -1,7 +1,9 @@
 $script:GodBrainMediaRoot = Split-Path $PSScriptRoot -Parent
 
 function Get-GodBrainMediaExecutable([string]$Name) {
-    $installed = if ($Name -in @('ffmpeg', 'ffprobe')) { "C:\Tools\ffmpeg\$Name.exe" } else { '' }
+    $installed = if ($Name -in @('ffmpeg', 'ffprobe')) { "C:\Tools\ffmpeg\$Name.exe" }
+        elseif ($Name -eq 'yt-dlp') { 'C:\Tools\yt-dlp\yt-dlp.exe' }
+        else { '' }
     if ($installed -and (Test-Path -LiteralPath $installed -PathType Leaf)) { return $installed }
     $command = Get-Command "$Name.exe" -CommandType Application -ErrorAction Stop
     return $command.Source

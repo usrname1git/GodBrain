@@ -6,12 +6,15 @@
   <title>GodBrain Creation Lab</title>
   <link rel="stylesheet" href="/dashboard.css">
 </head>
-<body>
+<body data-theme="old-glory">
   <header>
-    <div>
-      <p class="eyebrow">GODBRAIN / AUTONOMOUS ENGINEERING &amp; FRONTEND GYM</p>
-      <h1>Creation Lab</h1>
-      <p class="sub">Watch your local model practice, repair, transfer, and retain verified code &amp; interfaces.</p>
+    <div class="header-brand">
+      <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><path d="M10 12 29 9 30 29 12 30Z M10 12 30 29 M29 9 12 30"/><circle cx="10" cy="12" r="4"/><circle cx="29" cy="9" r="4"/><circle cx="30" cy="29" r="4"/><circle cx="12" cy="30" r="4"/></svg>
+      <div>
+        <p class="eyebrow">GODBRAIN / AUTONOMOUS ENGINEERING &amp; FRONTEND GYM</p>
+        <h1>Creation Lab</h1>
+        <p class="sub">Watch your local model practice, repair, transfer, and retain verified code &amp; interfaces.</p>
+      </div>
     </div>
     <div class="header-actions">
       <button id="trainingToggle" type="button" data-action="pause">PAUSE &amp; SAVE TRAINING</button>
@@ -22,13 +25,19 @@
     </div>
   </header>
 
-  <nav class="lab-nav" id="labNav" role="tablist" aria-label="Creation Lab sections">
-    <button type="button" role="tab" class="lab-tab is-active" data-tab="all" aria-selected="true">All</button>
-    <button type="button" role="tab" class="lab-tab" data-tab="university" aria-selected="false">Frontend</button>
-    <button type="button" role="tab" class="lab-tab" data-tab="systems" aria-selected="false">Systems University</button>
-    <button type="button" role="tab" class="lab-tab" data-tab="builder" aria-selected="false">Web Builder &amp; Verifier</button>
-    <button type="button" role="tab" class="lab-tab" data-tab="lessons" aria-selected="false">Lessons &amp; Gallery</button>
-  </nav>
+  <div class="lab-bar">
+    <nav class="lab-nav" id="labNav" role="tablist" aria-label="Creation Lab sections">
+      <button type="button" role="tab" class="lab-tab is-active" data-tab="all" aria-selected="true">All</button>
+      <button type="button" role="tab" class="lab-tab" data-tab="university" aria-selected="false">Frontend</button>
+      <button type="button" role="tab" class="lab-tab" data-tab="systems" aria-selected="false">Systems University</button>
+      <button type="button" role="tab" class="lab-tab" data-tab="builder" aria-selected="false">Web Builder &amp; Verifier</button>
+      <button type="button" role="tab" class="lab-tab" data-tab="lessons" aria-selected="false">Lessons &amp; Gallery</button>
+    </nav>
+    <div class="theme-controls" role="group" aria-label="Theme controls">
+      <button type="button" id="themeCycle" class="theme-btn">Theme: Old Glory</button>
+      <button type="button" id="themeRandom" class="theme-btn" title="Generate a fresh contrast-safe color theme">Shuffle colors</button>
+    </div>
+  </div>
 
   <main>
     <section class="metrics" id="metrics" data-tab-panel="university"></section>
@@ -137,7 +146,9 @@
         <button type="button" class="lab-tab" data-systems-track="cpp">C++17 /W4 /WX</button>
         <button type="button" class="lab-tab" data-systems-track="cpp-specialist">C++ Specialist (ASan)</button>
         <button type="button" class="lab-tab" data-systems-track="rust">Rust 2021</button>
+        <button type="button" id="exportDatasetBtn" class="export-dataset-btn">EXPORT DATASET</button>
       </div>
+      <p id="exportDatasetStatus" class="meta" hidden></p>
       <div id="systemsCourses" class="university-courses"></div>
       <p class="meta">Start, pause, or stop Systems University directly from the top-bar buttons while on this tab (shares the single local <code>:8888</code> GPU loop, honors CS2 pause, never touches host config).</p>
     </section>

@@ -59,10 +59,16 @@ function formatFeedback(raw) {
   }
 }
 
-function bars(rows, bad = false) {
-  if (!rows.length) return '<p class="meta">No evidence yet.</p>';
+function renderBars(container, rows, bad = false) {
+  if (!rows.length) {
+    container.innerHTML = '<p class="meta">No evidence yet.</p>';
+    return;
+  }
   const max = Math.max(...rows.map(row => row.value), 1);
-  return rows.map(row => `<div class="bar-row ${bad ? 'bad' : ''}"><span>${esc(row.label)}</span><div class="bar"><i style="width:${Math.max(2,row.value/max*100)}%"></i></div><strong>${esc(row.display ?? row.value)}</strong></div>`).join('');
+  container.innerHTML = rows.map(row => `<div class="bar-row ${bad ? 'bad' : ''}"><span>${esc(row.label)}</span><div class="bar"><i data-bar-pct="${Math.max(2, row.value / max * 100)}"></i></div><strong>${esc(row.display ?? row.value)}</strong></div>`).join('');
+  for (const fill of container.querySelectorAll('.bar i[data-bar-pct]')) {
+    fill.style.width = `${fill.dataset.barPct}%`;
+  }
 }
 
 function renderSystemsCourses(sysUni) {
@@ -90,7 +96,7 @@ function renderSystemsCourses(sysUni) {
     const cleanErr = c.lastError ? String(c.lastError).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\s+/g,' ').trim() : '';
     const errNote = cleanErr ? `<div class="meta fail">${esc(cleanErr.slice(0,140))}</div>` : '';
     const diagText = c.tutorDiagnosis ? String(c.tutorDiagnosis).replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g,'').trim() : '';
-    const diagNote = diagText ? `<pre class="meta" style="margin:6px 0 0;max-height:140px">${esc(diagText.slice(0,500))}</pre>` : '';
+    const diagNote = diagText ? `<pre class="meta diag-note">${esc(diagText.slice(0,500))}</pre>` : '';
     return `<div class="queue"><strong>${esc(c.title)}</strong><div class="meta">L${c.level} · ${esc(c.discipline)} · ${esc(c.status)} · ${score}</div>${errNote}${diagNote}</div>`;
   }).join('') || '<p class="meta">No systems courses loaded.</p>';
 }
@@ -235,14 +241,14 @@ function render(data) {
     : (showSystemsLive ? stripAnsi(sysActive?.advice || latestBlocked?.tutorDiagnosis || '') : '');
   $('feedback').textContent = liveFeedback || 'No active failure.';
   $('advice').textContent = liveAdvice || 'No tutor pass active.';
-  $('tasks').innerHTML = bars((data.tasks||[]).map(t=>({
+  renderBars($('tasks'), (data.tasks||[]).map(t=>({
     label:`${t.title||humanize(t.id)} · ${t.mastery||'learning'}`,
     value:t.passRate,
     display:`${t.recentPassed||0}/${t.recentAttempts||0} recent · ${pct(t.passRate)}`,
   })));
-  $('failures').innerHTML = bars((data.failures||[]).map(f=>({label:humanize(f.name),value:f.count})),true);
+  renderBars($('failures'), (data.failures||[]).map(f=>({label:humanize(f.name),value:f.count})), true);
   const n=data.novelty||{};
-  $('novelty').innerHTML=bars([
+  renderBars($('novelty'), [
     {label:'New candidate source',value:n.newSource||0},{label:'Reused qualified source',value:n.knownLessonSource||0},{label:'Invalid / no source',value:n.noSource||0}
   ]);
   $('objectives').innerHTML=(data.objectives||[]).filter(o=>o.status!=='completed').slice().reverse().slice(0,8).map(o=>`<div class="queue"><strong>${esc(o.title)}</strong><div class="meta">${esc(o.mode)} · ${esc(o.status)} · ${(o.runIds||[]).length} runs</div></div>`).join('')||'<p class="meta">Queue empty. Completed work is retained in campaigns and the gallery.</p>';
@@ -562,6 +568,139 @@ for(const btn of document.querySelectorAll('#systemsTrackFilters [data-systems-t
     systemsTrackFilter=btn.dataset.systemsTrack||'all';
     if(lastState) renderSystemsCourses(lastState.systemsUniversity||{});
   });
+}
+$('exportDatasetBtn')?.addEventListener('click',async()=>{
+  const btn=$('exportDatasetBtn');
+  const status=$('exportDatasetStatus');
+  if(!btn||btn.disabled)return;
+  btn.disabled=true;
+  if(status){status.hidden=false;status.className='meta';status.textContent='Exporting verified SFT/DPO dataset (lessons + curriculum + repo modules)...';}
+  const track=systemsTrackFilter==='cpp-specialist'?'cpp':systemsTrackFilter;
+  try{
+    const response=await fetch('/api/dataset/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({track,includeRepoModules:true})});
+    const m=await response.json();
+    if(!response.ok)throw new Error(m.error||'Dataset export failed.');
+    if(status){
+      status.className='meta pass';
+      status.textContent=`Exported ${m.sftCount} SFT (lessons=${m.bySource?.verified_lesson||0}, refs=${m.bySource?.curriculum_reference||0}, repo=${m.bySource?.repo_module||0}) · ${m.dpoCount} DPO -> ${m.files?.sft?.path||''} (sha256:${String(m.files?.sft?.sha256||'').slice(0,12)})`;
+    }
+  }catch(error){
+    if(status){status.className='meta fail';status.textContent=`Export failed: ${error.message}`;}
+  }finally{
+    btn.disabled=false;
+  }
+});
+const themePresets=[
+  {id:'old-glory',label:'Old Glory'},
+  {id:'nordic-ice',label:'Nordic Ice'},
+  {id:'crimson-carbon',label:'Crimson Carbon'},
+  {id:'amber-crt',label:'Amber CRT'},
+  {id:'tactical-olive',label:'Tactical Olive'},
+  {id:'tidal',label:'Tidal'},
+];
+const randomThemeVars=[
+  '--bg','--bg-grad','--header-bg','--nav-bg','--panel','--panel-end','--panel2',
+  '--field-bg','--pre-bg','--bar-bg','--track-bg','--line','--field-line',
+  '--accent','--accent-hover','--accent-ink','--accent-soft','--accent-border',
+  '--cyan','--text','--muted',
+];
+function clearRandomThemeVars(){
+  for(const v of randomThemeVars) document.documentElement.style.removeProperty(v);
+}
+function applyPresetTheme(id){
+  const preset=themePresets.find(t=>t.id===id)||themePresets[0];
+  clearRandomThemeVars();
+  document.body.dataset.theme=preset.id;
+  if($('themeCycle')) $('themeCycle').textContent=`Theme: ${preset.label}`;
+  try{localStorage.setItem('godbrain-creation-lab-theme',JSON.stringify({mode:'preset',id:preset.id}));}catch{}
+}
+function hslToRgb(h,s,l){
+  const sn=s/100,ln=l/100;
+  const c=(1-Math.abs(2*ln-1))*sn;
+  const x=c*(1-Math.abs(((h/60)%2)-1));
+  const m=ln-c/2;
+  let r=0,g=0,b=0;
+  if(h<60)[r,g,b]=[c,x,0];
+  else if(h<120)[r,g,b]=[x,c,0];
+  else if(h<180)[r,g,b]=[0,c,x];
+  else if(h<240)[r,g,b]=[0,x,c];
+  else if(h<300)[r,g,b]=[x,0,c];
+  else [r,g,b]=[c,0,x];
+  return [r+m,g+m,b+m];
+}
+function relLuminance([r,g,b]){
+  const lin=v=>(v<=0.03928?v/12.92:Math.pow((v+0.055)/1.055,2.4));
+  return 0.2126*lin(r)+0.7152*lin(g)+0.0722*lin(b);
+}
+function contrastRatio(rgbA,rgbB){
+  const l1=relLuminance(rgbA),l2=relLuminance(rgbB);
+  return (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05);
+}
+function ensureLightnessContrast(h,s,startL,bgRgb,minRatio=4.7){
+  let l=startL;
+  while(l<92&&contrastRatio(hslToRgb(h,s,l),bgRgb)<minRatio) l+=2;
+  return l;
+}
+function applyRandomTheme(seed){
+  const bytes=new Uint16Array(2);
+  crypto.getRandomValues(bytes);
+  const baseHue=seed&&Number.isFinite(seed.baseHue)?((seed.baseHue%360)+360)%360:bytes[0]%360;
+  const shift=seed&&Number.isFinite(seed.shift)?seed.shift:(135+(bytes[1]%95));
+  const accentHue=(baseHue+shift)%360;
+  const secondaryHue=(accentHue+38)%360;
+  const darkInkRgb=hslToRgb(baseHue,40,7);
+  const whiteInkRgb=[1,1,1];
+  let accentL=56;
+  const useDarkInk=contrastRatio(hslToRgb(accentHue,78,accentL),darkInkRgb)>=contrastRatio(hslToRgb(accentHue,78,accentL),whiteInkRgb);
+  const inkRgb=useDarkInk?darkInkRgb:whiteInkRgb;
+  const accentInk=useDarkInk?`hsl(${baseHue} 40% 7%)`:'#ffffff';
+  if(useDarkInk){
+    while(accentL<86&&contrastRatio(hslToRgb(accentHue,78,accentL),inkRgb)<4.7) accentL+=2;
+  }else{
+    while(accentL>28&&contrastRatio(hslToRgb(accentHue,78,accentL),inkRgb)<4.7) accentL-=2;
+  }
+  const hoverL=useDarkInk?Math.min(90,accentL+7):Math.max(24,accentL-7);
+  const panel2Rgb=hslToRgb(baseHue,34,15);
+  const cyanL=ensureLightnessContrast(secondaryHue,78,66,panel2Rgb,4.7);
+  const borderL=ensureLightnessContrast(accentHue,80,64,panel2Rgb,4.7);
+  const root=document.documentElement.style;
+  root.setProperty('--bg',`hsl(${baseHue} 36% 7%)`);
+  root.setProperty('--bg-grad',`radial-gradient(circle at 10% 0%, hsla(${baseHue}, 52%, 22%, 0.55) 0, transparent 40%), radial-gradient(circle at 90% 8%, hsla(${accentHue}, 64%, 22%, 0.38) 0, transparent 36%), hsl(${baseHue} 36% 7%)`);
+  root.setProperty('--header-bg',`hsla(${baseHue}, 36%, 9%, 0.92)`);
+  root.setProperty('--nav-bg',`hsla(${baseHue}, 36%, 10%, 0.92)`);
+  root.setProperty('--panel',`hsl(${baseHue} 34% 11%)`);
+  root.setProperty('--panel-end',`hsl(${baseHue} 36% 8%)`);
+  root.setProperty('--panel2',`hsl(${baseHue} 34% 15%)`);
+  root.setProperty('--field-bg',`hsl(${baseHue} 36% 10%)`);
+  root.setProperty('--pre-bg',`hsl(${baseHue} 38% 7%)`);
+  root.setProperty('--bar-bg',`hsl(${baseHue} 38% 8%)`);
+  root.setProperty('--track-bg',`hsl(${baseHue} 32% 22%)`);
+  root.setProperty('--line',`hsla(${accentHue}, 58%, 68%, 0.24)`);
+  root.setProperty('--field-line',`hsla(${accentHue}, 58%, 68%, 0.4)`);
+  root.setProperty('--accent',`hsl(${accentHue} 78% ${accentL}%)`);
+  root.setProperty('--accent-hover',`hsl(${accentHue} 80% ${hoverL}%)`);
+  root.setProperty('--accent-ink',accentInk);
+  root.setProperty('--accent-soft',`hsla(${accentHue}, 78%, ${accentL}%, 0.18)`);
+  root.setProperty('--accent-border',`hsl(${accentHue} 80% ${borderL}%)`);
+  root.setProperty('--cyan',`hsl(${secondaryHue} 78% ${cyanL}%)`);
+  root.setProperty('--text',`hsl(${baseHue} 25% 95%)`);
+  root.setProperty('--muted',`hsl(${baseHue} 20% 72%)`);
+  document.body.dataset.theme='custom';
+  if($('themeCycle')) $('themeCycle').textContent=`Theme: Custom (${baseHue}°/${accentHue}°)`;
+  try{localStorage.setItem('godbrain-creation-lab-theme',JSON.stringify({mode:'random',baseHue,shift}));}catch{}
+}
+$('themeCycle')?.addEventListener('click',()=>{
+  const idx=themePresets.findIndex(t=>t.id===document.body.dataset.theme);
+  applyPresetTheme(themePresets[(idx+1)%themePresets.length].id);
+});
+$('themeRandom')?.addEventListener('click',()=>applyRandomTheme());
+try{
+  const savedTheme=JSON.parse(localStorage.getItem('godbrain-creation-lab-theme')||'null');
+  if(savedTheme&&savedTheme.mode==='random') applyRandomTheme(savedTheme);
+  else if(savedTheme&&savedTheme.mode==='preset') applyPresetTheme(savedTheme.id);
+  else applyPresetTheme('old-glory');
+}catch{
+  applyPresetTheme('old-glory');
 }
 window.addEventListener('hashchange',()=>setActiveTab(location.hash.slice(1)||'all',false));
 setActiveTab(location.hash.slice(1)||'all',false);

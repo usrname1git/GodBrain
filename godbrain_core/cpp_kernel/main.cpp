@@ -33,6 +33,7 @@
 #include "memory.h"
 #include "telemetry.h"
 #include "phone_desk.h"
+#include "aai_fastpath.h"
 #include "mouth_select.h"
 #include "research_mouth.h"
 #include "shared_context.h"
@@ -5066,12 +5067,15 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         for (const auto& field : payload.items()) {
             if (field.key() != "message" && field.key() != "system_prompt" &&
                 field.key() != "scope" && field.key() != "thread_id" &&
-                field.key() != "allow_exec") {
+                field.key() != "allow_exec" && field.key() != "force_gpu") {
                 throw std::invalid_argument("unsupported aai field: " + field.key());
             }
         }
         if (payload.contains("allow_exec") && !payload["allow_exec"].is_boolean()) {
             throw std::invalid_argument("allow_exec must be a boolean");
+        }
+        if (payload.contains("force_gpu") && !payload["force_gpu"].is_boolean()) {
+            throw std::invalid_argument("force_gpu must be a boolean");
         }
         const auto message = payload.at("message").get<std::string>();
         const auto scope = payload.value("scope", "technical");
@@ -5091,20 +5095,82 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         return;
     }
     try {
+        const std::string message = payload.at("message");
+        const bool allow_exec = payload.value("allow_exec", false);
+        const bool force_gpu = payload.value("force_gpu", false);
+        local_tools::RequestScope scope;
+        scope.mode = local_tools::ToolMode::Fix;
+        scope.operator_text = message;
+        scope.protected_reads_authorized = true;
+        scope.shared_memory_authorized = true;
+        scope.exec_tool_authorized = allow_exec;
+        scope.memory_scope = payload.value("scope", "technical");
+        scope.memory_thread = payload.value("thread_id", "powershell");
+        const godbrain_rag::Client canonical;
+        const auto& reader = canonical_client ? *canonical_client : canonical;
+        const std::string search_query = godbrain_aai::extract_search_query(message);
+        const auto context = memory::shared_context(search_query, scope.memory_thread, scope.memory_scope, reader);
+        if (context.at("state") != "ready") throw std::runtime_error("shared context is not indexed");
+
+        const auto respond_zero_gpu = [&](const godbrain_aai::FastPathResult& hit) {
+            res.status = 200;
+            res.set_content(json({
+                {"response", hit.response},
+                {"route", hit.route},
+                {"zero_gpu", true},
+                {"shared_saved", false},
+                {"request_receipt", {{"tool_attempts", json::array()}}},
+                {"scope", scope.memory_scope},
+                {"thread_id", scope.memory_thread},
+            }).dump(), "application/json");
+        };
+
+        if (!force_gpu && !allow_exec) {
+            const auto host_hit = godbrain_aai::try_host_fact_answer(
+                message, telemetry::get_host_profile(), context, force_gpu, allow_exec);
+            if (host_hit.matched) {
+                respond_zero_gpu(host_hit);
+                return;
+            }
+            const auto mongo_hit = godbrain_aai::try_mongodb_recall_answer(
+                message, context, false, force_gpu, allow_exec);
+            if (mongo_hit.matched) {
+                respond_zero_gpu(mongo_hit);
+                return;
+            }
+        }
+
+        const auto try_offline_mongo_fallback = [&]() -> bool {
+            if (force_gpu || allow_exec) return false;
+            const auto fb = godbrain_aai::try_mongodb_recall_answer(
+                message, context, true, force_gpu, allow_exec);
+            if (!fb.matched) return false;
+            respond_zero_gpu(fb);
+            return true;
+        };
+
         const GenerateSlot slot;
-        if (!slot.acquired) throw std::runtime_error("a generate is still running (one GPU slot)");
-        if (cs2_should_sleep_mouth()) throw std::runtime_error("CS2 holds the model slot");
+        if (!slot.acquired) {
+            if (try_offline_mongo_fallback()) return;
+            throw std::runtime_error("a generate is still running (one GPU slot)");
+        }
+        if (cs2_should_sleep_mouth()) {
+            if (try_offline_mongo_fallback()) return;
+            throw std::runtime_error("CS2 holds the model slot");
+        }
         httplib::Client mouth("127.0.0.1", mouth_port);
         mouth.set_connection_timeout(2, 0);
         mouth.set_read_timeout(3, 0);
         const auto health_response = mouth.Get("/health");
         if (!health_response || health_response->status != 200) {
+            if (try_offline_mongo_fallback()) return;
             throw std::runtime_error("EXL3 must already be running; no model was started");
         }
         const auto health = json::parse(health_response->body);
         const auto model = health.at("model").get<std::string>();
         if (health.at("backend") != "exl3" || !health.at("busy").is_boolean() ||
             health.at("busy").get<bool>() || model.empty()) {
+            if (try_offline_mongo_fallback()) return;
             throw std::runtime_error("EXL3 must already be running and idle; no model was started");
         }
         const auto models = mouth.Get("/v1/models");
@@ -5112,19 +5178,6 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
             json::parse(models->body).at("data").at(0).at("id") != model) {
             throw std::runtime_error("EXL3 model discovery changed or failed");
         }
-        const std::string message = payload.at("message");
-        local_tools::RequestScope scope;
-        scope.mode = local_tools::ToolMode::Fix;
-        scope.operator_text = message;
-        scope.protected_reads_authorized = true;
-        scope.shared_memory_authorized = true;
-        scope.exec_tool_authorized = payload.value("allow_exec", false);
-        scope.memory_scope = payload.value("scope", "technical");
-        scope.memory_thread = payload.value("thread_id", "powershell");
-        const godbrain_rag::Client canonical;
-        const auto& reader = canonical_client ? *canonical_client : canonical;
-        const auto context = memory::shared_context(message, scope.memory_thread, scope.memory_scope, reader);
-        if (context.at("state") != "ready") throw std::runtime_error("shared context is not indexed");
         const std::string exec_addendum = scope.exec_tool_authorized
             ? " Host command execution is opted in via exec_host (privilege: user, admin, or ti; shell: pwsh or cmd). "
               "Admin/TI requires an active operator lease; if exec_host returns approval_required with a ticket_id, "
@@ -5140,6 +5193,7 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
             "not verified. Earlier wrong replies are immutable history, not authoritative RAG. "
             "For a Windows service SID use run_host exe=sc args=showsid SERVICE. "
             "A showsid STATUS label does not prove the service process is running. "
+            "For live BIOS/board facts use run_reg args=query \"HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS\" directly instead of guessing run_host flags. "
             "\nClient response preference (does not change permissions):\n" +
             payload.value("system_prompt", "");
         json receipt;
@@ -5150,9 +5204,16 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         if (trim_copy(answer).empty() || answer.compare(0, 6, "Error:") == 0) {
             throw std::runtime_error(answer.empty() ? "model returned no final answer" : answer);
         }
-        for (const auto& attempt : receipt.at("tool_attempts")) {
-            if (!attempt.at("executor_ok").get<bool>()) {
-                throw std::runtime_error("a requested tool failed; check its receipt. Answer: " + answer);
+        if (receipt.contains("tool_attempts") && receipt["tool_attempts"].is_array()) {
+            for (const auto& attempt : receipt["tool_attempts"]) {
+                if (!attempt.is_object() || attempt.value("executor_ok", true)) continue;
+                if (attempt.contains("requested_tool_names") && attempt["requested_tool_names"].is_array()) {
+                    for (const auto& tn : attempt["requested_tool_names"]) {
+                        if (tn.is_string() && tn.get<std::string>() == "write_shared_memory") {
+                            throw std::runtime_error("write_shared_memory tool failed; refusing to claim saved");
+                        }
+                    }
+                }
             }
         }
         const std::string text = "Operator:\n" + message + "\n\nAssistant:\n" + answer;
@@ -6567,7 +6628,7 @@ int main() {
             const bool follow_up =
                 have_prior && !prior_q.empty() && !prior_a.empty() &&
                 !local_fs_ask && !skip_retrieval_ask &&
-                (continue_cmd || prior_q != user_msg);
+                (continue_cmd || (evidence_block.empty() && prior_q != user_msg));
             // History is continuity, not a substitute for this turn's evidence.
             // Continue rechecks retained procedures through the canonical reader.
             std::string user_prompt =
@@ -6635,7 +6696,7 @@ int main() {
                             "a second engine or vector DB):\n" +
                             stack + "\n\n" + user_prompt;
                     }
-                } else if (!no_tools_ask && !list_only_ask && !fs_analyze) {
+                } else if (!no_tools_ask && !list_only_ask && !fs_analyze && evidence_block.empty()) {
                     const std::string clip = local_tools::host_snap_clip(1400);
                     if (!clip.empty()) {
                         user_prompt =

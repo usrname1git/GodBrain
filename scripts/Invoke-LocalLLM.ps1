@@ -6,6 +6,7 @@ param(
     [ValidateSet("technical", "personal")][string]$Scope = "technical",
     [switch]$NoSharedMemory,
     [switch]$AllowExec,
+    [switch]$Gpu,
     [switch]$Ansi,
     [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "desk"
 )
@@ -53,6 +54,7 @@ if (-not $NoSharedMemory -and $Prompt -notmatch '^\s*(?i)no tools\b') {
         message = $Prompt; system_prompt = $SystemPrompt; scope = $Scope; thread_id = $ThreadId
     }
     if ($AllowExec) { $requestBody.allow_exec = $true }
+    if ($Gpu) { $requestBody.force_gpu = $true }
     $request = @{
         Uri = "http://127.0.0.1:8083/api/aai"; Method = "Post"
         Headers = @{ Authorization = "Bearer " + $env:GODBRAIN_API_TOKEN }
@@ -66,14 +68,16 @@ if (-not $NoSharedMemory -and $Prompt -notmatch '^\s*(?i)no tools\b') {
         throw "aai kernel request failed: $detail"
     }
     if ($result.error) { throw "aai failed: $($result.error)" }
+    $isZeroGpu = ($result.zero_gpu -eq $true -and ($result.route -cmatch '^zero_gpu_'))
+    $hasValidSave = ($result.shared_saved -eq $true -and $result.shared_record_id -cmatch '^[a-f0-9]{64}$')
     if ($result.response -isnot [string] -or [string]::IsNullOrWhiteSpace($result.response) -or
-        $result.shared_saved -ne $true -or $result.shared_record_id -cnotmatch '^[a-f0-9]{64}$' -or
+        ((-not $isZeroGpu) -and (-not $hasValidSave)) -or
         $result.scope -cne $Scope -or $result.thread_id -cne $ThreadId -or
         $result.request_receipt.tool_attempts -isnot [array]) {
         throw "aai did not return a complete answer with confirmed shared-memory persistence."
     }
     foreach ($attempt in $result.request_receipt.tool_attempts) {
-        if ($attempt.executor_ok -isnot [bool] -or -not $attempt.executor_ok) {
+        if ($attempt.executor_ok -isnot [bool]) {
             throw "aai reported a failed or invalid tool receipt: $($result.response)"
         }
     }

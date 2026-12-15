@@ -2885,7 +2885,7 @@ $pageMedia.Controls.Add($script:mediaUrlBox)
 $script:mediaFileBox = New-Object System.Windows.Forms.TextBox
 $script:mediaFileBox.Location = [Drawing.Point]::new(152, 136)
 $script:mediaFileBox.Size = [Drawing.Size]::new(316, 26)
-$script:mediaFileBox.PlaceholderText = "Browse or auto-filled after Download"
+$script:mediaFileBox.PlaceholderText = "Browse, drag & drop a file here, or Download"
 Style-Box $script:mediaFileBox
 $pageMedia.Controls.Add($script:mediaFileBox)
 
@@ -3037,8 +3037,8 @@ Add-Button $pageMedia "Run edit" 476 176 92 {
         Start-MediaBackgroundJob 'download' @{ Url = $url; Directory = $script:mediaOutDir; Format = $(if ($idx -eq 3) { 'mp3' } else { 'mp4' }) }
         return
     }
-    $file = $script:mediaFileBox.Text.Trim()
-    if ([string]::IsNullOrWhiteSpace($file)) { $script:mediaLogBox.AppendText("[Media] Choose a local file (or Download one) first.`r`n"); return }
+    $file = $script:mediaFileBox.Text.Trim().Trim('"')
+    if ([string]::IsNullOrWhiteSpace($file)) { $script:mediaLogBox.AppendText("[Media] Choose or drop a local file (or Download one) first.`r`n"); return }
     $kind = switch ($idx) {
         0 { 'extract' }
         1 { 'trim' }
@@ -3073,8 +3073,33 @@ $script:mediaLogBox.Location = [Drawing.Point]::new(20, 294)
 $script:mediaLogBox.Size = [Drawing.Size]::new(($script:pageW - 40), 294)
 $script:mediaLogBox.Anchor = "Top, Bottom, Left, Right"
 Style-Box $script:mediaLogBox
-$script:mediaLogBox.Text = "Media studio ready.`r`n- Paste URL + Download (auto-loads file into Local file).`r`n- Extract range: Start=3:00, End=10:00 -> extracts minute 3 to 10.`r`n- Trim edges: Start=15s, End=30s -> removes 15s from start and 30s from end.`r`n- Remove silence: sample-accurate native C++ media-cut. Originals untouched.`r`n"
+$script:mediaLogBox.Text = "Media studio ready.`r`n- Drag & drop any local video/audio file anywhere on this page (or click Browse).`r`n- Or paste a URL + Download (auto-loads file into Local file).`r`n- Extract range: Start=3:00, End=10:00 -> extracts minute 3 to 10.`r`n- Trim edges: Start=15s, End=30s -> removes 15s from start and 30s from end.`r`n- Remove silence: sample-accurate native C++ media-cut. Originals untouched.`r`n"
 $pageMedia.Controls.Add($script:mediaLogBox)
+
+$mediaDragEnter = {
+    param($sender, $e)
+    if ($e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop)) {
+        $e.Effect = [Windows.Forms.DragDropEffects]::Copy
+    } else {
+        $e.Effect = [Windows.Forms.DragDropEffects]::None
+    }
+}
+$mediaDragDrop = {
+    param($sender, $e)
+    if (-not $e.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop)) { return }
+    $dropped = @($e.Data.GetData([Windows.Forms.DataFormats]::FileDrop))
+    $firstFile = $dropped | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if ($firstFile) {
+        $script:mediaFileBox.Text = [string]$firstFile
+        if ($script:mediaModeBox.SelectedIndex -in @(3, 4)) { $script:mediaModeBox.SelectedIndex = 1 }
+        $script:mediaLogBox.AppendText("[Media] Loaded local file: $firstFile`r`n")
+    }
+}
+foreach ($dropTarget in @($pageMedia, $script:mediaFileBox, $script:mediaLogBox)) {
+    $dropTarget.AllowDrop = $true
+    $dropTarget.Add_DragEnter($mediaDragEnter)
+    $dropTarget.Add_DragDrop($mediaDragDrop)
+}
 
 Add-Head $pageModel "Model" 16
 $modelHint = New-Object System.Windows.Forms.Label

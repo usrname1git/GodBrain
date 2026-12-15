@@ -511,10 +511,80 @@ test('dashboard is loopback-only, reports state, accepts same-origin objectives 
   assert.equal(abortBody.aborted, true);
   assert.equal(abortBody.reason, 'operator_dashboard_abort_now');
   assert.ok(JSON.parse(await fs.readFile(path.join(workDir, 'abort-run.json'), 'utf8')).requestedAt);
+  const expRes = await fetch(`${dashboard.origin}/api/dataset/export`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: dashboard.origin },
+    body: JSON.stringify({ track: 'cpp', includeRepoModules: false }),
+  });
+  assert.equal(expRes.status, 200);
+  const expBody = await expRes.json();
+  assert.equal(expBody.byTrack.cpp, 21);
+  assert.ok(expBody.files?.sft?.sha256?.length === 64);
   assert.equal((await fetch(`${dashboard.origin}/artifacts/../../state.json/practice/desktop.png`)).status, 404);
 });
 
 test('dashboard refuses non-loopback binding', async t => {
   const workDir = await workspace(t);
   await assert.rejects(startDashboard({ workDir, trustedTasks, host: '0.0.0.0', port: 0 }), /literal loopback/);
+});
+
+test('Creation Lab defaults to Old Glory theme, cycles presets, and shuffles contrast-safe colors without CSP errors', async t => {
+  const workDir = await workspace(t);
+  await writeJson(path.join(workDir, 'state.json'), {
+    version: 1, status: 'paused', sequence: 0, cursor: 0, active: null,
+    stats: { attempts: 0, passed: 0, failed: 0, infrastructureErrors: 0, byTask: {} },
+    lessons: [], recent: [], updatedAt: new Date().toISOString(),
+  });
+  const dashboard = await startDashboard({ workDir, trustedTasks, port: 0 });
+  t.after(() => dashboard.close());
+
+  const pageText = await (await fetch(dashboard.origin)).text();
+  assert.match(pageText, /<body data-theme="old-glory">/);
+  assert.match(pageText, /class="brand-mark"/);
+  assert.match(pageText, /id="themeCycle"/);
+  assert.match(pageText, /id="themeRandom"/);
+  const cssText = await (await fetch(`${dashboard.origin}/dashboard.css`)).text();
+  for (const theme of ['nordic-ice', 'crimson-carbon', 'amber-crt', 'tactical-olive', 'tidal']) {
+    assert.match(cssText, new RegExp(`body\\[data-theme="${theme}"\\]`));
+  }
+
+  const { existsSync } = await import('node:fs');
+  const { chromium } = await import('playwright');
+  const executablePath = [
+    process.env.GODBRAIN_BROWSER,
+    'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ].find(candidate => candidate && existsSync(candidate));
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+    args: ['--disable-gpu', '--disable-background-networking', '--disable-sync', '--no-first-run'],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  const errors = [];
+  const cspViolations = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.exposeFunction('__recordLabCsp', directive => cspViolations.push(directive));
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', event => window.__recordLabCsp(event.effectiveDirective));
+  });
+  await page.goto(dashboard.origin, { waitUntil: 'networkidle' });
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
+  await page.locator('#themeCycle').click();
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'nordic-ice');
+  await page.reload({ waitUntil: 'networkidle' });
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'nordic-ice');
+  await page.locator('#themeRandom').click();
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'custom');
+  const customAccent = await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent'));
+  assert.match(customAccent, /^hsl\(\d+ 78% \d+%\)$/);
+  await page.reload({ waitUntil: 'networkidle' });
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'custom');
+  assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent')), customAccent);
+  await page.locator('#themeCycle').click();
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
+  assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent')), '');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(cspViolations, []);
 });
