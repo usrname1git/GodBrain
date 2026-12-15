@@ -189,7 +189,7 @@ Write-Output "PASS: contrast 25-100 write policy, early unsafe-input rejection, 
 
 # Samsung C32F391 offline checks: CLI/session rejection, cross-target guards, and receipt verification.
 foreach ($args in @(
-    @("--target", "samsung", "--set", "contrast", "24"),
+    @("--target", "samsung", "--set", "contrast", "101"),
     @("--target", "samsung", "--set", "brightness", "101"),
     @("--target", "samsung", "--set", "volume", "101"),
     @("--target", "samsung", "--set", "preset", "standard"),
@@ -203,7 +203,7 @@ foreach ($args in @(
     }
 }
 $samRequests = @(
-    '{"target":"samsung","control":"contrast","value":"24"}',
+    '{"target":"samsung","control":"contrast","value":"101"}',
     '{"target":"samsung","control":"preset","value":"standard"}',
     '{"target":"samsung","control":"dark_stabilizer_cycle"}',
     '{"target":"dell","control":"volume","value":"50"}',

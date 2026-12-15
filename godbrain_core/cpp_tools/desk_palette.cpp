@@ -867,7 +867,6 @@ std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
     std::wstring a = trim_w(arg);
     std::wstring al = lower_w(a);
 
-    // Check explicit numeric brightness like "mon 50", "mon dell 70", "mon samsung 40"
     auto try_parse_pct = [](const std::wstring& s, int& pct) -> bool {
         if (s.empty()) return false;
         for (wchar_t c : s) if (c < L'0' || c > L'9') return false;
@@ -878,41 +877,82 @@ std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
         return false;
     };
 
+    auto push_bright = [&](const std::wstring& target, const std::wstring& badge, const std::wstring& label, int pct, bool green) {
+        out.push_back({ItemKind::MonitorCmd, badge, L"Set " + label + L" Brightness to " + std::to_wstring(pct) + L"%",
+                       L"desk-monitor --target " + target + L" --set brightness " + std::to_wstring(pct),
+                       target + L"|set|brightness|" + std::to_wstring(pct), L"", green});
+    };
+    auto push_contrast = [&](const std::wstring& target, const std::wstring& badge, const std::wstring& label, int pct, bool green) {
+        if (target == L"dell" && pct < 25) return;
+        out.push_back({ItemKind::MonitorCmd, badge, L"Set " + label + L" Contrast to " + std::to_wstring(pct) + L"%",
+                       L"desk-monitor --target " + target + L" --set contrast " + std::to_wstring(pct),
+                       target + L"|set|contrast|" + std::to_wstring(pct), L"", green});
+    };
+
+    // Tokenize args so "mon 50", "mon c 0", "mon contrast 75", "mon dell c 60", "mon sam 0" all work cleanly.
+    std::vector<std::wstring> toks;
+    {
+        std::wistringstream iss(al);
+        std::wstring t;
+        while (iss >> t) toks.push_back(t);
+    }
+
     int pct = -1;
-    if (try_parse_pct(a, pct)) {
-        out.push_back({ItemKind::MonitorCmd, L"DELL", L"Set Dell Brightness to " + std::to_wstring(pct) + L"%",
-                       L"desk-monitor --target dell --set brightness " + std::to_wstring(pct),
-                       L"dell|set|brightness|" + std::to_wstring(pct), L"", true});
-        out.push_back({ItemKind::MonitorCmd, L"SAMS", L"Set Samsung Brightness to " + std::to_wstring(pct) + L"%",
-                       L"desk-monitor --target samsung --set brightness " + std::to_wstring(pct),
-                       L"samsung|set|brightness|" + std::to_wstring(pct), L"", false});
+    if (toks.size() == 1 && try_parse_pct(toks[0], pct)) {
+        push_bright(L"dell", L"DELL", L"Dell", pct, true);
+        push_bright(L"samsung", L"SAMS", L"Samsung", pct, false);
+        push_contrast(L"dell", L"DELL", L"Dell", pct, false);
+        push_contrast(L"samsung", L"SAMS", L"Samsung", pct, false);
         return out;
     }
 
-    if (al.rfind(L"dell ", 0) == 0 && try_parse_pct(trim_w(a.substr(5)), pct)) {
-        out.push_back({ItemKind::MonitorCmd, L"DELL", L"Set Dell Brightness to " + std::to_wstring(pct) + L"%",
-                       L"desk-monitor --target dell --set brightness " + std::to_wstring(pct),
-                       L"dell|set|brightness|" + std::to_wstring(pct), L"", true});
-        return out;
-    }
-    if ((al.rfind(L"samsung ", 0) == 0 || al.rfind(L"sam ", 0) == 0)) {
-        size_t sp = a.find(L' ');
-        if (sp != std::wstring::npos && try_parse_pct(trim_w(a.substr(sp + 1)), pct)) {
-            out.push_back({ItemKind::MonitorCmd, L"SAMS", L"Set Samsung Brightness to " + std::to_wstring(pct) + L"%",
-                           L"desk-monitor --target samsung --set brightness " + std::to_wstring(pct),
-                           L"samsung|set|brightness|" + std::to_wstring(pct), L"", true});
+    if (toks.size() == 2 && try_parse_pct(toks[1], pct)) {
+        if (toks[0] == L"c" || toks[0] == L"contrast") {
+            push_contrast(L"dell", L"DELL", L"Dell", pct, pct >= 25);
+            push_contrast(L"samsung", L"SAMS", L"Samsung", pct, pct < 25);
+            return out;
+        }
+        if (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness") {
+            push_bright(L"dell", L"DELL", L"Dell", pct, true);
+            push_bright(L"samsung", L"SAMS", L"Samsung", pct, false);
+            return out;
+        }
+        if (toks[0] == L"dell") {
+            push_bright(L"dell", L"DELL", L"Dell", pct, true);
+            push_contrast(L"dell", L"DELL", L"Dell", pct, false);
+            return out;
+        }
+        if (toks[0] == L"samsung" || toks[0] == L"sam") {
+            push_bright(L"samsung", L"SAMS", L"Samsung", pct, true);
+            push_contrast(L"samsung", L"SAMS", L"Samsung", pct, false);
             return out;
         }
     }
 
+    if (toks.size() == 3 && try_parse_pct(toks[2], pct)) {
+        bool is_dell = (toks[0] == L"dell" || toks[1] == L"dell");
+        bool is_sam = (toks[0] == L"samsung" || toks[0] == L"sam" || toks[1] == L"samsung" || toks[1] == L"sam");
+        bool is_c = (toks[0] == L"c" || toks[0] == L"contrast" || toks[1] == L"c" || toks[1] == L"contrast");
+        bool is_b = (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness" ||
+                     toks[1] == L"b" || toks[1] == L"bright" || toks[1] == L"brightness");
+        if (is_dell && is_c) { push_contrast(L"dell", L"DELL", L"Dell", pct, true); return out; }
+        if (is_sam && is_c) { push_contrast(L"samsung", L"SAMS", L"Samsung", pct, true); return out; }
+        if (is_dell && is_b) { push_bright(L"dell", L"DELL", L"Dell", pct, true); return out; }
+        if (is_sam && is_b) { push_bright(L"samsung", L"SAMS", L"Samsung", pct, true); return out; }
+    }
+
     std::vector<PaletteItem> presets = {
         {ItemKind::MonitorCmd, L"DELL", L"Dell: Cycle Dark Stabilizer", L"desk-monitor --target dell --cycle-dark", L"dell|cycle-dark", L"", true},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 100%", L"Tip: type 'mon 65' for any exact %", L"dell|set|brightness|100", L"", false},
+        {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 100%", L"Tip: 'mon 65' or 'mon c 75' for exact Brightness/Contrast", L"dell|set|brightness|100", L"", false},
         {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 50%", L"Hardware DDC/CI with readback confirmation", L"dell|set|brightness|50", L"", false},
         {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 15% (Night)", L"Low-glare night brightness", L"dell|set|brightness|15", L"", false},
+        {ItemKind::MonitorCmd, L"DELL", L"Dell: Contrast 75%", L"Dell contrast range: 25–100 (try 'mon dell c 75')", L"dell|set|contrast|75", L"", false},
+        {ItemKind::MonitorCmd, L"DELL", L"Dell: Contrast 25% (Min)", L"Lowest Dell S2522HG contrast", L"dell|set|contrast|25", L"", false},
         {ItemKind::MonitorCmd, L"DELL", L"Dell: Read live monitor state", L"desk-monitor --target dell --read", L"dell|read", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 100%", L"desk-monitor --target samsung --set brightness 100", L"samsung|set|brightness|100", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 40%", L"desk-monitor --target samsung --set brightness 40", L"samsung|set|brightness|40", L"", false},
+        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 75%", L"Samsung contrast range: 0–100 (try 'mon sam c 0')", L"samsung|set|contrast|75", L"", false},
+        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 0% (Min)", L"desk-monitor --target samsung --set contrast 0", L"samsung|set|contrast|0", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Read live monitor state", L"desk-monitor --target samsung --read", L"samsung|read", L"", false},
     };
     if (al.empty()) return presets;
@@ -1784,7 +1824,9 @@ int run_self_test() {
     auto p4 = parse_query(L"mon 55");
     check(p4.mode == QueryMode::Monitor && p4.arg == L"55", "Monitor prefix route");
     auto mons = build_monitor_items(L"55");
-    check(mons.size() == 2 && mons[0].payload == L"dell|set|brightness|55", "Monitor brightness item");
+    check(mons.size() == 4 && mons[0].payload == L"dell|set|brightness|55" && mons[2].payload == L"dell|set|contrast|55", "Monitor brightness+contrast items");
+    auto c0 = build_monitor_items(L"contrast 0");
+    check(c0.size() == 1 && c0[0].payload == L"samsung|set|contrast|0", "Samsung accepts 0 contrast while Dell enforces 25 min");
 
     // 4. Quoting & switch-injection protection for es.exe
     check(quote_arg(L"-n") == L"-n", "Flag without spaces must remain unquoted");

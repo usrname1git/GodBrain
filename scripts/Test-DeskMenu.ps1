@@ -1729,12 +1729,16 @@ if ($UiSmoke) {
                 throw "Samsung monitor control is outside its page."
             }
         }
-        Assert-Equal $script:samsungControls.contrast.Minimum 25
+        Assert-Equal $script:samsungControls.contrast.Minimum 0
         Assert-Equal $script:samsungControls.brightness.Minimum 0
-        Start-SamsungMonitorOperation "contrast" "24"
+        Assert-Equal $script:samsungSliders.contrast.Minimum 0
+        Assert-Equal $script:samsungSliders.brightness.Minimum 0
+        Assert-Equal $script:monitorSliders.contrast.Minimum 25
+        Assert-Equal $script:monitorSliders.brightness.Minimum 0
+        Start-SamsungMonitorOperation "contrast" "101"
         Assert-Equal $script:monitorJob $null
-        if ($script:samsungMessage.Text -notlike "*Contrast must be between 25 and 100*No command sent*") {
-            throw "Samsung UI did not reject contrast below 25."
+        if ($script:samsungMessage.Text -notlike "*Contrast must be between 0 and 100*No command sent*") {
+            throw "Samsung UI did not reject contrast above 100."
         }
         $script:monitorWorker.Dispose()
         $script:monitorWorker = [PowerShell]::Create()

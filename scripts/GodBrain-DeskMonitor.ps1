@@ -81,11 +81,15 @@ function Stop-DeskMonitorSession {
 }
 
 function Assert-DeskMonitorContrast {
-    param([string]$Value)
+    param(
+        [string]$Value,
+        [ValidateSet("dell", "samsung")][string]$Target = "dell"
+    )
+    $min = if ($Target -eq "samsung") { 0 } else { 25 }
     [uint32]$contrast = 0
     if ($Value -notmatch '^[0-9]+$' -or -not [uint32]::TryParse($Value, [ref]$contrast) -or
-            $contrast -lt 25 -or $contrast -gt 100) {
-        throw "Contrast must be between 25 and 100."
+            $contrast -lt $min -or $contrast -gt 100) {
+        throw "Contrast must be between $min and 100."
     }
 }
 
@@ -209,7 +213,7 @@ function Invoke-DeskMonitor {
         throw "Control '$Control' is not supported on Dell S2522HG."
     }
     if ($Control -eq "contrast") {
-        Assert-DeskMonitorContrast $Value
+        Assert-DeskMonitorContrast $Value -Target $Target
     }
     if ($Control -eq "dark_stabilizer_cycle" -and -not [string]::IsNullOrEmpty($Value)) {
         throw "Dark Stabilizer cycling takes no level or value."
