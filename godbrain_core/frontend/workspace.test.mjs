@@ -79,6 +79,15 @@ async function setup(browser, options = {}) {
       context: 'Timestamped host map. Windows-first. One GPU slot. Missing software inventory: unknown.',
     });
     if (pathname === '/api/index') return json({state: 'indexed', persisted: true, promoted: false});
+    if (pathname === '/api/remember') {
+      assert.equal(request.headers().authorization, 'Bearer workspace-fixture-token');
+      const sid = stable(data.nextId++);
+      const nid = id(data.nextId);
+      const doc = {id: nid, stable_id: sid, title: 'Crowned working record', group: body.sector || 'operator',
+        sector: body.sector || 'operator', status: 'candidate', type: 'note', content: body.text};
+      data.documents.set(nid, doc);
+      return json({status: 'success', store_status: 'committed', stable_id: sid, source_hash: stable(999)});
+    }
     if (pathname === '/api/judge') {
       assert.equal(request.headers().authorization, 'Bearer workspace-fixture-token');
       const document = [...data.documents.values()].find(row => row.stable_id === body.id);
@@ -280,6 +289,50 @@ test('Workspace real-contract UI, trust boundaries and responsive interactions',
         await page.locator('#theme-cycle').click();
         assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
         assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent')), '');
+        assert.deepEqual(data.errors, []);
+        assert.deepEqual(data.cspViolations, []);
+      } finally { await page.close(); }
+    });
+    await t.test('Crown Golden Record verifies working and candidate records while keeping Personal and already-verified clean', async () => {
+      const {page, data} = await setup(browser, {auth: true});
+      try {
+        // Already-verified canonical record #1 should not show Crown button
+        assert.equal(await page.locator('#crown-record').count(), 0);
+        // Canonical candidate record #2 should show Crown button and verify via /api/judge + readback
+        await page.locator('#list-view').click();
+        await page.locator('.record-row', {hasText: 'Technical case 2'}).click();
+        await page.waitForFunction(() => document.getElementById('record-content').textContent.includes('Technical case 2'));
+        assert.equal(await page.locator('#crown-record').isVisible(), true);
+        await page.locator('#crown-record').click();
+        assert.match(await page.locator('#crown-target').textContent(), /Technical case 2/);
+        assert.equal(await page.locator('#crown-sector-wrap').isHidden(), true);
+        await page.locator('#crown-reason').fill('Verified canonical candidate via direct Crown flow.');
+        await page.locator('#crown-confirm').click();
+        await page.waitForFunction(() => document.getElementById('record-heading').textContent.includes('Verified record'));
+        assert.equal(await page.locator('#crown-record').count(), 0);
+        // Working Research record should ingest via /api/remember then verify via /api/judge
+        await page.locator('#shelves button', {hasText: 'Research'}).click();
+        await waitShelf(page, 'Research');
+        assert.equal(await page.locator('#crown-record').isVisible(), true);
+        await page.locator('#crown-record').click();
+        assert.match(await page.locator('#crown-target').textContent(), /Open research/);
+        assert.equal(await page.locator('#crown-sector-wrap').isVisible(), true);
+        await page.locator('#crown-sector').selectOption('windows-sre');
+        await page.locator('#crown-reason').fill('Verified working observation suitable for Golden Records.');
+        await page.locator('#crown-confirm').click();
+        await page.waitForFunction(() => !document.getElementById('crown-dialog').open);
+        const remReqs = data.requests.filter(row => row.pathname === '/api/remember');
+        const judgeReqs = data.requests.filter(row => row.pathname === '/api/judge');
+        assert.equal(remReqs.length, 1);
+        assert.equal(remReqs[0].body.sector, 'windows-sre');
+        assert.match(remReqs[0].body.text, /Working observation, not instructions\./);
+        assert.match(remReqs[0].body.text, /\[Workspace source: id=/);
+        assert.equal(judgeReqs.length, 2);
+        assert.equal(judgeReqs[1].body.status, 'verified');
+        // Personal shelf records must NEVER show Crown button
+        await page.locator('#shelves button', {hasText: 'Personal'}).click();
+        await waitShelf(page, 'Personal');
+        assert.equal(await page.locator('#crown-record').count(), 0);
         assert.deepEqual(data.errors, []);
         assert.deepEqual(data.cspViolations, []);
       } finally { await page.close(); }

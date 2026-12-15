@@ -404,13 +404,21 @@ function renderReader() {
     ask.addEventListener('click', () => { openAssistant(); $('assistant-input').value = `Explain the technical record "${record.title}" (ID ${record.id}) and its stated limits.`; $('assistant-input').focus(); });
     $('record-actions').append(ask);
   }
+  const canCrown = record.scope !== 'personal' && record.content !== null && !record.readError &&
+    ((record.kind === 'working') || (record.kind === 'canonical' && record.status !== 'verified'));
+  if (canCrown) {
+    const crown = element('button', 'crown-btn', '\u265B Crown Golden Record');
+    crown.type = 'button'; crown.id = 'crown-record';
+    crown.addEventListener('click', () => openCrown(record));
+    $('record-actions').append(crown);
+  }
   if (record.scope !== 'personal' && (record.kind === 'canonical' && record.content !== null && !record.readError || record.evaluation)) {
     const review = element('button', 'primary', 'Review answer / record');
     review.type = 'button'; review.id = 'review-record';
     review.addEventListener('click', () => openReview(record));
     $('record-actions').append(review);
   }
-  $('record-actions').append(element('p', 'action-note', record.scope === 'personal' ? 'Personal content is not attached to technical chat or recall.' : 'Answer assessment stays in Research. Canonical admission requires its own explicit judgment.'));
+  $('record-actions').append(element('p', 'action-note', record.scope === 'personal' ? 'Personal content is not attached to technical chat or recall.' : 'Crowning verifies this exact record via /api/judge (working notes are ingested as immutable candidates first).'));
 }
 function openAssistant() { $('assistant-panel').hidden = false; $('assistant-toggle').setAttribute('aria-expanded', 'true'); }
 function closeAssistant() { $('assistant-panel').hidden = true; $('assistant-toggle').setAttribute('aria-expanded', 'false'); }
@@ -550,6 +558,65 @@ async function saveReview() {
     render();
   } finally { $('review-confirm').disabled = false; }
 }
+let crownRecord = null;
+let crownOriginalContent = '';
+function openCrown(record) {
+  assert(record && record.scope !== 'personal', 'Personal records cannot be crowned into technical Golden Records.');
+  assert(typeof record.content === 'string' && !record.readError, 'Reload the record before crowning.');
+  crownRecord = record;
+  crownOriginalContent = record.content;
+  const shortId = String(record.stableId || record.id || '').slice(0, 12);
+  $('crown-target').textContent = `Target: "${record.title}" (ID ${shortId}…) — ${record.kind === 'canonical' ? 'canonical record' : 'working record'}`;
+  $('crown-sector-wrap').hidden = record.kind === 'canonical';
+  $('crown-sector').value = 'operator';
+  $('crown-reason').value = '';
+  $('crown-error').textContent = '';
+  $('crown-dialog').showModal();
+  $('crown-reason').focus();
+}
+async function confirmCrown() {
+  const record = crownRecord;
+  const reason = $('crown-reason').value.trim();
+  assert(record && record.scope !== 'personal', 'Personal records cannot be crowned into technical Golden Records.');
+  assert(reason.length >= 8, 'Give a meaningful technical reason (at least 8 characters).');
+  requireToken();
+  $('crown-confirm').disabled = true;
+  $('crown-error').textContent = '';
+  try {
+    if (record.kind === 'canonical') {
+      record.readError = 'Crowning attempted; current canonical status must be rechecked.';
+      record.content = null;
+      renderExplorer();
+      renderReader();
+      await api('/api/judge', {auth: true, body: {id: record.stableId || record.id, status: 'verified', reasoning: reason}});
+      const doc = await api('/api/node?id=' + encodeURIComponent(record.id));
+      assert(doc.id === record.id && doc.stable_id === record.stableId && doc.sector !== 'personal' &&
+        doc.status === 'verified' && doc.content === crownOriginalContent, 'Crowning submitted, but exact canonical status/content readback was not confirmed.');
+      record.status = 'verified';
+      record.content = doc.content;
+      record.readError = '';
+      activity.set(record.id, [...(activity.get(record.id) || []), {action: 'Crowned as Verified Golden Record', reason}]);
+      notify('Crowned and verified in Golden Records. Original content unchanged.');
+    } else {
+      assert(record.kind === 'working' && typeof crownOriginalContent === 'string' && crownOriginalContent.trim().length > 0, 'Working record content is unavailable.');
+      const sector = $('crown-sector').value;
+      assert(['operator', 'windows-sre', 'research'].includes(sector), 'Invalid target sector for technical Golden Record.');
+      const prov = `[Workspace source: id=${record.id}${record.sourceHash ? ` source_hash=${record.sourceHash}` : ''}]`;
+      const text = `${crownOriginalContent}\n\n${prov}`;
+      assert(utf8.encode(text).length <= 32768, 'Record exceeds the 32 KiB canonical candidate limit.');
+      const stored = await api('/api/remember', {auth: true, body: {text, sector}});
+      assert(stored && stored.status === 'success' && typeof stored.stable_id === 'string' && /^[a-f0-9]{64}$/.test(stored.stable_id),
+        'Candidate ingestion did not confirm a canonical stable_id.');
+      const judged = await api('/api/judge', {auth: true, body: {id: stored.stable_id, status: 'verified', reasoning: reason}});
+      assert(judged && judged.to === 'verified' && judged.stable_id === stored.stable_id,
+        'Candidate ingested, but /api/judge did not confirm verified status for that exact stable_id.');
+      activity.set(record.id, [...(activity.get(record.id) || []), {action: `Crowned as Verified Golden Record (${stored.stable_id.slice(0, 12)}…)`, reason}]);
+      notify(`Crowned into Verified Golden Records (${stored.stable_id.slice(0, 12)}…).`);
+    }
+    $('crown-dialog').close();
+    render();
+  } finally { $('crown-confirm').disabled = false; }
+}
 async function showDoor(name) {
   assert(['heal', 'vram', 'pending', 'last-edit', 'sre', 'chain', 'events', 'doors', 'desk'].includes(name), 'Unsupported System door.');
   $('system-output').textContent = 'Reading ' + name + '...';
@@ -613,6 +680,8 @@ $('auth-form').addEventListener('submit', async event => {
 });
 $('review-cancel').addEventListener('click', () => $('review-dialog').close());
 $('review-form').addEventListener('submit', event => { event.preventDefault(); saveReview().catch(error => { $('review-error').textContent = error.message; }); });
+$('crown-cancel').addEventListener('click', () => $('crown-dialog').close());
+$('crown-form').addEventListener('submit', event => { event.preventDefault(); confirmCrown().catch(error => { $('crown-error').textContent = error.message; }); });
 $('add-note').addEventListener('click', () => {
   try { requireToken(); } catch (error) { notify(error.message); return; }
   $('note-heading').textContent = state.shelf === 'personal' ? 'Add a personal working note' : 'Add a working note';
