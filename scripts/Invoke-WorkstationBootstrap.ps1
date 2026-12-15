@@ -188,7 +188,6 @@ function Install-BraveAdmxPolicies([System.Collections.Generic.List[hashtable]]$
         BraveNewsDisabled                  = 1
         BraveTalkDisabled                  = 1
         TorDisabled                        = 1
-        BraveShieldsDisabledForUrls        = 0
         MetricsReportingEnabled            = 0
         UrlKeyedAnonymizedDataCollectionEnabled = 0
         FeedbackSurveysEnabled             = 0
@@ -223,7 +222,7 @@ function Install-ProfilePack([string]$TargetProfile, [string]$BackupDir) {
     }
     $begin = "# >>> GODBRAIN BOOTSTRAP START >>>"
     $end = "# <<< GODBRAIN BOOTSTRAP END <<<"
-    $mediaPath = Join-Path $RepoRoot "scripts\Media-Tools.ps1"
+    $mediaPath = (Join-Path $RepoRoot "scripts\Media-Tools.ps1").Replace("'", "''")
     $block = @(
         $begin
         "if (Test-Path -LiteralPath '$mediaPath' -PathType Leaf) { . '$mediaPath' }"
@@ -252,7 +251,7 @@ function Install-PortableTool([string]$Id, [string]$BackupDir) {
             $zipAsset = @($rel.assets | Where-Object { $_.name -match '^PowerShell-\d+\.\d+\.\d+-win-x64\.zip$' } | Select-Object -First 1)[0]
             $hashAsset = @($rel.assets | Where-Object { $_.name -eq 'hashes.sha256' } | Select-Object -First 1)[0]
             if (-not $zipAsset -or -not $hashAsset) { throw "Could not locate official PowerShell win-x64 ZIP or hashes.sha256." }
-            $stage = Join-Path $env:TEMP ("pwsh-stage-" + [guid]::NewGuid().ToString("N"))
+            $stage = Join-Path $BackupDir ("pwsh-stage-" + [guid]::NewGuid().ToString("N"))
             [void][IO.Directory]::CreateDirectory($stage)
             try {
                 $zipPath = Join-Path $stage $zipAsset.name
@@ -269,6 +268,9 @@ function Install-PortableTool([string]$Id, [string]$BackupDir) {
                 Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
                 $verCheck = & (Join-Path $extractDir "pwsh.exe") -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
                 if ($LASTEXITCODE -or [string]::IsNullOrWhiteSpace($verCheck)) { throw "Staged pwsh.exe failed version check." }
+                if (Test-Path -LiteralPath 'C:\pwsh') {
+                    Move-Item -LiteralPath 'C:\pwsh' -Destination (Join-Path $BackupDir 'pwsh-prev')
+                }
                 Move-Item -LiteralPath $extractDir -Destination 'C:\pwsh'
                 [void](Add-UserPathEntryOnce 'C:\pwsh')
                 return "Installed verified portable PowerShell $verCheck to C:\pwsh (SHA-256 verified)."
@@ -356,11 +358,20 @@ function Install-PortableTool([string]$Id, [string]$BackupDir) {
             $prevLine = (& powercfg.exe /getactivescheme) -join " "
             $prevGuid = if ($prevLine -match '([0-9a-fA-F-]{36})') { $Matches[1] } else { "" }
             [IO.File]::WriteAllText((Join-Path $BackupDir "powerplan-previous.txt"), $prevGuid, [Text.UTF8Encoding]::new($false))
-            & powercfg.exe /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
-            if ($LASTEXITCODE -ne 0) {
-                & powercfg.exe /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null | Out-Null
+            & powercfg.exe /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                return "Activated High Performance power plan (previous GUID saved: $prevGuid)."
             }
-            return "Activated High Performance power plan (previous GUID saved: $prevGuid)."
+            $dupOut = (& powercfg.exe /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>&1) -join " "
+            if ($LASTEXITCODE -ne 0 -or $dupOut -notmatch '([0-9a-fA-F-]{36})') {
+                throw "Could not activate High Performance or duplicate Ultimate Performance power scheme: $dupOut"
+            }
+            $newGuid = $Matches[1]
+            & powercfg.exe /setactive $newGuid 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Duplicated Ultimate Performance scheme $newGuid but activation failed (exit $LASTEXITCODE)."
+            }
+            return "Activated Ultimate Performance power plan $newGuid (previous GUID saved: $prevGuid)."
         }
     }
 }

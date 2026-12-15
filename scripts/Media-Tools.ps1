@@ -119,6 +119,7 @@ function Edit-MediaTrim {
         $dir = Split-Path $src -Parent
         $stem = [IO.Path]::GetFileNameWithoutExtension($src)
         $ext = [IO.Path]::GetExtension($src)
+        if ($Reencode -and $ext -ieq '.webm') { $ext = '.mp4' }
         $tag = if ($Mode -eq 'Extract') { 'clip' } else { 'trimmed' }
         $cand = Join-Path $dir ("$stem.$tag$ext")
         $n = 2
@@ -141,8 +142,10 @@ function Edit-MediaTrim {
         '-t', $span.ToString('0.###', $culture))
     if ($Reencode) {
         $extLow = [IO.Path]::GetExtension($dst).ToLowerInvariant()
-        if ($extLow -in @('.wav', '.mp3', '.flac', '.m4a', '.ogg')) {
+        if ($extLow -in @('.wav', '.mp3', '.flac', '.m4a', '.ogg', '.opus', '.aac')) {
             $ffArgs += @('-vn')
+        } elseif ($extLow -eq '.webm') {
+            $ffArgs += @('-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0', '-c:a', 'libopus', '-b:a', '128k')
         } else {
             $ffArgs += @('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'aac', '-b:a', '192k')
         }

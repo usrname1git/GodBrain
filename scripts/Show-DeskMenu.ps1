@@ -2058,7 +2058,7 @@ $exitRail.FlatStyle = "Flat"
 $exitRail.FlatAppearance.BorderSize = 0
 $exitRail.BackColor = $railBg
 $exitRail.ForeColor = $mute
-$exitRail.Location = New-Object System.Drawing.Point(6, 420)
+$exitRail.Location = New-Object System.Drawing.Point(6, 440)
 $exitRail.Size = New-Object System.Drawing.Size(40, 36)
 $exitRail.Cursor = [System.Windows.Forms.Cursors]::Hand
 $exitRail.Add_Click({
@@ -2856,7 +2856,7 @@ Add-Head $pageMedia "Media studio" 16
 $script:mediaOutDir = Join-Path $HOME "Downloads\Media"
 Add-Button $pageMedia "Open folder" 466 14 102 {
     [void][IO.Directory]::CreateDirectory($script:mediaOutDir)
-    Start-Process explorer.exe -ArgumentList $script:mediaOutDir
+    Start-Process explorer.exe -ArgumentList @("`"$($script:mediaOutDir)`"")
 } $false 26
 $mediaHint = New-Object System.Windows.Forms.Label
 $mediaHint.UseMnemonic = $false
@@ -2985,11 +2985,9 @@ function Update-MediaJob {
     if (-not $script:mediaJob -or -not $script:mediaJob.IsCompleted) { return }
     try {
         $res = @($script:mediaWorker.EndInvoke($script:mediaJob))
-        if ($script:mediaWorker.HadErrors) {
-            throw ($script:mediaWorker.Streams.Error | Out-String).Trim()
-        }
-        if ($res.Count -gt 0 -and $res[-1].ok) {
-            $item = $res[-1]
+        $okItem = @($res | Where-Object { $_ -and $_.PSObject.Properties['ok'] -and $_.ok } | Select-Object -Last 1)
+        if ($okItem.Count -gt 0) {
+            $item = $okItem[0]
             $script:mediaLogBox.AppendText("[OK] $($item.detail)`r`n")
             if ($item.output) {
                 $script:mediaLastOutput = [string]$item.output
@@ -2997,6 +2995,8 @@ function Update-MediaJob {
                     $script:mediaFileBox.Text = [string]$item.output
                 }
             }
+        } elseif ($script:mediaWorker.HadErrors) {
+            throw ($script:mediaWorker.Streams.Error | Out-String).Trim()
         }
     } catch {
         $script:mediaLogBox.AppendText("[ERROR] $($_.Exception.GetBaseException().Message)`r`n")
@@ -3060,7 +3060,7 @@ Add-Button $pageMedia "Reveal out" 476 216 92 {
         $script:mediaFileBox.Text
     } else { "" }
     if ($target) { Start-Process explorer.exe -ArgumentList @("/select,`"$target`"") }
-    else { [void][IO.Directory]::CreateDirectory($script:mediaOutDir); Start-Process explorer.exe -ArgumentList $script:mediaOutDir }
+    else { [void][IO.Directory]::CreateDirectory($script:mediaOutDir); Start-Process explorer.exe -ArgumentList @("`"$($script:mediaOutDir)`"") }
 } $false 26
 
 Add-Button $pageMedia "Clear log" 476 254 92 { $script:mediaLogBox.Clear() } $false 26
@@ -4650,7 +4650,7 @@ public static class ShowcaseWindow {
         Write-Output $path
     } finally {
         $timer.Dispose()
-        foreach ($worker in @($script:statusWorker, $script:deskActionWorker, $script:askWorker, $script:airPlayWorker, $script:clipShareWorker, $script:monitorWorker, $script:monitorPrewarmWorker, $script:displayWorker, $script:voiceWorker)) {
+        foreach ($worker in @($script:statusWorker, $script:deskActionWorker, $script:askWorker, $script:airPlayWorker, $script:clipShareWorker, $script:monitorWorker, $script:monitorPrewarmWorker, $script:displayWorker, $script:voiceWorker, $script:mediaWorker)) {
             if ($worker) { $worker.Dispose() }
         }
         $f.Dispose()
@@ -4712,6 +4712,7 @@ try {
     catch { Write-Error "Monitor hotkey cleanup failed: $($_.Exception.Message)" -ErrorAction Continue }
     Clear-VoicePttHotkey
     if ($script:voiceWorker) { $script:voiceWorker.Stop(); $script:voiceWorker.Dispose() }
+    if ($script:mediaWorker) { $script:mediaWorker.Stop(); $script:mediaWorker.Dispose() }
     $timer.Stop()
     $timer.Dispose()
     $script:statusWorker.Stop()
