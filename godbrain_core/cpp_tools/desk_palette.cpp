@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include "../cpp_kernel/json.hpp"
 
 #include <algorithm>
@@ -1412,29 +1414,35 @@ LRESULT CALLBACK InputSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcW(g_app.orig_input_proc, hwnd, msg, wp, lp);
 }
 
-void paint_palette(HWND hwnd) {
-    PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(hwnd, &ps);
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-    HGDIOBJ old_bmp = SelectObject(mem, bmp);
-
+void render_palette_dc(HDC mem, int width, int height, const std::wstring* static_input_text = nullptr) {
+    RECT rc{0, 0, width, height};
     FillRect(mem, &rc, g_app.br_bg);
+    SetBkMode(mem, TRANSPARENT);
+    HGDIOBJ old_font = SelectObject(mem, g_app.font_sub);
+
+    if (static_input_text) {
+        RECT field_rc{14, 10, width - 14, INPUT_HEIGHT - 10};
+        FillRect(mem, &field_rc, g_app.br_field);
+        SelectObject(mem, g_app.font_input);
+        const bool is_placeholder = static_input_text->empty();
+        SetTextColor(mem, is_placeholder ? COL_MUTED : COL_INK);
+        const std::wstring shown = is_placeholder
+            ? L"Type to search files, or: mon · r <vault> · aai · svc · ssh · err"
+            : *static_input_text;
+        RECT txt_rc{field_rc.left + 8, field_rc.top, field_rc.right - 8, field_rc.bottom};
+        DrawTextW(mem, shown.c_str(), -1, &txt_rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
 
     // Input separator
-    RECT sep1{0, INPUT_HEIGHT - 1, rc.right, INPUT_HEIGHT};
+    RECT sep1{0, INPUT_HEIGHT - 1, width, INPUT_HEIGHT};
     FillRect(mem, &sep1, g_app.br_border);
 
     // Hint bar
-    RECT hint_bg{0, INPUT_HEIGHT, rc.right, INPUT_HEIGHT + HINT_HEIGHT};
+    RECT hint_bg{0, INPUT_HEIGHT, width, INPUT_HEIGHT + HINT_HEIGHT};
     FillRect(mem, &hint_bg, g_app.br_panel);
-    SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, COL_MUTED);
-    HGDIOBJ old_font = SelectObject(mem, g_app.font_sub);
-    RECT hint_rc{12, INPUT_HEIGHT + 3, rc.right - 12, INPUT_HEIGHT + HINT_HEIGHT - 2};
+    SelectObject(mem, g_app.font_sub);
+    RECT hint_rc{12, INPUT_HEIGHT + 3, width - 12, INPUT_HEIGHT + HINT_HEIGHT - 2};
     DrawTextW(mem, g_app.mode_hint.c_str(), -1, &hint_rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // Result rows
@@ -1445,7 +1453,7 @@ void paint_palette(HWND hwnd) {
         const auto& it = g_app.items[static_cast<size_t>(idx)];
         bool is_sel = (idx == g_app.selected);
 
-        RECT row_rc{0, y, rc.right, y + ROW_HEIGHT};
+        RECT row_rc{0, y, width, y + ROW_HEIGHT};
         FillRect(mem, &row_rc, is_sel ? g_app.br_sel : g_app.br_bg);
         if (is_sel) {
             RECT bar{0, y, 4, y + ROW_HEIGHT};
@@ -1462,13 +1470,13 @@ void paint_palette(HWND hwnd) {
         // Title
         SelectObject(mem, g_app.font_title);
         SetTextColor(mem, COL_INK);
-        RECT title_rc{78, y + 4, rc.right - 14, y + 23};
+        RECT title_rc{78, y + 4, width - 14, y + 23};
         DrawTextW(mem, it.title.c_str(), -1, &title_rc, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // Subtitle
         SelectObject(mem, g_app.font_sub);
         SetTextColor(mem, COL_MUTED);
-        RECT sub_rc{78, y + 22, rc.right - 14, y + 39};
+        RECT sub_rc{78, y + 22, width - 14, y + 39};
         DrawTextW(mem, it.subtitle.c_str(), -1, &sub_rc, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         y += ROW_HEIGHT;
@@ -1476,13 +1484,139 @@ void paint_palette(HWND hwnd) {
 
     // Outer border
     FrameRect(mem, &rc, g_app.br_border);
-
     SelectObject(mem, old_font);
+}
+
+void paint_palette(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    render_palette_dc(mem, rc.right, rc.bottom, nullptr);
+
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+}
+
+void init_gdi_resources() {
+    g_app.font_input  = CreateFontW(-20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.font_title  = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.font_sub    = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_app.font_badge  = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+    g_app.font_detail = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+
+    g_app.br_bg     = CreateSolidBrush(COL_BG);
+    g_app.br_field  = CreateSolidBrush(COL_FIELD);
+    g_app.br_sel    = CreateSolidBrush(COL_SEL);
+    g_app.br_panel  = CreateSolidBrush(COL_PANEL);
+    g_app.br_border = CreateSolidBrush(COL_BORDER);
+    g_app.br_accent = CreateSolidBrush(COL_ACCENT);
+}
+
+void free_gdi_resources() {
+    DeleteObject(g_app.font_input);
+    DeleteObject(g_app.font_title);
+    DeleteObject(g_app.font_sub);
+    DeleteObject(g_app.font_badge);
+    DeleteObject(g_app.font_detail);
+    DeleteObject(g_app.br_bg);
+    DeleteObject(g_app.br_field);
+    DeleteObject(g_app.br_sel);
+    DeleteObject(g_app.br_panel);
+    DeleteObject(g_app.br_border);
+    DeleteObject(g_app.br_accent);
+}
+
+int render_capture_png(const std::wstring& out_path, const std::wstring& query) {
+    SetProcessDPIAware();
+    init_gdi_resources();
+    struct Guard { ~Guard() { free_gdi_resources(); } } gdi_guard;
+
+    ParsedQuery pq = parse_query(query);
+    if (pq.mode == QueryMode::Monitor) {
+        g_app.mode_hint = L"MONITOR DDC/CI (desk-monitor.exe)  |  Enter: Apply  ·  Try 'mon 60' or 'mon samsung 40'";
+        g_app.items = build_monitor_items(pq.arg);
+    } else if (pq.mode == QueryMode::Errors) {
+        g_app.mode_hint = L"ERROR CODES (Win32 / HRESULT / NTSTATUS)  |  Enter / Ctrl+C: Copy full details";
+        g_app.items = lookup_error_items(pq.arg);
+    } else {
+        g_app.mode_hint = L"GODBRAIN PALETTE (0 MB VRAM)  |  Enter: Run  ·  Shift+Enter: Reveal  ·  Ctrl+C: Copy  ·  Esc: Hide";
+        g_app.items = build_home_items();
+    }
+    g_app.selected = 0;
+    g_app.scroll_top = 0;
+
+    int list_rows = std::min(static_cast<int>(g_app.items.size()), MAX_VISIBLE_ROWS);
+    int width = PAL_WIDTH;
+    int height = INPUT_HEIGHT + HINT_HEIGHT + list_rows * ROW_HEIGHT + 10;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height; // top-down BGRA
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(mem);
+        return 1;
+    }
+    HGDIOBJ old_bmp = SelectObject(mem, dib);
+    render_palette_dc(mem, width, height, &query);
+    GdiFlush();
+
+    // Force opaque alpha channel on GDI 32bpp DIB pixels for crisp PNG output.
+    uint32_t* px = static_cast<uint32_t*>(bits);
+    const size_t total_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0; i < total_px; ++i) px[i] |= 0xFF000000u;
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool com_init = SUCCEEDED(hr);
+    int rc = 1;
+    {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateStream(&stream)) &&
+            SUCCEEDED(stream->InitializeFromFilename(out_path.c_str(), GENERIC_WRITE)) &&
+            SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+            SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+            SUCCEEDED(frame->Initialize(nullptr)) &&
+            SUCCEEDED(frame->SetSize(static_cast<UINT>(width), static_cast<UINT>(height)))) {
+            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+            if (SUCCEEDED(frame->SetPixelFormat(&fmt)) &&
+                SUCCEEDED(frame->WritePixels(static_cast<UINT>(height), static_cast<UINT>(width * 4),
+                                             static_cast<UINT>(total_px * 4), static_cast<BYTE*>(bits))) &&
+                SUCCEEDED(frame->Commit()) &&
+                SUCCEEDED(encoder->Commit())) {
+                rc = 0;
+            }
+        }
+    }
+    if (com_init) CoUninitialize();
+    SelectObject(mem, old_bmp);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    return rc;
 }
 
 LRESULT CALLBACK PaletteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1683,6 +1817,8 @@ int run_self_test() {
 
 int wmain(int argc, wchar_t** argv) {
     bool open_on_start = false;
+    std::wstring capture_png;
+    std::wstring capture_query;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--self-test") == 0) {
             try {
@@ -1695,6 +1831,12 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (wcscmp(argv[i], L"--show") == 0) open_on_start = true;
+        if (wcscmp(argv[i], L"--capture-png") == 0 && i + 1 < argc) capture_png = argv[++i];
+        if (wcscmp(argv[i], L"--capture-query") == 0 && i + 1 < argc) capture_query = argv[++i];
+    }
+
+    if (!capture_png.empty()) {
+        return render_capture_png(capture_png, capture_query);
     }
 
     SetProcessDPIAware();
@@ -1710,19 +1852,7 @@ int wmain(int argc, wchar_t** argv) {
 
     g_app.repo_root = get_repo_root();
     g_app.items = build_home_items();
-
-    g_app.font_input  = CreateFontW(-20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_app.font_title  = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_app.font_sub    = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_app.font_badge  = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
-    g_app.font_detail = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
-
-    g_app.br_bg     = CreateSolidBrush(COL_BG);
-    g_app.br_field  = CreateSolidBrush(COL_FIELD);
-    g_app.br_sel    = CreateSolidBrush(COL_SEL);
-    g_app.br_panel  = CreateSolidBrush(COL_PANEL);
-    g_app.br_border = CreateSolidBrush(COL_BORDER);
-    g_app.br_accent = CreateSolidBrush(COL_ACCENT);
+    init_gdi_resources();
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
@@ -1789,16 +1919,6 @@ int wmain(int argc, wchar_t** argv) {
         DispatchMessageW(&msg);
     }
 
-    DeleteObject(g_app.font_input);
-    DeleteObject(g_app.font_title);
-    DeleteObject(g_app.font_sub);
-    DeleteObject(g_app.font_badge);
-    DeleteObject(g_app.font_detail);
-    DeleteObject(g_app.br_bg);
-    DeleteObject(g_app.br_field);
-    DeleteObject(g_app.br_sel);
-    DeleteObject(g_app.br_panel);
-    DeleteObject(g_app.br_border);
-    DeleteObject(g_app.br_accent);
+    free_gdi_resources();
     return 0;
 }

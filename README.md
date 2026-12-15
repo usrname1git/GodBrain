@@ -33,16 +33,24 @@ GodBrain flips the stack: **models are swappable compute; your memory, tools, an
 - One fast native Win32 interface (`scripts\Show-DeskMenu.ps1`) for local AI models, CPU OCR &amp; voice services, **hardware DDC monitor controls (Dell + Samsung)**, saved multi-monitor display layouts with hotkeys, AirPlay, and one-click CS2 gaming pause.
 - *[View Command Center Screenshots &rarr;](https://autom8ed.me/projects/)* &middot; *[Command Center Guide](docs/desk-menu.md)*
 
-### 4. GodBrain Workspace
+### 4. GodBrain Desk Palette (0-VRAM Native Search &amp; Launcher)
+- Native Win32/GDI C++17 launcher (`godbrain_core/cpp_tools/desk_palette.cpp`, **`Alt+Space`**) at **0.0 MB dedicated VRAM** and **~11 MB RAM** — replacing 570 MB VRAM WinUI launchers with zero subscriptions or third-party apps that can change or break overnight.
+- Unifies instant **Voidtools Everything** NTFS file search, **`mon`** Dell/Samsung hardware DDC/CI monitor controls (`desk-monitor.exe`), read-only Win32 SCM **Services**, **`Win32` / `HRESULT` / `NTSTATUS`** error-code lookup, **`~/.ssh/config`** SSH launching, **0-GPU MongoDB vault recall** (`r <query>`), and local AI (`aai`).
+
+### 5. Local Voice Assistant &amp; Cart-Only Browser Bridge (CPU-First)
+- Fully local CPU speech pipeline (**faster-whisper STT** + **Piper TTS** on `:8001` + native C++ WASAPI mic capture `desk-voice.exe`) triggered globally via **`Win+V`** — zero cloud subscriptions, zero vendor lock-in, and fully owned locally.
+- Deterministic CPU intent router (`scripts/voice_assistant.py`, `:8089`) for OS commands and a scoped MV3 Brave bridge (`brave_voice_bridge/`) that searches live `foodora.se` deals, applies modifiers, and stops safely at checkout (hard-blocked from final payment).
+
+### 6. GodBrain Workspace
 - Visual mind-map and 7-shelf browser workspace (`http://127.0.0.1:8083/workspace`) over your local MongoDB vault, with source-bound record inspection and a local assistant.
 
-### 5. Native C++ Kernel &amp; Model-Agnostic Execution
+### 7. Native C++ Kernel &amp; Model-Agnostic Execution
 - Native loopback C++ kernel (`godbrain_core/cpp_kernel/`, `:8083`) and C++ RAG service (`:8084`) — no 40-server MCP sprawl.
 - Unified loopback `/api/exec` boundary supporting `pwsh` and `cmd` at `user`, `admin`, and `ti` (TrustedInstaller) behind bearer auth, in-memory time/run-capped leases (`X minutes` or `Y executions`), 1-shot SHA-256 tickets, and append-only `logs/priv-audit.jsonl`.
 
-### 6. Reclaim11 &amp; Windows Engineering Tools
+### 8. Reclaim11 &amp; Windows Engineering Tools
 - **[Reclaim11](godbrain_core/reclaim11/README.md):** Windows 11 maintenance &amp; debloat kit with separate beginner and power-user modes, preflight checks, and rollback gates.
-- **Voice &amp; OCR:** Local CPU Whisper STT (`:8001`), Piper TTS, EasyOCR, and beta voice commands (`:8089`).
+- **CPU OCR:** Local EasyOCR on `:8001` integrated into Command Center Research and mobile capture workflows.
 
 ---
 

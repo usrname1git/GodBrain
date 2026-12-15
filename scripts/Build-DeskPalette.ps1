@@ -24,7 +24,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     if (-not $vcvars -or -not (Test-Path -LiteralPath $vcvars)) { throw "Visual Studio x64 C++ tools (vcvars64.bat) were not found." }
 }
 
-$compile = "cl /nologo /utf-8 /std:c++17 /EHsc /W4 /WX /O2 /Fe:`"$exe`" /Fo:`"$objects\desk_palette.obj`" `"$source`" /link /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup user32.lib gdi32.lib shell32.lib advapi32.lib winhttp.lib"
+$compile = "cl /nologo /utf-8 /std:c++17 /EHsc /W4 /WX /O2 /Fe:`"$exe`" /Fo:`"$objects\desk_palette.obj`" `"$source`" /link /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup user32.lib gdi32.lib shell32.lib advapi32.lib winhttp.lib ole32.lib windowscodecs.lib"
 if ($vcvars) {
     $installer = Split-Path $vswhere -Parent
     & cmd.exe /d /c "set `"PATH=$installer;%PATH%`" && call `"$vcvars`" >nul && $compile"
