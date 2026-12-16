@@ -13,7 +13,106 @@ import { DEFAULT_SYSTEMS_WORK_DIR, readSystemsState } from './systems-gym.mjs';
 import { writeJson } from './gym-core.mjs';
 
 const labRoot = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(labRoot, '..', '..');
 export const DEFAULT_DATASET_DIR = path.join(labRoot, 'work', 'datasets');
+
+const EXCLUDED_DIRS = new Set([
+  '.git', 'node_modules', 'build', 'target', 'out', 'dist', 'cache', 'work',
+  'LLM', 'archive', 'smart_contracts', 'vendor', 'third_party', '__pycache__', '.venv',
+]);
+
+const EXCLUDED_FILES = new Set([
+  'httplib.h', 'json.hpp', 'stb_image.h', 'stb_image_write.h',
+]);
+
+const SECRET_PATTERNS = [
+  /\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b/,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bhf_[A-Za-z0-9]{16,}\b/,
+  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
+  /mongodb(?:\+srv)?:\/\/[^/\s"']+:[^@\s"']+@/i,
+  /\bBearer\s+[A-Za-z0-9._-]{20,}\b/,
+  /\b100\.(?:6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/,
+];
+
+function containsSensitiveMaterial(text) {
+  return SECRET_PATTERNS.some(rx => rx.test(text));
+}
+
+function trackForExtension(ext) {
+  const e = ext.toLowerCase();
+  if (e === '.cpp' || e === '.hpp' || e === '.h' || e === '.cc' || e === '.c') return 'cpp';
+  if (e === '.rs') return 'rust';
+  if (e === '.ps1' || e === '.psm1') return 'powershell';
+  return null;
+}
+
+function disciplineForTrack(track) {
+  if (track === 'cpp') return 'C++17 /W4 /WX';
+  if (track === 'rust') return 'Rust 2021 -D warnings';
+  if (track === 'powershell') return 'PowerShell 7';
+  return track;
+}
+
+async function collectRepoCodeFiles(rootDir, subDirs, maxFiles = 200) {
+  const results = [];
+  const walk = async (dir) => {
+    if (results.length >= maxFiles) return;
+    let entries;
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (results.length >= maxFiles) break;
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (EXCLUDED_DIRS.has(ent.name)) continue;
+        await walk(full);
+      } else if (ent.isFile()) {
+        if (EXCLUDED_FILES.has(ent.name)) continue;
+        const tr = trackForExtension(path.extname(ent.name));
+        if (!tr) continue;
+        results.push({ full, rel: path.relative(rootDir, full).replaceAll('\\', '/'), track: tr });
+      }
+    }
+  };
+  for (const sub of subDirs) {
+    const start = sub ? path.join(rootDir, sub) : rootDir;
+    await walk(start);
+  }
+  return results;
+}
+
+function summarizeModuleBrief(relPath, track, code) {
+  const lines = code.split(/\r?\n/);
+  const leadingComments = [];
+  for (const l of lines.slice(0, 12)) {
+    const t = l.trim();
+    if (t.startsWith('//') || t.startsWith('#')) {
+      const clean = t.replace(/^(\/\/|#)+\s*/, '').trim();
+      if (clean && !clean.startsWith('pragma') && !clean.startsWith('include')) leadingComments.push(clean);
+    } else if (t) {
+      break;
+    }
+  }
+  const symbols = [];
+  if (track === 'cpp') {
+    for (const m of code.matchAll(/^\s*(?:class|struct|enum\s+class)\s+([A-Za-z_]\w*)/gm)) symbols.push(m[1]);
+    for (const m of code.matchAll(/^\s*(?:inline\s+|static\s+)?[A-Za-z_][\w:<>,\s*&]{1,40}\s+([a-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{/gm)) {
+      if (!['if', 'for', 'while', 'switch', 'catch'].includes(m[1])) symbols.push(m[1]);
+    }
+  } else if (track === 'rust') {
+    for (const m of code.matchAll(/^\s*pub\s+(?:struct|enum|fn|trait)\s+([A-Za-z_]\w*)/gm)) symbols.push(m[1]);
+  } else if (track === 'powershell') {
+    for (const m of code.matchAll(/^\s*function\s+([A-Za-z0-9_-]+)/gm)) symbols.push(m[1]);
+  }
+  const uniqSyms = [...new Set(symbols)].slice(0, 10);
+  const parts = [`Implement the production module \`${relPath}\` (${disciplineForTrack(track)}).`];
+  if (leadingComments.length) parts.push(`Purpose: ${leadingComments.slice(0, 3).join(' ')}`);
+  if (uniqSyms.length) parts.push(`Key types/functions: ${uniqSyms.join(', ')}.`);
+  parts.push('Preserve strict safety, fail-closed error handling, bounded resource cleanup, and zero warnings.');
+  return parts.join('\n');
+}
 
 function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -44,14 +143,17 @@ export async function exportSpecialistDataset({
   track = 'all',
   includeReferences = true,
   includeHeldOut = false,
+  includeRepoModules = true,
+  repoDirs = [repoRoot],
 } = {}) {
   const state = await readSystemsState(systemsWorkDir);
   const sftRecords = [];
   const dpoRecords = [];
   const seenKeys = new Set();
   const byTrack = { powershell: 0, cpp: 0, rust: 0 };
-  const bySource = { verified_lesson: 0, curriculum_reference: 0 };
+  const bySource = { verified_lesson: 0, curriculum_reference: 0, repo_module: 0 };
   let hashMismatches = 0;
+  let skippedSensitive = 0;
 
   const addSft = ({ course, code, source }) => {
     if (track !== 'all' && course.track !== track) return;
@@ -106,6 +208,43 @@ export async function exportSpecialistDataset({
     }
   }
 
+  // 2b. Optionally harvest bounded, secret-scrubbed production C++/Rust/PowerShell modules from local repos
+  if (includeRepoModules && Array.isArray(repoDirs)) {
+    for (const dir of repoDirs) {
+      if (!dir) continue;
+      const absDir = path.resolve(dir);
+      const isGodBrain = absDir.toLowerCase() === repoRoot.toLowerCase();
+      const subDirs = isGodBrain
+        ? ['godbrain_core/cpp_kernel', 'godbrain_core/cpp_memory_store', 'godbrain_core/cpp_tools', 'godbrain_core/polymarket_paper', 'godbrain_core/polygon_searcher', 'godbrain_core/polygon_observer', 'scripts']
+        : [''];
+      const files = await collectRepoCodeFiles(absDir, subDirs, 240);
+      const repoTag = path.basename(absDir).toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+      for (const f of files) {
+        if (track !== 'all' && f.track !== track) continue;
+        let code;
+        try { code = await fs.readFile(f.full, 'utf8'); } catch { continue; }
+        const bytes = Buffer.byteLength(code, 'utf8');
+        if (bytes < 400 || bytes > 18000) continue;
+        if (containsSensitiveMaterial(code)) {
+          skippedSensitive++;
+          continue;
+        }
+        const syntheticCourse = {
+          id: `repo-${repoTag}-${f.rel.replace(/[^A-Za-z0-9]+/g, '-').toLowerCase()}`,
+          track: f.track,
+          discipline: disciplineForTrack(f.track),
+          level: 15,
+          specialist: true,
+          asan: false,
+          title: `Production module ${f.rel}`,
+          fileName: path.basename(f.rel),
+          brief: summarizeModuleBrief(f.rel, f.track, code),
+        };
+        addSft({ course: syntheticCourse, code, source: 'repo_module' });
+      }
+    }
+  }
+
   // 3. Build DPO preference pairs from courses that have both a verified passing record and recorded error/diagnosis
   for (const rec of sftRecords) {
     const courseState = state.courses?.[rec.courseId];
@@ -142,9 +281,11 @@ export async function exportSpecialistDataset({
     trackFilter: track,
     includeReferences,
     includeHeldOut,
+    includeRepoModules,
     sftCount: sftRecords.length,
     dpoCount: dpoRecords.length,
     hashMismatches,
+    skippedSensitive,
     byTrack,
     bySource,
     files: {
@@ -169,21 +310,26 @@ async function main() {
       'work-dir': { type: 'string', default: DEFAULT_SYSTEMS_WORK_DIR },
       'out-dir': { type: 'string', default: DEFAULT_DATASET_DIR },
       'lessons-only': { type: 'boolean', default: false },
+      'no-repo-modules': { type: 'boolean', default: false },
+      'extra-repo': { type: 'string', multiple: true },
       'include-heldout': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
   });
+  const extraRepos = Array.isArray(values['extra-repo']) ? values['extra-repo'].filter(Boolean) : [];
   const manifest = await exportSpecialistDataset({
     systemsWorkDir: values['work-dir'],
     outDir: values['out-dir'],
     track: values.track,
     includeReferences: !values['lessons-only'],
     includeHeldOut: values['include-heldout'],
+    includeRepoModules: !values['lessons-only'] && !values['no-repo-modules'],
+    repoDirs: [repoRoot, ...extraRepos],
   });
   if (values.json) {
     console.log(JSON.stringify(manifest, null, 2));
   } else {
-    console.log(`Exported SFT=${manifest.sftCount} (verified_lesson=${manifest.bySource.verified_lesson}, curriculum_reference=${manifest.bySource.curriculum_reference}), DPO=${manifest.dpoCount}`);
+    console.log(`Exported SFT=${manifest.sftCount} (verified_lesson=${manifest.bySource.verified_lesson}, curriculum_reference=${manifest.bySource.curriculum_reference}, repo_module=${manifest.bySource.repo_module}), DPO=${manifest.dpoCount}`);
     console.log(`By track: ps=${manifest.byTrack.powershell} cpp=${manifest.byTrack.cpp} rust=${manifest.byTrack.rust}`);
     console.log(`SFT:      ${manifest.files.sft.path}`);
     console.log(`Manifest: ${path.join(values['out-dir'], 'manifest.json')}`);

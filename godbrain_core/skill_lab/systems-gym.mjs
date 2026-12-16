@@ -39,7 +39,13 @@ export async function readSystemsState(workDir = DEFAULT_SYSTEMS_WORK_DIR) {
   const state = await readJson(path.join(workDir, 'state.json'), def);
   state.courses ??= {};
   state.lessons ??= [];
-  state.stats ??= { attempts: 0, passed: 0, failed: 0 };
+  const totals = Object.values(state.courses).reduce((acc, rec) => {
+    acc.attempts += rec?.attempts ?? 0;
+    acc.passed += rec?.passed ?? 0;
+    acc.failed += rec?.failed ?? 0;
+    return acc;
+  }, { attempts: 0, passed: 0, failed: 0 });
+  state.stats = totals;
   return state;
 }
 
@@ -82,6 +88,12 @@ export function systemsSummary(state) {
     c.status !== 'blocked' &&
     c.prerequisites.every(p => masteredIds.has(p)),
   );
+  const stats = courses.reduce((acc, c) => {
+    acc.attempts += c.attempts;
+    acc.passed += c.passed;
+    acc.failed += c.failed;
+    return acc;
+  }, { attempts: 0, passed: 0, failed: 0 });
   return {
     programId: SYSTEMS_PROGRAM.id,
     programTitle: SYSTEMS_PROGRAM.title,
@@ -93,7 +105,7 @@ export function systemsSummary(state) {
     blockedCount,
     maxCourseFails: DEFAULT_MAX_COURSE_FAILS,
     programStatus: masteredCount === courses.length ? 'graduated' : (blockedCount > 0 && !hasEligible ? 'needs_review' : 'enrolled'),
-    stats: state?.stats ?? { attempts: 0, passed: 0, failed: 0 },
+    stats,
     lessonCount: (state?.lessons ?? []).length,
     courses,
   };
@@ -131,8 +143,21 @@ export function pickNextCourse(state, trackFilter = 'all', explicitCourseId = nu
   return sorted[0] ?? null;
 }
 
+export function stripThinkingEnvelope(raw) {
+  let text = String(raw ?? '');
+  // Strip Inkling-2 / chat-template special thinking blocks (<|content_thinking|>...<|content_text|>)
+  const afterContentText = text.lastIndexOf('<|content_text|>');
+  if (afterContentText !== -1) {
+    text = text.slice(afterContentText + '<|content_text|>'.length);
+  }
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  text = text.replace(/<\|content_thinking\|>[\s\S]*?(?=<\|content_text\|>|$)/gi, '');
+  text = text.replace(/<\|(?:message_model|message_user|content_text|content_model_end_sampling|end_message|end|eot_id|im_end)\|>/gi, '');
+  return text.trim();
+}
+
 export function extractCodeBlock(raw) {
-  const text = String(raw ?? '').trim();
+  const text = stripThinkingEnvelope(raw);
   const fenced = text.match(/```(?:powershell|ps1|cpp|c\+\+|hpp|rust|rs|text)?\s*\r?\n([\s\S]*?)```/i);
   if (fenced) return fenced[1].trim() + '\n';
   const unclosed = text.match(/^```(?:powershell|ps1|cpp|c\+\+|hpp|rust|rs|text)?\s*\r?\n([\s\S]*)$/i);
@@ -192,14 +217,63 @@ export async function selectEndpoint(explicit) {
   return 'http://127.0.0.1:8888/v1';
 }
 
+export async function discoverModelMeta(endpoint, explicitModel, signal = null) {
+  try {
+    const res = await fetch(`${endpoint}/models`, { signal: combineSignal(signal, 5000), redirect: 'error' });
+    if (res.ok) {
+      const data = await res.json();
+      const rows = Array.isArray(data?.data) ? data.data : [];
+      const row = explicitModel
+        ? (rows.find(m => m?.id === explicitModel) ?? rows[0])
+        : rows[0];
+      if (row && typeof row.id === 'string') {
+        const efforts = Array.isArray(row.supported_reasoning_efforts) ? row.supported_reasoning_efforts : [];
+        return {
+          id: explicitModel || row.id,
+          maxModelLen: Number.isFinite(Number(row.max_model_len)) && Number(row.max_model_len) > 0
+            ? Number(row.max_model_len)
+            : null,
+          supportsReasoningEffort: efforts.length > 0,
+          reasoningEfforts: efforts,
+        };
+      }
+    }
+  } catch (err) {
+    if (!explicitModel) throw err;
+  }
+  if (explicitModel) {
+    return { id: explicitModel, maxModelLen: null, supportsReasoningEffort: false, reasoningEfforts: [] };
+  }
+  throw new Error('No model reported by /v1/models');
+}
+
 export async function discoverModel(endpoint, explicitModel, signal = null) {
   if (explicitModel) return explicitModel;
-  const res = await fetch(`${endpoint}/models`, { signal: combineSignal(signal, 5000), redirect: 'error' });
-  if (!res.ok) throw new Error(`Model discovery failed: HTTP ${res.status}`);
-  const data = await res.json();
-  const id = data?.data?.[0]?.id;
-  if (!id) throw new Error('No model reported by /v1/models');
-  return id;
+  const meta = await discoverModelMeta(endpoint, explicitModel, signal);
+  return meta.id;
+}
+
+export function computeDynamicMaxTokens(modelMeta, requestedMaxTokens = 6144, promptChars = 0) {
+  const base = Number.isFinite(Number(requestedMaxTokens)) && Number(requestedMaxTokens) > 0
+    ? Number(requestedMaxTokens)
+    : 6144;
+  const id = String(modelMeta?.id ?? '');
+  const isThinkingModel = Boolean(modelMeta?.supportsReasoningEffort) ||
+    /\b(?:inkling|qwq|deepseek-r1|r1|reasoning|think)\b/i.test(id);
+  // Reasoning-native models think inside the same max_tokens budget as the code output.
+  // Give them up to 12288 tokens (or 16384 on >=32k contexts); keep non-thinking models compact.
+  let target = base;
+  if (isThinkingModel) {
+    const ctx = Number(modelMeta?.maxModelLen ?? 0);
+    target = ctx >= 32768 ? Math.max(base, 16384) : Math.max(base, 12288);
+  }
+  const maxCtx = Number(modelMeta?.maxModelLen ?? 0);
+  if (maxCtx >= 4096) {
+    const estPromptTokens = Math.ceil(Math.max(0, Number(promptChars) || 0) / 3.2) + 512;
+    const available = Math.max(2048, maxCtx - estPromptTokens);
+    return Math.min(target, available);
+  }
+  return target;
 }
 
 export function selectTrackLessons(lessons, track, limit = 3) {
@@ -285,19 +359,35 @@ export async function requestSystemsTutor({
       temperature: 0.2,
       max_tokens: 768,
       stream: false,
+      reasoning_effort: 'minimal',
       chat_template_kwargs: { enable_thinking: false },
     }),
   });
   if (!res.ok) throw new Error(`Tutor HTTP ${res.status}`);
   const body = await res.json();
-  const content = String(body?.choices?.[0]?.message?.content ?? '')
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .trim();
+  const rawContent = String(body?.choices?.[0]?.message?.content ?? '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  const content = stripThinkingEnvelope(rawContent) || rawContent.trim();
   if (!content) throw new Error('Tutor returned empty diagnosis');
   return content.length > 1600 ? `${content.slice(0, 1597)}...` : content;
 }
 
+export async function isEndpointBusy(endpoint, signal = null) {
+  try {
+    const u = new URL(endpoint);
+    const res = await fetch(`${u.origin}/health`, { signal: combineSignal(signal, 3000), redirect: 'error' });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Boolean(data?.busy);
+  } catch {
+    return false;
+  }
+}
+
 export async function generateCandidate({ endpoint, model, course, feedback, previousCode, tutorAdvice = null, lessons, maxTokens, timeoutSec, temperature, signal = null }) {
+  if (await isEndpointBusy(endpoint, signal)) {
+    throw new Error('Model server is still busy with an active generation; waiting before queueing.');
+  }
   const sameTrackLessons = selectTrackLessons(lessons, course.track, 3);
   const lessonHint = sameTrackLessons.length
     ? `\nVerified passing idioms from your earlier ${course.discipline} lessons:\n` +
@@ -322,6 +412,10 @@ export async function generateCandidate({ endpoint, model, course, feedback, pre
       userParts.push(`Previous attempt failed (${feedback.stage}):\n${feedback.detail}\nWrite a fresh, concise, complete implementation that satisfies every requirement cleanly.`);
     }
   }
+  const userPrompt = userParts.join('\n\n');
+  const modelMeta = await discoverModelMeta(endpoint, model, signal);
+  const effectiveMaxTokens = computeDynamicMaxTokens(modelMeta, maxTokens, system.length + userPrompt.length);
+  const isInkling = /inkling/i.test(String(modelMeta?.id ?? model ?? ''));
   const headers = { 'Content-Type': 'application/json' };
   if (process.env.GODBRAIN_GYM_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GODBRAIN_GYM_TOKEN}`;
@@ -335,11 +429,12 @@ export async function generateCandidate({ endpoint, model, course, feedback, pre
       model,
       messages: [
         { role: 'system', content: system },
-        { role: 'user', content: userParts.join('\n\n') },
+        { role: 'user', content: userPrompt },
       ],
-      temperature: typeof temperature === 'number' ? temperature : (feedback ? 0.35 : 0.2),
-      max_tokens: maxTokens,
+      temperature: typeof temperature === 'number' ? temperature : (isInkling ? 0.6 : (feedback ? 0.35 : 0.2)),
+      max_tokens: effectiveMaxTokens,
       stream: false,
+      reasoning_effort: 'minimal',
       chat_template_kwargs: { enable_thinking: false },
     }),
   });
@@ -351,6 +446,7 @@ export async function generateCandidate({ endpoint, model, course, feedback, pre
   return {
     code: extractCodeBlock(content),
     truncated: choice?.finish_reason === 'length',
+    maxTokensUsed: effectiveMaxTokens,
     completionTokens: Number(body?.usage?.completion_tokens ?? 0) || 0,
   };
 }
@@ -379,7 +475,7 @@ export async function runSystemsRound({
   maxCourseFails = DEFAULT_MAX_COURSE_FAILS,
   tutorEvery = DEFAULT_TUTOR_EVERY,
   maxTokens = 6144,
-  timeoutSec = 180,
+  timeoutSec = 600,
   signal = null,
   shouldStop = async () => null,
   generator = generateCandidate,
@@ -482,6 +578,7 @@ export async function runSystemsRound({
 
     let code;
     let truncated = false;
+    let effectiveLimit = maxTokens;
     let evalRes;
     try {
       const generated = await generator({
@@ -492,6 +589,7 @@ export async function runSystemsRound({
       } else {
         code = generated?.code ?? '';
         truncated = Boolean(generated?.truncated);
+        if (Number.isFinite(Number(generated?.maxTokensUsed))) effectiveLimit = Number(generated.maxTokensUsed);
       }
     } catch (err) {
       if (signal?.aborted) {
@@ -523,7 +621,7 @@ export async function runSystemsRound({
           split: 'generate',
           stage: 'truncated',
           passed: false,
-          detail: `Output hit max_tokens=${maxTokens} before finishing. Write a more concise, compact implementation without redundant helpers or verbose comments.`,
+          detail: `Output hit max_tokens=${effectiveLimit} before finishing. Write a more concise, compact implementation without redundant helpers or verbose comments.`,
         }],
       };
     } else {
@@ -689,7 +787,7 @@ async function main() {
       'max-attempts': { type: 'string', default: '4' },
       'max-course-fails': { type: 'string', default: String(DEFAULT_MAX_COURSE_FAILS) },
       'max-tokens': { type: 'string', default: '6144' },
-      'timeout-seconds': { type: 'string', default: '180' },
+      'timeout-seconds': { type: 'string', default: '600' },
       'interval-seconds': { type: 'string', default: '5' },
       'work-dir': { type: 'string', default: DEFAULT_SYSTEMS_WORK_DIR },
       json: { type: 'boolean', default: false },

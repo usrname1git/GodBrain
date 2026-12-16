@@ -1004,11 +1004,20 @@ std::wstring resolve_es_exe() {
     for (const auto& cand : candidates) {
         if (is_file(cand)) return cand;
     }
-    wchar_t found[MAX_PATH * 2]{};
-    DWORD n = SearchPathW(nullptr, L"es.exe", nullptr, static_cast<DWORD>(std::size(found)), found, nullptr);
-    if (n > 0 && n < std::size(found)) {
-        std::wstring path(found, n);
-        if (is_file(path)) return path;
+    // Query PATH explicitly so SearchPathW never checks CWD before PATH.
+    DWORD pathLen = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (pathLen > 0) {
+        std::wstring pathEnv(pathLen, L'\0');
+        DWORD got = GetEnvironmentVariableW(L"PATH", pathEnv.data(), pathLen);
+        if (got > 0 && got < pathLen) {
+            pathEnv.resize(got);
+            wchar_t found[MAX_PATH * 2]{};
+            DWORD n = SearchPathW(pathEnv.c_str(), L"es.exe", nullptr, static_cast<DWORD>(std::size(found)), found, nullptr);
+            if (n > 0 && n < std::size(found)) {
+                std::wstring path(found, n);
+                if (is_file(path)) return path;
+            }
+        }
     }
     return {};
 }

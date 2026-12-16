@@ -225,7 +225,8 @@ export function parseMarketQuery(rawInput, profile = DEFAULT_MARKET_PROFILE) {
     };
   }
   const cleaned = input
-    .replace(/\b(find|get|show|me|some|any|good|best|cheap|deal|deals|please|buy|order|on|foodora|market|want|need|3\.5%)\b/gi, ' ')
+    .replace(/(?:^|\s)\(?3\.5\s*%\)?(?=\s|$)/gi, ' ')
+    .replace(/\b(find|get|show|me|some|any|good|best|cheap|deal|deals|please|buy|order|on|foodora|market|want|need)\b/gi, ' ')
     .replace(/[^\p{L}\p{N}\s.&-]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -266,14 +267,14 @@ export function rankMarketProducts(products, queryTerms = [], limit = 8, options
     })
     .map((p) => {
       const hay = normalizePercentCommas(`${p.name} ${p.deal || ''} ${p.raw || ''}`);
+      const dealSrc = String(p.deal || '');
       let score = 0;
-      if (p.deal && hasDealSignal(p.deal)) score += 50;
-      else if (hasDealSignal(hay)) score += 35;
+      if (dealSrc && hasDealSignal(dealSrc)) score += 50;
 
-      const pct = String(p.deal || p.raw || '').match(DISCOUNT_PCT_REGEX);
+      const pct = dealSrc.match(DISCOUNT_PCT_REGEX);
       const pctNum = pct ? parseInt(pct[1] || pct[2], 10) : 0;
       if (pctNum) score += Math.min(35, pctNum);
-      if (/köp\s*2|mixa\s*2|2\s*för\s*1/i.test(hay)) score += 26;
+      if (/köp\s*2|mixa\s*2|2\s*för\s*1/i.test(dealSrc)) score += 26;
 
       if (terms.some((t) => hay.includes(t))) score += 32;
       if (tasteLikes.some((t) => hay.includes(t))) score += discoverMode ? 36 : 14;

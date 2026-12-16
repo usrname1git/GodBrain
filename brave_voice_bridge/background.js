@@ -427,7 +427,7 @@ async function runFoodoraMarketSearch(payload) {
   }).map((item) => ({
     ...item,
     isMarket: true,
-    slab: extractDiscountSlab(item.deal, item.raw, item.price),
+    slab: extractDiscountSlab(item.deal, '', item.price),
   }));
 
   return {
@@ -452,8 +452,8 @@ async function addMarketProductToCart(productName, quantity = 1) {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
       const FORBIDDEN_PAY = /\b(betala|slutför|fortsätt\s+till\s+kassan|till\s+kassan|verifiera\s+din\s+ålder|place\s+order|swish|klarna|bankid)\b/i;
-      const REMOVE_BTN = /\b(ta\s+bort|radera|minska|minus|delete|remove|decrease|trash)\b|^[−-]$/i;
-      const ADD_BTN = /\b(lägg\s+till|öka|add|increase|plus)\b|^\+$/i;
+      const REMOVE_BTN = /(?:^|[^\p{L}\p{N}])(ta\s+bort|radera|minska|minus|delete|remove|decrease|trash)(?=$|[^\p{L}\p{N}])|^[−-]$/iu;
+      const ADD_BTN = /(?:^|[^\p{L}\p{N}])(lägg\s+till|öka|add|increase|plus)(?=$|[^\p{L}\p{N}])|^\+$/iu;
       const CART_SIDEBAR_RE = /din varukorg|delsumma|fortsätt till kassan|din beställning från/i;
       const needle = norm(targetName);
       if (!needle) return { ok: false, error: 'Missing product name' };
@@ -466,12 +466,16 @@ async function addMarketProductToCart(productName, quantity = 1) {
       };
 
       const findCardAddButton = () => {
-        const cards = Array.from(document.querySelectorAll(
+        const candidates = Array.from(document.querySelectorAll(
           '[data-testid*="product-card"], [class*="product-card"], [class*="groceries-product"], article, li'
-        ));
-        for (const card of cards) {
+        )).filter((card) => {
+          if (card.closest('[class*="cart"], [data-testid*="cart"], aside')) return false;
           const raw = norm(card.innerText || '');
-          if (!raw.includes(needle) || CART_SIDEBAR_RE.test(raw)) continue;
+          return raw.length >= 4 && raw.length <= 350 && raw.includes(needle) && !CART_SIDEBAR_RE.test(raw);
+        });
+        // Pick the tightest/innermost matching card so an outer section <li>/<article> can never hijack clicks.
+        candidates.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+        for (const card of candidates) {
           const btns = Array.from(card.querySelectorAll('button')).filter((b) => {
             if (b.disabled) return false;
             const t = norm(b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '');
@@ -479,7 +483,7 @@ async function addMarketProductToCart(productName, quantity = 1) {
             return t === '+' || ADD_BTN.test(t) || Boolean(b.querySelector('svg'));
           });
           if (!btns.length) continue;
-          // Prefer explicit "+" / "Lägg till" label; otherwise pick the rightmost button in the [trash | N | +] stepper.
+          // Prefer explicit "+" / "Lägg till" / "Öka" label; otherwise pick the rightmost button in the [trash | N | +] stepper.
           const explicit = btns.find((b) => {
             const t = norm(b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '');
             return t === '+' || ADD_BTN.test(t);

@@ -177,6 +177,25 @@ test('parseMarketCardText does not swallow 3,5% / 3.5% beer titles as discount b
   const cream = parseMarketCardText('21,99 kr\nArla Matlagningsgrädde 15% 5dl');
   assert.equal(cream?.name, 'Arla Matlagningsgrädde 15% 5dl');
   assert.equal(cream?.deal, '');
+  assert.deepEqual(extractDiscountSlab(cream.deal, '', cream.price), { main: '21,99', sub: 'KR', hot: false });
+
+  // Generic beer queries with explicit 3.5% / 3,5% still trigger dual öl+lager search
+  for (const raw of ['öl 3.5%', 'öl 3,5%', 'beer 3.5%', 'folköl (3.5%)']) {
+    const pq = parseMarketQuery(raw, DEFAULT_MARKET_PROFILE);
+    assert.deepEqual(pq.searchTerms, ['öl', 'lager'], `Expected dual pass for: ${raw}`);
+  }
+
+  // Non-discount dairy fat % must not outrank genuinely discounted Market items
+  const dairyRanked = rankMarketProducts(
+    [
+      { name: 'Vispgrädde 40% 5dl', price: '29,99 kr', deal: '', raw: '29,99 kr\nVispgrädde 40% 5dl' },
+      { name: 'Doritos Nacho Cheese 170g', price: '26,99 kr', deal: '-10%', raw: '-10%\n26,99 kr\nDoritos Nacho Cheese 170g' },
+    ],
+    [],
+    5,
+    { discoverMode: true }
+  );
+  assert.equal(dairyRanked[0].name, 'Doritos Nacho Cheese 170g');
 });
 
 test('checkout entry safety allows cart review / age verification and strictly blocks payment buttons', () => {
