@@ -30,6 +30,34 @@
   color: var(--ink);
   background: var(--bg);
 }
+body[data-theme="classified"] {
+  --bg: #0e1012;
+  --ink: #f1f3f5;
+  --muted: #9ca3af;
+  --line: #d4962330;
+  --panel: #14171beb;
+  --panel-solid: #171b20;
+  --accent: #b91c1c;
+  --accent-hover: #991b1b;
+  --accent-ink: #ffffff;
+  --accent-soft: #d4962324;
+  --edge: #d4962388;
+  --node-fill: #181c22;
+  --node-hover: #21262e;
+  --node-sel: #242119;
+  --node-stroke: #d4962366;
+  --node-sel-stroke: #f2be54;
+  --root-fill: #1e2126;
+  --root-stroke: #d49623aa;
+  --backdrop-grad: linear-gradient(160deg, #0b0d0ff0 0%, #121519e0 60%, #1a160dcc 100%);
+  --sre: #f2be54;
+  --research: #f87171;
+  --evaluations: #d8b4fe;
+  --discussion: #fbbf24;
+  --sources: #9ca3af;
+  --personal: #f472b6;
+  --environment: #4ade80;
+}
 body[data-theme="tidal"] {
   --bg: #111c22;
   --ink: #edf0ec;

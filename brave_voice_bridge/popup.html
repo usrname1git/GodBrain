@@ -2,86 +2,462 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>GodBrain Voice Bridge</title>
+  <title>FOOD GOD — Operation No Salad</title>
   <style>
+    :root {
+      --bg: #0e1012;
+      --surface: #14171b;
+      --surface2: #1a1e24;
+      --line: #282d35;
+      --ink: #f1f3f5;
+      --muted: #9aa3af;
+      --amber: #d49623;
+      --amber-bright: #f2be54;
+      --amber-bg: #c98a1e;
+      --amber-ink: #111214;
+      --cta: #991b1b;
+      --cta-hover: #b91c1c;
+      --ok: #4ade80;
+      --err: #f87171;
+    }
+    body[data-theme="old-glory"] {
+      --bg: #08101e;
+      --surface: #0d182b;
+      --surface2: #111f38;
+      --line: #3c65a64d;
+      --ink: #f4f6f8;
+      --muted: #9eb1cb;
+      --amber: #60a5fa;
+      --amber-bright: #93c5fd;
+      --amber-bg: #bf0a30;
+      --amber-ink: #ffffff;
+      --cta: #bf0a30;
+      --cta-hover: #dc1c43;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
-      width: 320px;
+      width: 380px;
       margin: 0;
-      padding: 14px;
-      background: #0a111c;
-      color: #f4f6f8;
-      font-family: "Segoe UI", system-ui, sans-serif;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
       font-size: 13px;
+      border-top: 2px solid var(--amber);
     }
-    h1 {
-      margin: 0 0 8px 0;
-      font-size: 15px;
-      font-weight: 600;
-    }
-    .muted { color: #8fa4c4; font-size: 12px; }
-    .card {
-      background: #122033;
-      border: 1px solid #1e3350;
-      border-radius: 6px;
-      padding: 10px;
+    .wrap { padding: 12px 14px 10px; }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
       margin-bottom: 10px;
     }
-    .row { display: flex; justify-content: space-between; margin-bottom: 4px; gap: 8px; }
-    .ok { color: #5ce1a6; font-weight: 600; }
-    .err { color: #ff6b81; font-weight: 600; }
-    input {
-      width: 100%;
-      box-sizing: border-box;
-      background: #070d16;
-      color: #f4f6f8;
-      border: 1px solid #263e60;
-      border-radius: 4px;
-      padding: 6px 8px;
-      margin: 6px 0 8px 0;
-      font-family: Consolas, monospace;
-      font-size: 12px;
+    .head-left { display: flex; align-items: center; gap: 8px; }
+    h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
     }
-    .actions { display: flex; gap: 8px; }
-    button {
-      flex: 1;
-      border: 0;
+    .head-right { display: flex; align-items: center; gap: 6px; }
+    .op-badge {
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      padding: 3px 7px;
+      border-radius: 3px;
+      border: 1px solid var(--amber);
+      color: var(--amber-bright);
+      background: rgba(212, 150, 35, 0.1);
+      white-space: nowrap;
+    }
+    .theme-btn {
+      flex: 0 0 auto;
+      padding: 3px 7px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      border-radius: 3px;
+      background: var(--surface2);
+      border: 1px solid var(--line);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--amber); color: var(--ink); }
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      margin-bottom: 8px;
+      background: #090b0d;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+    }
+    body[data-theme="old-glory"] .mode-switch { background: #060d19; }
+    .mode-tab {
+      padding: 5px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid transparent;
+      border-radius: 3px;
+      background: transparent;
+      color: var(--muted);
+    }
+    .mode-tab.active {
+      background: var(--surface2);
+      border-color: var(--amber);
+      color: var(--amber-bright);
+    }
+    .search-row { display: flex; gap: 6px; margin-bottom: 8px; }
+    input, textarea {
+      width: 100%;
+      background: #090b0d;
+      color: var(--ink);
+      border: 1px solid var(--line);
       border-radius: 4px;
-      padding: 7px 10px;
+      padding: 8px 10px;
+      font: inherit;
+      font-size: 12.5px;
+    }
+    body[data-theme="old-glory"] input,
+    body[data-theme="old-glory"] textarea { background: #060d19; }
+    input:focus, textarea:focus { outline: none; border-color: var(--amber); }
+    input.mono, textarea.mono { font-family: Consolas, monospace; font-size: 11.5px; }
+    textarea { resize: vertical; min-height: 46px; margin: 4px 0 8px; }
+    .search-row button {
+      flex: 0 0 auto;
+      min-width: 78px;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+    .chip {
+      flex: 0 0 auto;
+      padding: 5px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--amber); color: var(--ink); }
+    .chip.hot {
+      border-color: var(--amber);
+      color: var(--amber-bright);
+      background: rgba(212, 150, 35, 0.12);
+    }
+    button {
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 6px 10px;
       cursor: pointer;
       font-weight: 600;
-      color: #f4f6f8;
-      background: #1c314e;
+      color: var(--ink);
+      background: var(--surface2);
     }
-    button.primary { background: #bf0a30; }
-    pre {
-      margin: 8px 0 0 0;
-      padding: 8px;
-      background: #070d16;
+    button:hover { border-color: var(--amber); }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    button.primary { background: var(--cta); border-color: var(--cta-hover); color: #ffffff; }
+    button.primary:hover { background: var(--cta-hover); }
+    .section-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 0 5px;
+      border-top: 1px solid var(--line);
+      font-family: Consolas, monospace;
+      font-size: 10.5px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .section-bar strong { color: var(--amber-bright); font-weight: 700; }
+    .results {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 268px;
+      overflow-y: auto;
+      margin-bottom: 10px;
+    }
+    .deal-card {
+      display: grid;
+      grid-template-columns: 64px minmax(0, 1fr);
+      flex: 0 0 auto;
+      width: 100%;
+      padding: 0;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--line);
       border-radius: 4px;
-      max-height: 150px;
-      overflow: auto;
-      white-space: pre-wrap;
-      font-size: 11px;
-      color: #c9d6ea;
+      overflow: hidden;
+      cursor: pointer;
     }
+    .deal-card:hover { border-color: var(--amber); background: var(--surface2); }
+    .deal-slab {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: 7px 4px;
+      background: var(--surface2);
+      border-right: 1px solid var(--line);
+      color: var(--amber-bright);
+      text-align: center;
+    }
+    .deal-slab.hot {
+      background: var(--amber-bg);
+      color: var(--amber-ink);
+      border-right-color: transparent;
+    }
+    .deal-slab-main { font-size: 15px; font-weight: 800; line-height: 1.05; letter-spacing: -0.02em; }
+    .deal-slab-sub { font-size: 9px; font-weight: 800; letter-spacing: 0.06em; margin-top: 2px; opacity: 0.9; }
+    .deal-body { padding: 7px 10px; min-width: 0; }
+    .deal-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+    .deal-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .deal-fee { font-size: 11px; color: var(--amber-bright); font-weight: 600; white-space: nowrap; }
+    .deal-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .deal-stars { color: var(--amber-bright); }
+    .deal-card.market-card { cursor: default; }
+    .deal-card.market-card:hover { background: var(--surface); }
+    .market-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .qty-stepper {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: #090b0d;
+      overflow: hidden;
+    }
+    body[data-theme="old-glory"] .qty-stepper { background: #060d19; }
+    .qty-btn {
+      padding: 2px 8px;
+      font-size: 12px;
+      font-weight: 800;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: var(--ink);
+    }
+    .qty-btn:hover { background: var(--surface2); color: var(--amber-bright); }
+    .qty-val {
+      min-width: 22px;
+      text-align: center;
+      font-family: Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--amber-bright);
+    }
+    .add-cart-btn {
+      padding: 3px 10px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      background: var(--surface2);
+      border-color: var(--amber);
+      color: var(--amber-bright);
+    }
+    .add-cart-btn:hover { background: var(--amber-bg); color: var(--amber-ink); }
+    .added-pill {
+      font-family: Consolas, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--ok);
+      margin-left: auto;
+      white-space: nowrap;
+    }
+    .cart-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      margin-bottom: 10px;
+      background: var(--surface);
+      border: 1px solid var(--amber);
+      border-radius: 4px;
+    }
+    .cart-bar-info { min-width: 0; }
+    .cart-bar-total {
+      font-family: Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--amber-bright);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cart-bar-hint {
+      font-size: 10.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .checkout-btn {
+      flex: 0 0 auto;
+      padding: 6px 10px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    .status-strip {
+      border-top: 1px solid var(--line);
+      padding-top: 7px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .muted { color: var(--muted); font-size: 11.5px; }
+    .ok { color: var(--ok); font-weight: 600; }
+    .err { color: var(--err); font-weight: 600; }
+    .drawer {
+      margin-top: 8px;
+      padding-top: 7px;
+      border-top: 1px solid var(--line);
+    }
+    details summary {
+      cursor: pointer;
+      font-size: 11.5px;
+      color: var(--muted);
+      user-select: none;
+    }
+    details[open] summary { margin-bottom: 6px; color: var(--ink); }
+    .actions { display: flex; gap: 6px; margin-top: 6px; }
+    .actions button { flex: 1; font-size: 11.5px; }
+    .opsec-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 14px;
+      border-top: 1px solid var(--line);
+      background: #090b0d;
+      font-family: Consolas, monospace;
+      font-size: 10px;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    body[data-theme="old-glory"] .opsec-foot { background: #050a14; }
+    .opsec-foot strong { color: var(--amber-bright); font-weight: 700; }
   </style>
 </head>
-<body>
-  <h1>GodBrain Voice Bridge</h1>
-  <div class="card">
-    <div class="row"><span class="muted">Bridge (:8089)</span><span id="bridge-state" class="err">Checking...</span></div>
-    <div class="row"><span class="muted">Foodora tab</span><span id="tab-state" class="muted">None</span></div>
-    <div class="muted" id="detail-line">Cart-only mode: never clicks final Pay.</div>
-  </div>
-  <div class="card">
-    <label class="muted" for="token-input">Bridge Token (from Command Center → Voice → Copy Token)</label>
-    <input id="token-input" type="password" placeholder="Paste logs/voice-bridge-token.txt">
-    <div class="actions">
-      <button id="save-btn" class="primary">Save &amp; Connect</button>
-      <button id="test-btn">Test Foodora</button>
+<body data-theme="classified">
+  <div class="wrap">
+    <div class="head">
+      <div class="head-left">
+        <h1>FOOD GOD</h1>
+      </div>
+      <div class="head-right">
+        <span class="op-badge">NO SALAD · CART-ONLY</span>
+        <button id="theme-btn" type="button" class="theme-btn" title="Toggle Classified / Old Glory theme">DARPA</button>
+      </div>
     </div>
-    <pre id="test-out" hidden></pre>
+
+    <div class="mode-switch" role="tablist" aria-label="Foodora mode">
+      <button type="button" id="mode-restaurants" class="mode-tab active" role="tab" aria-selected="true">Restaurants</button>
+      <button type="button" id="mode-market" class="mode-tab" role="tab" aria-selected="false">Foodora Market</button>
+    </div>
+
+    <form id="search-form" class="search-row">
+      <input id="query-input" type="text" placeholder="burgers, thai, or not sure, any good deals?" autocomplete="off">
+      <button id="find-btn" type="submit" class="primary">Find</button>
+    </form>
+
+    <div id="chips-restaurants" class="chips" role="group" aria-label="Quick restaurant searches">
+      <button type="button" class="chip hot" data-query="not sure, is there any good deals?">Best Deals</button>
+      <button type="button" class="chip" data-query="burgers">Burgers</button>
+      <button type="button" class="chip" data-query="pizza">Pizza</button>
+      <button type="button" class="chip" data-query="tacos">Tacos</button>
+      <button type="button" class="chip" data-query="pad thai">Thai</button>
+    </div>
+    <div id="chips-market" class="chips" role="group" aria-label="Quick market searches" hidden>
+      <button type="button" class="chip hot" data-query="not sure, any good deals?">Market Deals</button>
+      <button type="button" class="chip" data-query="öl">Öl (3.5%)</button>
+      <button type="button" class="chip" data-query="felix paj">Felix Paj</button>
+      <button type="button" class="chip" data-query="doritos">Doritos</button>
+      <button type="button" class="chip" data-query="nässpray">Nässpray</button>
+    </div>
+
+    <div class="section-bar">
+      <span id="results-label">OPERATION NO SALAD · READY</span>
+      <strong id="results-mode">TOP DEALS</strong>
+    </div>
+    <div id="results" class="results"></div>
+
+    <div id="market-cart-bar" class="cart-bar" hidden>
+      <div class="cart-bar-info">
+        <div id="cart-total-text" class="cart-bar-total">CART · READY (KEEP ADDING)</div>
+        <div id="cart-hint-text" class="cart-bar-hint">Popup stays open until you click Done</div>
+      </div>
+      <button id="checkout-btn" type="button" class="primary checkout-btn">Done / Checkout →</button>
+    </div>
+
+    <div class="status-strip">
+      <div class="row"><span class="muted">Voice Bridge (:8089)</span><span id="bridge-state" class="err">Checking...</span></div>
+      <div class="row"><span class="muted">Foodora Tab</span><span id="tab-state" class="muted">None</span></div>
+    </div>
+
+    <div class="drawer">
+      <details id="taste-details">
+        <summary>Local Taste Profile (chrome.storage.local)</summary>
+        <label class="muted" for="likes-input">Favorites / boost (comma-separated)</label>
+        <textarea id="likes-input" class="mono"></textarea>
+        <label class="muted" for="excludes-input">Hard excludes / NEVER pitch (comma-separated)</label>
+        <textarea id="excludes-input" class="mono"></textarea>
+        <div class="actions">
+          <button id="save-taste-btn" type="button" class="primary">Save Taste DB</button>
+          <button id="reset-taste-btn" type="button">Reset</button>
+        </div>
+      </details>
+    </div>
+
+    <div class="drawer">
+      <details id="token-details">
+        <summary>Voice Bridge Token (:8089)</summary>
+        <label class="muted" for="token-input">Bridge Token (Command Center → Voice → Copy Token)</label>
+        <input id="token-input" class="mono" type="password" placeholder="Paste logs/voice-bridge-token.txt" style="margin-top:4px">
+        <div class="actions">
+          <button id="save-btn" type="button" class="primary">Save &amp; Connect</button>
+        </div>
+      </details>
+    </div>
   </div>
+
+  <footer class="opsec-foot">
+    <span id="foot-ver">v1.4.2 · CLASSIFIED · DARPA-TMP-17A</span>
+    <strong>OPSEC ENFORCED</strong>
+  </footer>
+
   <script src="popup.js"></script>
 </body>
 </html>

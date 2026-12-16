@@ -1,8 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_MARKET_PROFILE,
+  DEFAULT_TASTE_PROFILE,
+  clampQuantity,
+  extractDiscountSlab,
   isForbiddenPaymentText,
+  isSafeCheckoutEntryText,
+  parseFoodQuery,
+  parseMarketCardText,
+  parseMarketQuery,
   rankFoodoraDeals,
+  rankMarketProducts,
   matchModifierLabel,
 } from './foodora_matcher.mjs';
 
@@ -48,4 +57,137 @@ test('matchModifierLabel maps English remove/add specs onto Swedish Foodora opti
   assert.equal(matchModifierLabel('Extra saltgurka +10 kr', removePickles), false);
   assert.equal(matchModifierLabel('Extra köttpuck +35 kr', addPatty), true);
   assert.equal(matchModifierLabel('Utan köttpuck', addPatty), false);
+});
+
+test('parseFoodQuery routes cravings to search and open-ended deal asks to discover mode with salad exclusion', () => {
+  const q1 = parseFoodQuery('not sure, is there any good deals?');
+  assert.equal(q1.mode, 'discover');
+  assert.ok(q1.excludes.includes('sallad'));
+  assert.ok(q1.excludes.includes('salad'));
+
+  const q2 = parseFoodQuery('burgers');
+  assert.equal(q2.mode, 'search');
+  assert.ok(q2.terms.includes('burgare'));
+
+  const q3 = parseFoodQuery('pad thai');
+  assert.equal(q3.mode, 'search');
+  assert.ok(q3.terms.includes('thai'));
+
+  const q4 = parseFoodQuery('taco');
+  assert.equal(q4.mode, 'search');
+  assert.ok(q4.terms.includes('mexikansk'));
+});
+
+test('rankFoodoraDeals hard-excludes salads/greens and boosts favorite cuisines in discover mode', () => {
+  const ranked = rankFoodoraDeals(
+    [
+      { name: 'Green Salad Bar', deal: '40% rabatt', rating: '4.9', tags: 'Sallad Greens', url: 'https://www.foodora.se/restaurant/s1' },
+      { name: 'Poke Bowl House', deal: '30% rabatt', rating: '4.8', tags: 'Poké Healthy bowl', url: 'https://www.foodora.se/restaurant/s2' },
+      { name: 'Thai Corner', deal: '20% rabatt', rating: '4.5', tags: 'Pad Thai Asiatisk', url: 'https://www.foodora.se/restaurant/t1' },
+      { name: 'Taco Bar', deal: '2 för 1', rating: '4.4', tags: 'Tacos Nachos Mexikansk', url: 'https://www.foodora.se/restaurant/m1' },
+      { name: 'Generic Café', deal: '10% rabatt', rating: '4.2', tags: 'Fika', url: 'https://www.foodora.se/restaurant/c1' },
+    ],
+    [],
+    5,
+    { excludes: DEFAULT_TASTE_PROFILE.excludes, tasteLikes: DEFAULT_TASTE_PROFILE.likes, discoverMode: true }
+  );
+  assert.equal(ranked.some((r) => /salad|poke/i.test(r.name)), false, 'Salads and poke bowls must be hard-excluded');
+  assert.equal(ranked.length, 3);
+  assert.ok(['Thai Corner', 'Taco Bar'].includes(ranked[0].name));
+  assert.ok(['Thai Corner', 'Taco Bar'].includes(ranked[1].name));
+});
+
+test('extractDiscountSlab builds left-edge discount slabs cleanly for percentages, 2-for-1, and free delivery', () => {
+  assert.deepEqual(extractDiscountSlab('41% rabatt', ''), { main: '-41%', sub: 'TODAY', hot: true });
+  assert.deepEqual(extractDiscountSlab('Köp 2, få 20% rabatt', ''), { main: '-20%', sub: 'BUY 2', hot: true });
+  assert.deepEqual(extractDiscountSlab('2 för 1', ''), { main: '2x1', sub: 'DEAL', hot: true });
+  assert.deepEqual(extractDiscountSlab('Fri leverans', ''), { main: '0 kr', sub: 'DELIVERY', hot: false });
+  assert.deepEqual(extractDiscountSlab('', '', '63,99 kr'), { main: '63,99', sub: 'KR', hot: false });
+});
+
+test('Presentkort and out-of-town /city/ links are hard-blocked', () => {
+  const ranked = rankFoodoraDeals(
+    [
+      { name: 'Presentkort', deal: '50% rabatt', url: 'https://www.foodora.se/restaurant/gift' },
+      { name: 'Stockholm Sushi', deal: '40% rabatt', url: 'https://www.foodora.se/city/stockholm' },
+      { name: 'Tugg Burgers', deal: '25% rabatt', rating: '4.3', tags: 'Burgare', url: 'https://www.foodora.se/restaurant/uppsala-tugg' },
+    ],
+    [],
+    5,
+    { excludes: DEFAULT_TASTE_PROFILE.excludes, tasteLikes: DEFAULT_TASTE_PROFILE.likes, discoverMode: true }
+  );
+  assert.equal(ranked.length, 1);
+  assert.equal(ranked[0].name, 'Tugg Burgers');
+});
+
+test('Foodora Market beer rule allows both 3.5% and 3,5% while stripping Lättöl, Af, 2.8%, 2,8%, 0,5%, 3,2%, and alkoholfri', () => {
+  const q = parseMarketQuery('öl', DEFAULT_MARKET_PROFILE);
+  assert.equal(q.beerOnly35, true);
+  assert.deepEqual(q.searchTerms, ['öl', 'lager']);
+  assert.ok(q.terms.includes('lager'));
+  const ranked = rankMarketProducts(
+    [
+      { name: 'Heineken Öl 3,5% 6x50cl', price: '80,99 kr', deal: '', raw: 'Heineken Öl 3,5% 6x50cl 80,99 kr' },
+      { name: 'Heineken Öl 3,5% 6x33cl', price: '66,99 kr', deal: '', raw: 'Heineken Öl 3,5% 6x33cl 66,99 kr' },
+      { name: 'Norrlands Guld Ljus 3.5% Eko 33cl', price: '17,99 kr', deal: '20% rabatt', raw: 'Norrlands Guld Ljus 3.5% Eko 33cl 20% rabatt' },
+      { name: 'Pripps Blå Lager 3.5% 50cl 6-p', price: '77,99 kr', deal: '', raw: 'Pripps Blå Lager 3.5% 50cl 6-p 77,99 kr' },
+      { name: 'Falcon Lager 3.5% 50cl 6-p', price: '78,99 kr', deal: '', raw: 'Falcon Lager 3.5% 50cl 6-p 78,99 kr' },
+      { name: 'Norrlands Guld Lager Ljus Af 33cl', price: '13,99 kr', deal: '', raw: 'Norrlands Guld Lager Ljus Af 33cl 13,99 kr' },
+      { name: 'Falcon Bayerskt 2,8% 50cl', price: '39,99 kr', deal: '30% rabatt', raw: 'Falcon Bayerskt 2,8% 50cl 30% rabatt' },
+      { name: 'Pripps Blå Lättöl Lager 50cl', price: '39,99 kr', deal: '35% rabatt', raw: 'Pripps Blå Lättöl Lager 50cl' },
+      { name: 'Corona Extra Öl 3,2% 35,5cl', price: '23,99 kr', deal: '', raw: 'Corona Extra Öl 3,2%' },
+      { name: 'Carlsberg Alkoholfri 0,5% 33cl', price: '15,99 kr', deal: '40% rabatt', raw: 'Carlsberg Alkoholfri 0,5%' },
+      { name: 'Tuborg 2.8% 6-pack', price: '49,99 kr', deal: '25% rabatt', raw: 'Tuborg 2.8% 6-pack' },
+      { name: 'Ridderheims Ölkorv Caramba 50g', price: '12,49 kr', deal: '', raw: 'Ridderheims Ölkorv Caramba 50g 12,49 kr' },
+      { name: 'Prime Patrol Ölkorv Chili 3-p', price: '34,99 kr', deal: '', raw: 'Prime Patrol Ölkorv Chili 3-p' },
+      { name: 'Schweppes Lemon 1.5l', price: '29,49 kr', deal: '20% rabatt', raw: 'Schweppes Lemon 1.5l Köp 2 få 20% rabatt' },
+      { name: 'Herrljunga Cider Smultron 1l', price: '21,49 kr', deal: '20% rabatt', raw: 'Herrljunga Cider Smultron 1l 20% rabatt' },
+    ],
+    q.terms,
+    15,
+    { excludes: q.excludes, tasteLikes: q.likes, beerOnly35: q.beerOnly35 }
+  );
+  const names = ranked.map((r) => r.name);
+  assert.equal(names[0], 'Norrlands Guld Ljus 3.5% Eko 33cl');
+  for (const expected of [
+    'Heineken Öl 3,5% 6x50cl',
+    'Heineken Öl 3,5% 6x33cl',
+    'Pripps Blå Lager 3.5% 50cl 6-p',
+    'Falcon Lager 3.5% 50cl 6-p',
+  ]) {
+    assert.ok(names.includes(expected), `Expected 3.5% beer in results: ${expected}`);
+  }
+  assert.equal(names.length, 5);
+});
+
+test('parseMarketCardText does not swallow 3,5% / 3.5% beer titles as discount badges', () => {
+  const heineken = parseMarketCardText('80,99 kr\n+ pant 6,00 kr\nHeineken Öl 3,5% 6x50cl\n18 årsgräns');
+  assert.equal(heineken?.name, 'Heineken Öl 3,5% 6x50cl');
+  assert.equal(heineken?.deal, '');
+  assert.equal(heineken?.price, '80,99 kr');
+
+  const pripps = parseMarketCardText('77,99 kr\nPripps Blå Lager 3.5% 50cl 6-p');
+  assert.equal(pripps?.name, 'Pripps Blå Lager 3.5% 50cl 6-p');
+  assert.equal(pripps?.deal, '');
+
+  const falconSale = parseMarketCardText('-20%\n63,99 kr\nFalcon Lager 3.5% 50cl 6-p');
+  assert.equal(falconSale?.name, 'Falcon Lager 3.5% 50cl 6-p');
+  assert.equal(falconSale?.deal, '-20%');
+
+  const cream = parseMarketCardText('21,99 kr\nArla Matlagningsgrädde 15% 5dl');
+  assert.equal(cream?.name, 'Arla Matlagningsgrädde 15% 5dl');
+  assert.equal(cream?.deal, '');
+});
+
+test('checkout entry safety allows cart review / age verification and strictly blocks payment buttons', () => {
+  for (const ok of ['Till kassan', 'Fortsätt till kassan', 'Gå till kassan', 'Verifiera din ålder', 'Checkout']) {
+    assert.equal(isSafeCheckoutEntryText(ok), true, `Expected safe checkout entry: ${ok}`);
+  }
+  for (const blocked of ['Betala 382,46 kr', 'Slutför beställning', 'Bekräfta beställning', 'Pay now', 'Swish', 'Klarna', 'BankID']) {
+    assert.equal(isSafeCheckoutEntryText(blocked), false, `Expected payment button blocked: ${blocked}`);
+  }
+  assert.equal(clampQuantity(0), 1);
+  assert.equal(clampQuantity('3'), 3);
+  assert.equal(clampQuantity(99), 12);
+  assert.equal(clampQuantity('bad'), 1);
 });

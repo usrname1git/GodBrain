@@ -511,6 +511,14 @@ test('dashboard is loopback-only, reports state, accepts same-origin objectives 
   assert.equal(abortBody.aborted, true);
   assert.equal(abortBody.reason, 'operator_dashboard_abort_now');
   assert.ok(JSON.parse(await fs.readFile(path.join(workDir, 'abort-run.json'), 'utf8')).requestedAt);
+  const expRes = await fetch(`${dashboard.origin}/api/dataset/export`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: dashboard.origin },
+    body: JSON.stringify({ track: 'cpp', includeRepoModules: false }),
+  });
+  assert.equal(expRes.status, 200);
+  const expBody = await expRes.json();
+  assert.equal(expBody.byTrack.cpp, 21);
+  assert.ok(expBody.files?.sft?.sha256?.length === 64);
   assert.equal((await fetch(`${dashboard.origin}/artifacts/../../state.json/practice/desktop.png`)).status, 404);
 });
 
@@ -535,7 +543,7 @@ test('Creation Lab defaults to Old Glory theme, cycles presets, and shuffles con
   assert.match(pageText, /id="themeCycle"/);
   assert.match(pageText, /id="themeRandom"/);
   const cssText = await (await fetch(`${dashboard.origin}/dashboard.css`)).text();
-  for (const theme of ['nordic-ice', 'crimson-carbon', 'amber-crt', 'tactical-olive', 'tidal']) {
+  for (const theme of ['classified', 'nordic-ice', 'crimson-carbon', 'amber-crt', 'tactical-olive', 'tidal']) {
     assert.match(cssText, new RegExp(`body\\[data-theme="${theme}"\\]`));
   }
 
@@ -564,9 +572,9 @@ test('Creation Lab defaults to Old Glory theme, cycles presets, and shuffles con
   await page.goto(dashboard.origin, { waitUntil: 'networkidle' });
   assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
   await page.locator('#themeCycle').click();
-  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'nordic-ice');
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'classified');
   await page.reload({ waitUntil: 'networkidle' });
-  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'nordic-ice');
+  assert.equal(await page.evaluate(() => document.body.dataset.theme), 'classified');
   await page.locator('#themeRandom').click();
   assert.equal(await page.evaluate(() => document.body.dataset.theme), 'custom');
   const customAccent = await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent'));

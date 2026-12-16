@@ -11,6 +11,7 @@ import { syncSharedLessons } from './shared-lessons.mjs';
 import { masterySnapshot } from './scheduler.mjs';
 import { listUniversityTasks, readUniversity, universitySummary } from './course-factory.mjs';
 import { readSystemsState, systemsSummary } from './systems-gym.mjs';
+import { exportSpecialistDataset } from './export-training-data.mjs';
 import { createProjectCatalogLoader, projectAssetRequest } from './project-assets.mjs';
 
 const RUN_ID = /^[0-9]{8}-[a-f0-9]{12}$/;
@@ -387,6 +388,31 @@ export async function startDashboard({
           await writeJson(path.join(workDir, 'abort-run.json'), { requestedAt: control.updatedAt });
         }
         json(response, 200, abortNow ? { ...control, aborted: true } : control);
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dataset/export') {
+        if (request.headers.origin !== origin || !request.headers['content-type']?.startsWith('application/json')) {
+          json(response, 403, { error: 'Dataset export requires same-origin JSON.' });
+          return;
+        }
+        let body = '';
+        for await (const chunk of request) {
+          body += chunk;
+          if (body.length > 256) throw new Error('Dataset export request is too large.');
+        }
+        const opts = body.trim() ? JSON.parse(body) : {};
+        const track = ['all', 'powershell', 'cpp', 'rust'].includes(opts.track) ? opts.track : 'all';
+        const includeRepoModules = opts.includeRepoModules !== false;
+        const systemsWorkDir = path.join(path.dirname(workDir), 'systems');
+        const outDir = path.join(path.dirname(workDir), 'datasets');
+        const manifest = await exportSpecialistDataset({
+          systemsWorkDir,
+          outDir,
+          track,
+          includeReferences: true,
+          includeRepoModules,
+        });
+        json(response, 200, manifest);
         return;
       }
       const artifactMatch = /^\/artifacts\/([^/]+)\/(practice|transfer)\/(desktop|mobile)\.png$/.exec(url.pathname);

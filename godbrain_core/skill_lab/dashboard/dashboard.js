@@ -569,8 +569,30 @@ for(const btn of document.querySelectorAll('#systemsTrackFilters [data-systems-t
     if(lastState) renderSystemsCourses(lastState.systemsUniversity||{});
   });
 }
+$('exportDatasetBtn')?.addEventListener('click',async()=>{
+  const btn=$('exportDatasetBtn');
+  const status=$('exportDatasetStatus');
+  if(!btn||btn.disabled)return;
+  btn.disabled=true;
+  if(status){status.hidden=false;status.className='meta';status.textContent='Exporting verified SFT/DPO dataset (lessons + curriculum + repo modules)...';}
+  const track=systemsTrackFilter==='cpp-specialist'?'cpp':systemsTrackFilter;
+  try{
+    const response=await fetch('/api/dataset/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({track,includeRepoModules:true})});
+    const m=await response.json();
+    if(!response.ok)throw new Error(m.error||'Dataset export failed.');
+    if(status){
+      status.className='meta pass';
+      status.textContent=`Exported ${m.sftCount} SFT (lessons=${m.bySource?.verified_lesson||0}, refs=${m.bySource?.curriculum_reference||0}, repo=${m.bySource?.repo_module||0}) · ${m.dpoCount} DPO -> ${m.files?.sft?.path||''} (sha256:${String(m.files?.sft?.sha256||'').slice(0,12)})`;
+    }
+  }catch(error){
+    if(status){status.className='meta fail';status.textContent=`Export failed: ${error.message}`;}
+  }finally{
+    btn.disabled=false;
+  }
+});
 const themePresets=[
   {id:'old-glory',label:'Old Glory'},
+  {id:'classified',label:'Classified (DARPA)'},
   {id:'nordic-ice',label:'Nordic Ice'},
   {id:'crimson-carbon',label:'Crimson Carbon'},
   {id:'amber-crt',label:'Amber CRT'},
