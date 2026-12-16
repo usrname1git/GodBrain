@@ -2214,6 +2214,15 @@ function Update-DeskAction {
 }
 
 Add-Head $pageStatus "Workstation && AI control" 16
+Add-Button $pageStatus "Palette" ($script:pageW - 212) 10 94 {
+    $palExe = Join-Path $Repo "godbrain_core\cpp_tools\desk-palette.exe"
+    if (Test-Path -LiteralPath $palExe -PathType Leaf) {
+        Start-Process -FilePath $palExe -ArgumentList "--show" -WorkingDirectory $Repo
+    } else {
+        [System.Windows.Forms.MessageBox]::Show("desk-palette.exe not found. Run scripts\Build-DeskPalette.ps1 first.", "Desk Palette")
+    }
+} $false 26
+($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Palette" }).Anchor = "Top, Right"
 Add-Button $pageStatus "Workspace" ($script:pageW - 110) 10 94 { Start-Process "http://127.0.0.1:8083/workspace" } $false 26
 ($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Workspace" }).Anchor = "Top, Right"
 $rowModel = Add-Pair $pageStatus "Model" 44 { Start-SelectedModel } {

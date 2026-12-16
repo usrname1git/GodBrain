@@ -726,6 +726,7 @@ $('environment-refresh').addEventListener('click', async () => {
 });
 const themePresets = [
   {id: 'old-glory', label: 'Old Glory'},
+  {id: 'classified', label: 'Classified (DARPA)'},
   {id: 'tidal', label: 'Tidal'},
   {id: 'amber-crt', label: 'Amber CRT'},
   {id: 'tactical-olive', label: 'Tactical Olive'},

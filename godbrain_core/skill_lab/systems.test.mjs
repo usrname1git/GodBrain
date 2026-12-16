@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { SYSTEMS_COURSES, getSystemsCourse } from './systems-curriculum.mjs';
 import { checkStaticSafety, evaluateSystemsCourse } from './systems-eval.mjs';
-import { cs2ShouldSleep, DEFAULT_MAX_COURSE_FAILS, extractCodeBlock, extractLessonIdiom, pickNextCourse, readSystemsState, runSystemsRound, systemsSummary } from './systems-gym.mjs';
+import { computeDynamicMaxTokens, cs2ShouldSleep, DEFAULT_MAX_COURSE_FAILS, extractCodeBlock, extractLessonIdiom, pickNextCourse, readSystemsState, runSystemsRound, systemsSummary } from './systems-gym.mjs';
 import { compareBenchmarkReports, HELD_OUT_BENCHMARK_TASKS, runSystemsBenchmark } from './systems-bench.mjs';
 import { runPractice } from './gym-core.mjs';
 import { parseClangTidyDiagnostics, parseMsvcDiagnostics, renderAuditMarkdown } from './cpp-audit.mjs';
@@ -64,8 +64,30 @@ test('all 47 curriculum (incl. 8 ASan C++ specialist) + 6 held-out benchmark ref
   await Promise.all(workers);
 });
 
-test('extractCodeBlock strips unclosed leading fence and runSystemsRound reports length truncation', async () => {
+test('extractCodeBlock strips unclosed leading fence, thinking envelopes, and runSystemsRound reports length truncation', async () => {
   assert.equal(extractCodeBlock('```rust\npub fn x() {}\n'), 'pub fn x() {}\n');
+  assert.equal(
+    extractCodeBlock('<|message_model|><|content_thinking|>plan here<|content_text|>```cpp\ninline int ok() { return 1; }\n```<|end|>'),
+    'inline int ok() { return 1; }\n',
+  );
+  assert.equal(extractCodeBlock('<think>ignore</think>\n```rust\npub fn y() {}\n```'), 'pub fn y() {}\n');
+  // Dynamic max_tokens: reasoning models get expanded budget clamped to context; non-thinking models stay compact.
+  assert.equal(
+    computeDynamicMaxTokens({ id: 'qwen4-35b-a3b-exl3-3.17bpw', maxModelLen: 32768, supportsReasoningEffort: false }, 6144, 4000),
+    6144,
+  );
+  assert.equal(
+    computeDynamicMaxTokens({ id: 'inkling-2-mini-exl3-4.10bpw', maxModelLen: 16384, supportsReasoningEffort: true }, 6144, 3200),
+    12288,
+  );
+  assert.equal(
+    computeDynamicMaxTokens({ id: 'inkling-2-mini-exl3-4.10bpw', maxModelLen: 16384, supportsReasoningEffort: true }, 6144, 16000),
+    10872,
+  );
+  assert.equal(
+    computeDynamicMaxTokens({ id: 'inkling-2-mini-exl3-4.10bpw', maxModelLen: 32768, supportsReasoningEffort: true }, 6144, 3200),
+    16384,
+  );
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-sysgym-trunc-'));
   try {
     const course = getSystemsCourse('ps-kv-config-parser-v1');
@@ -485,6 +507,7 @@ test('Layer 3 exportSpecialistDataset verifies SHA-256 hashes and rejects tamper
       outDir,
       track: 'cpp',
       includeReferences: true,
+      includeRepoModules: false,
     });
     assert.equal(manifest.byTrack.cpp, 21);
     assert.equal(manifest.bySource.verified_lesson, 1);

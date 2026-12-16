@@ -375,11 +375,13 @@ json cmd_record(const std::string& out_path,
                 int silence_ms,
                 int start_timeout_ms,
                 float min_rms,
-                const std::string& stop_file) {
+                const std::string& stop_file,
+                uint32_t target_rate = kTargetSampleRate) {
     if (out_path.empty()) throw std::runtime_error("record requires --out <wav>");
-    max_sec = std::clamp(max_sec, 1, 60);
+    max_sec = std::clamp(max_sec, 1, 600);
     silence_ms = std::clamp(silence_ms, 0, 10000);
-    start_timeout_ms = std::clamp(start_timeout_ms, 500, 30000);
+    start_timeout_ms = std::clamp(start_timeout_ms, 0, 30000);
+    target_rate = std::clamp(target_rate, 8000u, 48000u);
 
     auto enumerator = create_enumerator();
     ComPtr<IMMDevice> dev;
@@ -474,7 +476,7 @@ json cmd_record(const std::string& out_path,
             stopped_by = "silence";
             break;
         }
-        if (!speech_detected && elapsed >= static_cast<uint64_t>(start_timeout_ms)) {
+        if (!speech_detected && start_timeout_ms > 0 && elapsed >= static_cast<uint64_t>(start_timeout_ms)) {
             stopped_by = "no_speech_timeout";
             break;
         }
@@ -482,8 +484,8 @@ json cmd_record(const std::string& out_path,
 
     client->Stop();
 
-    const std::vector<int16_t> pcm16 = resample_linear_to_pcm16(captured, wf->nSamplesPerSec, kTargetSampleRate);
-    const std::vector<uint8_t> wav = build_wav_bytes(pcm16, kTargetSampleRate);
+    const std::vector<int16_t> pcm16 = resample_linear_to_pcm16(captured, wf->nSamplesPerSec, target_rate);
+    const std::vector<uint8_t> wav = build_wav_bytes(pcm16, target_rate);
 
     std::ofstream file(utf8_to_wide(out_path), std::ios::binary | std::ios::trunc);
     if (!file) throw std::runtime_error("Cannot open output WAV file for writing");
@@ -493,14 +495,14 @@ json cmd_record(const std::string& out_path,
 
     const uint64_t duration_ms = pcm16.empty()
         ? 0ULL
-        : static_cast<uint64_t>((pcm16.size() * 1000ULL) / kTargetSampleRate);
+        : static_cast<uint64_t>((pcm16.size() * 1000ULL) / target_rate);
 
     return {
         {"ok", true},
         {"path", out_path},
         {"device_name", dev_name},
         {"muted", dev_muted},
-        {"sample_rate", kTargetSampleRate},
+        {"sample_rate", target_rate},
         {"src_sample_rate", wf->nSamplesPerSec},
         {"duration_ms", duration_ms},
         {"peak_rms", peak_rms},
@@ -613,7 +615,8 @@ int main(int argc, char** argv) {
             const int start_timeout_ms = std::stoi(get_arg("--start-timeout-ms", "5000"));
             const float min_rms = std::stof(get_arg("--min-rms", "0.012"));
             const std::string stop_file = get_arg("--stop-file", "");
-            std::cout << cmd_record(out_path, dev_id, max_sec, silence_ms, start_timeout_ms, min_rms, stop_file).dump() << "\n";
+            const uint32_t rate = static_cast<uint32_t>(std::stoul(get_arg("--rate", "16000")));
+            std::cout << cmd_record(out_path, dev_id, max_sec, silence_ms, start_timeout_ms, min_rms, stop_file, rate).dump() << "\n";
             return 0;
         }
         if (cmd == "play") {

@@ -191,15 +191,19 @@ std::wstring get_env_w(const wchar_t* name) {
     return {};
 }
 
-std::wstring get_repo_root() {
+std::wstring get_exe_dir() {
     wchar_t buf[MAX_PATH * 2]{};
     DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
     if (n == 0) return L".";
-    fs::path p(std::wstring(buf, n));
+    return fs::path(std::wstring(buf, n)).parent_path().wstring();
+}
+
+std::wstring get_repo_root() {
+    fs::path dir(get_exe_dir());
     // Expected: <repo>\godbrain_core\cpp_tools\desk-palette.exe
-    fs::path cand = p.parent_path().parent_path().parent_path();
+    fs::path cand = dir.parent_path().parent_path();
     if (fs::exists(cand / L"AGENTS.md")) return cand.wstring();
-    return p.parent_path().wstring();
+    return dir.wstring();
 }
 
 void copy_to_clipboard(HWND owner, const std::wstring& text) {
@@ -857,7 +861,7 @@ ParsedQuery parse_query(const std::wstring& raw) {
 
 std::vector<PaletteItem> build_home_items() {
     return {
-        {ItemKind::Action, L"FILES", L"Type anything to search files via Everything", L"Instant NTFS search (C:\\Tools\\Everything\\es.exe) · Shift+Enter reveals in Explorer", L"", L"", false},
+        {ItemKind::Action, L"FILES", L"Type anything to search files via Everything", L"Instant NTFS search (es.exe beside app, C:\\Tools\\Everything, or PATH) · Shift+Enter reveals", L"", L"", false},
         {ItemKind::Action, L"VAULT", L"r <query>  —  0-GPU MongoDB Vault Recall", L"Search Golden Records + Research shelf on 127.0.0.1:8083/api/context", L"r ", L"", true},
         {ItemKind::Action, L"AAI",   L"aai <prompt>  —  Ask Local AI (0-GPU Vault/Sensors first, Qwen fallback)", L"0-GPU host & MongoDB first; use 'aai! <prompt>' to force GPU Qwen", L"aai ", L"", false},
         {ItemKind::Action, L"MON",   L"mon  —  Dell & Samsung DDC/CI Controls", L"Brightness, Dark Stabilizer cycle, live readback via desk-monitor.exe", L"mon ", L"", false},
@@ -956,6 +960,7 @@ std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
         {ItemKind::MonitorCmd, L"DELL", L"Dell: Read live monitor state", L"desk-monitor --target dell --read", L"dell|read", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 100%", L"desk-monitor --target samsung --set brightness 100", L"samsung|set|brightness|100", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 40%", L"desk-monitor --target samsung --set brightness 40", L"samsung|set|brightness|40", L"", false},
+        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 0% (Min)", L"desk-monitor --target samsung --set brightness 0", L"samsung|set|brightness|0", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 75%", L"Samsung contrast range: 0–100 (try 'mon sam c 0')", L"samsung|set|contrast|75", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 0% (Min)", L"desk-monitor --target samsung --set contrast 0", L"samsung|set|contrast|0", L"", false},
         {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Read live monitor state", L"desk-monitor --target samsung --read", L"samsung|read", L"", false},
@@ -985,12 +990,44 @@ std::wstring build_es_cmdline(const std::wstring& es_exe, const std::wstring& qu
     return cmd;
 }
 
+std::wstring resolve_es_exe() {
+    const auto is_file = [](const std::wstring& p) {
+        DWORD attr = GetFileAttributesW(p.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    const std::vector<std::wstring> candidates = {
+        (fs::path(get_exe_dir()) / L"es.exe").wstring(),
+        L"C:\\Tools\\Everything\\es.exe",
+        L"C:\\Program Files\\Everything\\es.exe",
+        L"C:\\Program Files (x86)\\Everything\\es.exe",
+    };
+    for (const auto& cand : candidates) {
+        if (is_file(cand)) return cand;
+    }
+    // Query PATH explicitly so SearchPathW never checks CWD before PATH.
+    DWORD pathLen = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (pathLen > 0) {
+        std::wstring pathEnv(pathLen, L'\0');
+        DWORD got = GetEnvironmentVariableW(L"PATH", pathEnv.data(), pathLen);
+        if (got > 0 && got < pathLen) {
+            pathEnv.resize(got);
+            wchar_t found[MAX_PATH * 2]{};
+            DWORD n = SearchPathW(pathEnv.c_str(), L"es.exe", nullptr, static_cast<DWORD>(std::size(found)), found, nullptr);
+            if (n > 0 && n < std::size(found)) {
+                std::wstring path(found, n);
+                if (is_file(path)) return path;
+            }
+        }
+    }
+    return {};
+}
+
 std::vector<PaletteItem> query_everything_files(const std::wstring& query) {
     std::vector<PaletteItem> out;
-    std::wstring es = L"C:\\Tools\\Everything\\es.exe";
-    if (GetFileAttributesW(es.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    std::wstring es = resolve_es_exe();
+    if (es.empty()) {
         out.push_back({ItemKind::Info, L"WARN", L"Everything CLI (es.exe) not found",
-                       L"Expected at C:\\Tools\\Everything\\es.exe", L"", L"", false});
+                       L"Place es.exe beside desk-palette.exe, in C:\\Tools\\Everything\\, or on PATH", L"", L"", false});
         return out;
     }
     ProcOutput proc = run_child_capture_cmdline(es, build_es_cmdline(es, query), 2000, 65536);
@@ -1854,6 +1891,7 @@ int run_self_test() {
     std::wstring es_cmd = build_es_cmdline(L"C:\\Tools\\Everything\\es.exe", L"-export-txt C:\\evil.txt /exit xQc");
     check(es_cmd.find(L" -n 20 -sort-date-modified-descending ") != std::wstring::npos, "Hardcoded es flags stay unquoted");
     check(es_cmd.find(L"\"-export-txt\"") != std::wstring::npos, "Leading '-' user token must be double-quoted");
+    (void)resolve_es_exe();
     check(es_cmd.find(L"\"/exit\"") != std::wstring::npos, "Leading '/' user token must be double-quoted");
     check(es_cmd.find(L"\"xQc\"") != std::wstring::npos, "User query token must be double-quoted");
     check(normalize_crlf(L"a\nb\r\nc") == L"a\r\nb\r\nc", "CRLF normalization");

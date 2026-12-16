@@ -9,6 +9,8 @@ param(
     [ValidateSet('all', 'powershell', 'cpp', 'rust')]
     [string]$Track = 'all',
     [switch]$LessonsOnly,
+    [switch]$NoRepoModules,
+    [string[]]$ExtraRepo = @(),
     [switch]$IncludeHeldOut,
     [string]$OutDir = '',
     [switch]$Json
@@ -20,6 +22,8 @@ $exporter = Join-Path $repoRoot 'godbrain_core\skill_lab\export-training-data.mj
 
 $nodeArgs = @($exporter, '--track', $Track)
 if ($LessonsOnly) { $nodeArgs += '--lessons-only' }
+if ($NoRepoModules) { $nodeArgs += '--no-repo-modules' }
+foreach ($r in $ExtraRepo) { if ($r) { $nodeArgs += @('--extra-repo', $r) } }
 if ($IncludeHeldOut) { $nodeArgs += '--include-heldout' }
 if ($OutDir) { $nodeArgs += @('--out-dir', $OutDir) }
 if ($Json) { $nodeArgs += '--json' }

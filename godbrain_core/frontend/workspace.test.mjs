@@ -278,7 +278,8 @@ test('Workspace real-contract UI, trust boundaries and responsive interactions',
         assert.equal(await page.evaluate(() => document.body.dataset.theme), 'old-glory');
         assert.equal(await page.locator('#theme-cycle').textContent(), 'Theme: Old Glory');
         await page.locator('#theme-cycle').click();
-        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'tidal');
+        assert.equal(await page.evaluate(() => document.body.dataset.theme), 'classified');
+        assert.equal(await page.locator('#theme-cycle').textContent(), 'Theme: Classified (DARPA)');
         await page.locator('#theme-random').click();
         assert.equal(await page.evaluate(() => document.body.dataset.theme), 'custom');
         const customAccent = await page.evaluate(() => document.documentElement.style.getPropertyValue('--accent'));
