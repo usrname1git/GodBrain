@@ -54,7 +54,7 @@ function disciplineForTrack(track) {
   return track;
 }
 
-async function collectRepoCodeFiles(rootDir, subDirs, maxFiles = 200) {
+async function collectRepoCodeFiles(rootDir, subDirs, maxFiles = 200, track = 'all') {
   const results = [];
   const walk = async (dir) => {
     if (results.length >= maxFiles) return;
@@ -71,7 +71,7 @@ async function collectRepoCodeFiles(rootDir, subDirs, maxFiles = 200) {
       } else if (ent.isFile()) {
         if (EXCLUDED_FILES.has(ent.name)) continue;
         const tr = trackForExtension(path.extname(ent.name));
-        if (!tr) continue;
+        if (!tr || (track !== 'all' && tr !== track)) continue;
         results.push({ full, rel: path.relative(rootDir, full).replaceAll('\\', '/'), track: tr });
       }
     }
@@ -217,7 +217,7 @@ export async function exportSpecialistDataset({
       const subDirs = isGodBrain
         ? ['godbrain_core/cpp_kernel', 'godbrain_core/cpp_memory_store', 'godbrain_core/cpp_tools', 'godbrain_core/polymarket_paper', 'godbrain_core/polygon_searcher', 'godbrain_core/polygon_observer', 'scripts']
         : [''];
-      const files = await collectRepoCodeFiles(absDir, subDirs, 240);
+      const files = await collectRepoCodeFiles(absDir, subDirs, 240, track);
       const repoTag = path.basename(absDir).toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
       for (const f of files) {
         if (track !== 'all' && f.track !== track) continue;
