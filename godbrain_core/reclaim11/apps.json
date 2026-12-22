@@ -1,0 +1,56 @@
+{
+  "id": "reclaim11-apps-catalog-v1",
+  "source": "winget",
+  "note": "Exact pinned winget package IDs. Reclaim11 checks pre-existing installs before applying so restore.json rollback only removes newly installed packages.",
+  "profiles": {
+    "sre-essentials": [
+      "7zip.7zip",
+      "voidtools.Everything",
+      "Notepad++.Notepad++",
+      "Microsoft.Sysinternals.Suite",
+      "Microsoft.PowerShell",
+      "Microsoft.WindowsTerminal"
+    ],
+    "gamer-clean": [
+      "7zip.7zip",
+      "voidtools.Everything",
+      "Brave.Brave",
+      "Valve.Steam",
+      "Discord.Discord",
+      "REALiX.HWiNFO",
+      "CPUID.CPU-Z"
+    ],
+    "dev-workstation": [
+      "Git.Git",
+      "Microsoft.PowerShell",
+      "Microsoft.WindowsTerminal",
+      "Microsoft.VisualStudioCode",
+      "Python.Python.3.12",
+      "7zip.7zip",
+      "voidtools.Everything"
+    ]
+  },
+  "packages": [
+    { "id": "7zip.7zip", "name": "7-Zip", "category": "essentials" },
+    { "id": "voidtools.Everything", "name": "Everything Search", "category": "essentials" },
+    { "id": "Notepad++.Notepad++", "name": "Notepad++", "category": "essentials" },
+    { "id": "Microsoft.Sysinternals.Suite", "name": "Sysinternals Suite", "category": "essentials" },
+    { "id": "ShareX.ShareX", "name": "ShareX", "category": "essentials" },
+    { "id": "Brave.Brave", "name": "Brave Browser", "category": "browsers" },
+    { "id": "Mozilla.Firefox", "name": "Firefox", "category": "browsers" },
+    { "id": "Git.Git", "name": "Git", "category": "dev" },
+    { "id": "Microsoft.WindowsTerminal", "name": "Windows Terminal", "category": "dev" },
+    { "id": "Microsoft.PowerShell", "name": "PowerShell 7", "category": "dev" },
+    { "id": "Microsoft.VisualStudioCode", "name": "VS Code", "category": "dev" },
+    { "id": "Python.Python.3.12", "name": "Python 3.12", "category": "dev" },
+    { "id": "VideoLAN.VLC", "name": "VLC Media Player", "category": "media" },
+    { "id": "OBSProject.OBSStudio", "name": "OBS Studio", "category": "media" },
+    { "id": "Discord.Discord", "name": "Discord", "category": "comms" },
+    { "id": "Valve.Steam", "name": "Steam", "category": "gaming" },
+    { "id": "CPUID.CPU-Z", "name": "CPU-Z", "category": "diagnostics" },
+    { "id": "REALiX.HWiNFO", "name": "HWiNFO", "category": "diagnostics" },
+    { "id": "CrystalDewWorld.CrystalDiskInfo", "name": "CrystalDiskInfo", "category": "diagnostics" },
+    { "id": "Microsoft.Sysinternals.ProcessExplorer", "name": "Process Explorer", "category": "diagnostics" },
+    { "id": "WiresharkFoundation.Wireshark", "name": "Wireshark", "category": "diagnostics" }
+  ]
+}

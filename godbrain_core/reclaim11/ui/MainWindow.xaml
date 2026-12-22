@@ -170,7 +170,7 @@
       <Button x:Name="BtnDoorRestoreAll" Style="{StaticResource DoorBtn}">
         <StackPanel>
           <TextBlock Text="Restore Everything" FontWeight="Bold" FontSize="14" Foreground="#60A5FA"/>
-          <TextBlock Text="Undo Xbox, telemetry, NIC, latency bake, and Safe cleanse from restore.json. Newest backup first. Not Grim Reaper."
+          <TextBlock Text="Undo Xbox, telemetry, NIC, latency bake, QoL, DNS, App-Pack, and Safe cleanse from restore.json. Newest backup first. Not Grim Reaper."
                      Foreground="#9EB1CB" TextWrapping="Wrap" Margin="0,4,0,0"/>
         </StackPanel>
       </Button>
@@ -210,26 +210,33 @@
                 ToolTip="Separate I225-V/I226-V profile: expose RSS and Rx/Tx256, restore PnPCapabilities24. Preview and backup first; no automatic restart."/>
       </UniformGrid>
       <UniformGrid Columns="2" Margin="0,0,0,8">
-        <Button x:Name="BtnNoobLatency" Content="LATENCY BAKE  (BCD + mouse + NVIDIA + power)" MinHeight="44"/>
-        <Button x:Name="BtnNoobQol" Content="ANTI-OEM + W11 QOL  (WPBT, AI off, End Task)" MinHeight="44" Margin="0"/>
+        <Button x:Name="BtnNoobLatency" Content="LATENCY BAKE  (BCD + mouse + NVIDIA + power)" MinHeight="40"/>
+        <Button x:Name="BtnNoobQol" Content="ANTI-OEM + W11 QOL v2  (WPBT, AI, Classic Menu)" MinHeight="40" Margin="0"/>
+      </UniformGrid>
+      <UniformGrid Columns="3" Margin="0,0,0,8">
+        <Button x:Name="BtnNoobDns" Content="DNS 1.1.1.1  (Reversible)" MinHeight="40"/>
+        <Button x:Name="BtnNoobApps" Content="APP PACK  (SRE winget)" MinHeight="40"/>
+        <Button x:Name="BtnNoobAudit" Content="AUDIT REPORT  (HTML+JSON)" MinHeight="40" Margin="0"/>
       </UniformGrid>
       <UniformGrid Columns="2" Margin="0,0,0,8">
-        <Button x:Name="BtnNoobPalette" Content="DESK PALETTE  (Alt+Space 0-VRAM Search)" MinHeight="44"/>
-        <Button x:Name="BtnNoobRustDesk" Content="INSTALL RUSTDESK  (Remote Support)" MinHeight="44" Margin="0"/>
+        <Button x:Name="BtnNoobPalette" Content="DESK PALETTE  (Alt+Space 0-VRAM Search)" MinHeight="40"/>
+        <Button x:Name="BtnNoobRustDesk" Content="INSTALL RUSTDESK  (Remote Support)" MinHeight="40" Margin="0"/>
       </UniformGrid>
-      <Button x:Name="BtnNoobSafe" Content="SAFE CLEANSE  (needs WinPE receipt)" MinHeight="44" IsEnabled="False"/>
+      <Button x:Name="BtnNoobSafe" Content="SAFE CLEANSE  (needs WinPE receipt)" MinHeight="40" IsEnabled="False"/>
     </StackPanel>
   </DockPanel>
   <DockPanel x:Name="PanelExpert" Margin="20" Visibility="Collapsed">
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-        <Button x:Name="BtnExpertBack" Content="SWITCH DOOR" MinWidth="110" Height="34"/>
-        <Button x:Name="BtnScan" Content="SCAN" MinWidth="74" Height="34"/>
-        <Button x:Name="BtnPrep" Content="PREP MEDIA" MinWidth="98" Height="34"/>
-        <Button x:Name="BtnPalette" Content="PALETTE (Alt+Space)" MinWidth="136" Height="34"
+        <Button x:Name="BtnExpertBack" Content="SWITCH DOOR" MinWidth="104" Height="34"/>
+        <Button x:Name="BtnScan" Content="SCAN" MinWidth="64" Height="34"/>
+        <Button x:Name="BtnAudit" Content="AUDIT" MinWidth="70" Height="34"
+                ToolTip="Export verifiable read-only SHA-256 JSON + Old Glory HTML audit report and before/after diff."/>
+        <Button x:Name="BtnPrep" Content="PREP MEDIA" MinWidth="92" Height="34"/>
+        <Button x:Name="BtnPalette" Content="PALETTE" MinWidth="80" Height="34"
                 ToolTip="Launch GodBrain Desk Palette: 0.0 MB VRAM native Win32/GDI Alt+Space search, DDC/CI monitor controls &amp; services."/>
-        <Button x:Name="BtnRustDesk" Content="RUSTDESK" MinWidth="92" Height="34"/>
-        <Button x:Name="BtnIntelNic" Content="INTEL RSS / BUFFERS" MinWidth="148" Height="34" Margin="0"
+        <Button x:Name="BtnRustDesk" Content="RUSTDESK" MinWidth="84" Height="34"/>
+        <Button x:Name="BtnIntelNic" Content="INTEL RSS" MinWidth="92" Height="34" Margin="0"
                 ToolTip="Separate I225-V/I226-V profile; preview then confirm. Not part of RUN ALL FIXES. Restore through NIC backups."/>
       </StackPanel>
       <StackPanel>
@@ -280,6 +287,7 @@
         <ColumnDefinition Width="1.2*"/>
       </Grid.ColumnDefinitions>
       <Border Grid.Column="0" Background="#0D182B" BorderBrush="#2B497D" BorderThickness="1" CornerRadius="8" Padding="14">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
           <TextBlock x:Name="ActionsHeader" Text="ACTIONS" Foreground="#F2556B" FontWeight="Bold" Margin="0,0,0,8"/>
           <Border x:Name="RowSafe" Style="{StaticResource ActionRow}">
@@ -331,8 +339,26 @@
             <DockPanel>
               <ToggleButton x:Name="BtnQol" Style="{StaticResource BiosToggle}" DockPanel.Dock="Right" VerticalAlignment="Center"/>
               <StackPanel Margin="0,0,10,0">
-                <TextBlock Text="Anti-OEM + W11 QoL" FontWeight="SemiBold"/>
-                <TextBlock Text="Block WPBT, AI/Recall/Copilot off, End Task, This PC (restore.json)" Foreground="#9EB1CB" FontSize="11" TextWrapping="Wrap"/>
+                <TextBlock Text="Anti-OEM + W11 QoL v2" FontWeight="SemiBold"/>
+                <TextBlock Text="WPBT, AI/Recall off, Classic menu, Explorer, StickyKeys (restore.json)" Foreground="#9EB1CB" FontSize="11" TextWrapping="Wrap"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <Border x:Name="RowDns" Style="{StaticResource ActionRow}">
+            <DockPanel>
+              <ToggleButton x:Name="BtnDns" Style="{StaticResource BiosToggle}" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+              <StackPanel Margin="0,0,10,0">
+                <TextBlock Text="DNS Switcher (1.1.1.1)" FontWeight="SemiBold"/>
+                <TextBlock Text="Physical NICs only (Cloudflare/DHCP, restore.json)" Foreground="#9EB1CB" FontSize="11" TextWrapping="Wrap"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <Border x:Name="RowApps" Style="{StaticResource ActionRow}">
+            <DockPanel>
+              <ToggleButton x:Name="BtnApps" Style="{StaticResource BiosToggle}" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+              <StackPanel Margin="0,0,10,0">
+                <TextBlock Text="App-Pack (sre-essentials)" FontWeight="SemiBold"/>
+                <TextBlock Text="Pinned winget IDs; rollback removes newly installed only" Foreground="#9EB1CB" FontSize="11" TextWrapping="Wrap"/>
               </StackPanel>
             </DockPanel>
           </Border>
@@ -358,6 +384,7 @@
           <TextBlock x:Name="ActionsHint" Foreground="#9EB1CB" Margin="0,8,0,0" TextWrapping="Wrap" FontSize="12"
                      Text="Select one or more actions, then RUN SELECTED."/>
         </StackPanel>
+        </ScrollViewer>
       </Border>
       <Border Grid.Column="2" Background="#0D182B" BorderBrush="#2B497D" BorderThickness="1" CornerRadius="8" Padding="14">
         <StackPanel>

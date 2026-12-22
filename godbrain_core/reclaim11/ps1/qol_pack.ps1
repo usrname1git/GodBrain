@@ -1,10 +1,12 @@
-# Anti-OEM bloat + Windows 11 QoL pack + Desk Palette launcher helper.
+# Anti-OEM bloat + Windows 11 QoL pack v2 + System Restore Point + Desk Palette launcher.
 # Typed restore.json backup before write; -WhatIf dry-run; full rollback via Restore-Reclaim11QolBackup.
 # Refuses WinPE (MiniNT). Never touches BFE, mpssvc, Defender, or Windows Update.
 
 [CmdletBinding()]
 param(
     [string]$Restore = "",
+    [switch]$CreateRestorePoint,
+    [string]$RestorePointDescription = "Reclaim11 Pre-Tune Checkpoint",
     [Alias("T", "Test")]
     [switch]$WhatIf
 )
@@ -16,71 +18,135 @@ $script:Reclaim11Here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -
 $invBoot = Join-Path $script:Reclaim11Here "inventory.ps1"
 if (Test-Path -LiteralPath $invBoot) { . $invBoot }
 
+$script:QolClassicCtxClsid = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
+$script:QolClassicCtxInproc = "$script:QolClassicCtxClsid\InprocServer32"
+
 $script:QolRegBake = @(
     @{
         Path   = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
         Name   = "DisableWpbtExecution"
+        Kind   = "DWord"
         Wanted = 1  # Block BIOS WPBT from silently injecting OEM bloatware (Armoury Crate, MSI Center, etc.)
     },
     @{
         Path   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"
         Name   = "DisableWindowsConsumerFeatures"
+        Kind   = "DWord"
         Wanted = 1
     },
     @{
         Path   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI"
         Name   = "DisableAIDataAnalysis"
+        Kind   = "DWord"
         Wanted = 1  # Disable Windows Recall / AI snapshot indexing
     },
     @{
         Path   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot"
         Name   = "TurnOffWindowsCopilot"
+        Kind   = "DWord"
         Wanted = 1
     },
     @{
         Path   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"
         Name   = "EnableActivityFeed"
+        Kind   = "DWord"
         Wanted = 0
     },
     @{
         Path   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"
         Name   = "PublishUserActivities"
+        Kind   = "DWord"
         Wanted = 0
     },
     @{
         Path   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"
         Name   = "UploadUserActivities"
+        Kind   = "DWord"
         Wanted = 0
     },
     @{
         Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"
         Name   = "TaskbarEndTask"
+        Kind   = "DWord"
         Wanted = 1  # Enable End Task directly on taskbar right-click
     },
     @{
         Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
         Name   = "LaunchTo"
+        Kind   = "DWord"
         Wanted = 1  # Open File Explorer to This PC instead of Home
     },
     @{
         Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        Name   = "HideFileExt"
+        Kind   = "DWord"
+        Wanted = 0  # Show known file extensions
+    },
+    @{
+        Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
         Name   = "ShowSyncProviderNotifications"
+        Kind   = "DWord"
         Wanted = 0
     },
     @{
         Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
         Name   = "Start_IrisRecommendations"
+        Kind   = "DWord"
         Wanted = 0
     },
     @{
         Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
         Name   = "Start_AccountNotifications"
+        Kind   = "DWord"
         Wanted = 0
+    },
+    @{
+        Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer"
+        Name   = "ShowRecent"
+        Kind   = "DWord"
+        Wanted = 0  # Remove Recent files clutter from Explorer Home/Quick Access
+    },
+    @{
+        Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer"
+        Name   = "ShowFrequent"
+        Kind   = "DWord"
+        Wanted = 0  # Remove Frequent folders clutter from Explorer Home/Quick Access
+    },
+    @{
+        Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer"
+        Name   = "ShowCloudFilesInQuickAccess"
+        Kind   = "DWord"
+        Wanted = 0  # Keep OneDrive/cloud promos out of Quick Access
     },
     @{
         Path   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
         Name   = "SoftLandingEnabled"
+        Kind   = "DWord"
         Wanted = 0
+    },
+    @{
+        Path   = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell"
+        Name   = "FolderType"
+        Kind   = "String"
+        Wanted = "NotSpecified"  # Disable Explorer automatic folder-type sniffing lag
+    },
+    @{
+        Path   = $script:QolClassicCtxInproc
+        Name   = ""
+        Kind   = "String"
+        Wanted = ""  # Classic Windows 10 right-click context menu (reversible key cleanup)
+    },
+    @{
+        Path   = "HKCU:\Control Panel\Accessibility\StickyKeys"
+        Name   = "Flags"
+        Kind   = "String"
+        Wanted = "506"  # Disable 5x-Shift Sticky Keys popup nag
+    },
+    @{
+        Path   = "HKCU:\Control Panel\Accessibility\Keyboard Response"
+        Name   = "Flags"
+        Kind   = "String"
+        Wanted = "122"  # Disable 8s-Right-Shift Filter Keys popup nag
     }
 )
 
@@ -95,6 +161,75 @@ function Write-Reclaim11QolManifest {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     ($Manifest | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath $Path -Encoding UTF8
+}
+
+function Get-Reclaim11QolCreatedKeyChain {
+    param([string]$Path)
+    # Track absent leaf (and parent CLSID for classic context menu) so rollback leaves zero empty shells.
+    $chain = @()
+    $probe = Get-Reclaim11RegistryKey -Path $Path
+    if ($null -ne $probe) {
+        $probe.Dispose()
+        return $chain
+    }
+    if ($Path -ieq $script:QolClassicCtxInproc) {
+        $parent = Get-Reclaim11RegistryKey -Path $script:QolClassicCtxClsid
+        if ($null -eq $parent) {
+            $chain += $script:QolClassicCtxClsid
+        } else {
+            $parent.Dispose()
+        }
+    }
+    $chain += $Path
+    $chain
+}
+
+function New-Reclaim11RestorePoint {
+    param(
+        [string]$Description = "Reclaim11 Pre-Tune Checkpoint",
+        [switch]$WhatIf
+    )
+    $pe = Test-Reclaim11QolPeHost
+    $admin = $false
+    if (Get-Command Test-Reclaim11Admin -ErrorAction SilentlyContinue) {
+        $admin = Test-Reclaim11Admin
+    }
+    $refuse = ""
+    if ($pe) { $refuse = "WinPE (MiniNT)" }
+    elseif (-not $admin) { $refuse = "needs elevation" }
+    elseif ([string]::IsNullOrWhiteSpace($Description)) { $refuse = "empty description" }
+
+    $cmd = Get-Command Checkpoint-Computer -ErrorAction SilentlyContinue
+    $checks = @(
+        (New-Reclaim11Check -Name "admin" -Ok $admin -Detail "Checkpoint-Computer requires admin"),
+        (New-Reclaim11Check -Name "winpe" -Ok (-not $pe) -Detail $(if ($pe) { "MiniNT would refuse" } else { "not WinPE" })),
+        (New-Reclaim11Check -Name "checkpoint_cmd" -Ok ($null -ne $cmd) -Detail $(if ($cmd) { "Checkpoint-Computer available" } else { "Checkpoint-Computer missing" }))
+    )
+
+    if ($WhatIf) {
+        return [pscustomobject]@{
+            id           = "reclaim11-restorepoint-v1"
+            at           = [datetime]::UtcNow.ToString("o")
+            what_if      = $true
+            mutate       = $false
+            description  = $Description
+            checks       = $checks
+            would_refuse = $(if ($refuse) { $refuse } elseif ($null -eq $cmd) { "Checkpoint-Computer unavailable" } else { "" })
+            would        = @("Checkpoint-Computer -Description `"$Description`" -RestorePointType MODIFY_SETTINGS")
+        }
+    }
+    if ($refuse) { throw ("Refuse: {0}" -f $refuse) }
+    if ($null -eq $cmd) { throw "Refuse: Checkpoint-Computer cmdlet unavailable on this host." }
+
+    Checkpoint-Computer -Description $Description -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
+    [pscustomobject]@{
+        id          = "reclaim11-restorepoint-v1"
+        at          = [datetime]::UtcNow.ToString("o")
+        what_if     = $false
+        mutate      = $true
+        created     = $true
+        description = $Description
+    }
 }
 
 function Invoke-Reclaim11QolPack {
@@ -113,8 +248,26 @@ function Invoke-Reclaim11QolPack {
     }
 
     $regs = @()
+    $createdKeys = @()
+    $seenCreated = @{}
     foreach ($row in $script:QolRegBake) {
-        $regs += New-Reclaim11RegistryWrite -Path $row.Path -Name $row.Name -Wanted $row.Wanted
+        $kind = if ($row.ContainsKey("Kind")) { [string]$row.Kind } else { "DWord" }
+        $before = Get-Reclaim11RegistrySnapshot -Path $row.Path -Name $row.Name
+        $regs += [pscustomobject]@{
+            path            = [string]$row.Path
+            name            = [string]$row.Name
+            before          = $before.value
+            before_snapshot = $before
+            wanted          = $row.Wanted
+            wanted_kind     = $kind
+            binding         = $null
+        }
+        foreach ($ck in @(Get-Reclaim11QolCreatedKeyChain -Path $row.Path)) {
+            if (-not $seenCreated.ContainsKey($ck)) {
+                $seenCreated[$ck] = $true
+                $createdKeys += [pscustomobject]@{ path = $ck }
+            }
+        }
     }
 
     $stamp = New-Reclaim11BackupStamp
@@ -122,7 +275,8 @@ function Invoke-Reclaim11QolPack {
     $manPath = Join-Path $backupRoot "restore.json"
     $would = @()
     foreach ($x in $regs) {
-        $would += ("reg {0} {1} {2}->{3}" -f $x.path, $x.name, $x.before, $x.wanted)
+        $label = if ([string]::IsNullOrEmpty($x.name)) { "(Default)" } else { $x.name }
+        $would += ("reg {0} {1} ({2}) {3}->{4}" -f $x.path, $label, $x.wanted_kind, $x.before, $x.wanted)
     }
 
     $checks = @(
@@ -134,11 +288,12 @@ function Invoke-Reclaim11QolPack {
     elseif (-not $admin) { $refuse = "needs elevation" }
 
     $manifest = [pscustomobject]@{
-        id          = "reclaim11-qol-v1"
-        at          = [datetime]::UtcNow.ToString("o")
-        registry    = @($regs)
-        backup_root = $backupRoot
-        note        = "Restore with pwsh -File qol_pack.ps1 -Restore restore.json. Anti-OEM WPBT, Windows AI/Recall/Copilot off, Activity Feed off, Taskbar End Task, Explorer This PC/ads off. Reversible."
+        id           = "reclaim11-qol-v2"
+        at           = [datetime]::UtcNow.ToString("o")
+        registry     = @($regs)
+        created_keys = @($createdKeys)
+        backup_root  = $backupRoot
+        note         = "Restore with pwsh -File qol_pack.ps1 -Restore restore.json. Anti-OEM WPBT, Windows AI/Recall/Copilot off, Activity Feed off, Classic W10 context menu, Explorer This PC/no folder-sniffing/no Recent-Frequent/file extensions, Taskbar End Task, Sticky/Filter Keys nag off. Reversible."
     }
 
     if ($WhatIf) {
@@ -161,7 +316,13 @@ function Invoke-Reclaim11QolPack {
     $failed = @()
     foreach ($x in $regs) {
         try {
-            Set-Reclaim11RegistryDword -Path $x.path -Name $x.name -Value ([int]$x.wanted)
+            $wantedKind = if ($x.PSObject.Properties["wanted_kind"] -and $x.wanted_kind) { [string]$x.wanted_kind } else { "DWord" }
+            $snap = [pscustomobject]@{
+                exists = $true
+                kind   = $wantedKind
+                value  = $(if ($wantedKind -eq "DWord") { [int]$x.wanted } else { [string]$x.wanted })
+            }
+            Set-Reclaim11RegistrySnapshot -Path $x.path -Name $x.name -Snapshot $snap
             $applied += ("reg:{0}:{1}" -f $x.path, $x.name)
         } catch {
             $failed += ("reg:{0}:{1}:{2}" -f $x.path, $x.name, $_.Exception.Message)
@@ -189,16 +350,36 @@ function Restore-Reclaim11QolBackup {
     $failed = @()
     foreach ($x in @($m.registry)) {
         try {
-            $action = Restore-Reclaim11RegistryWrite -Row $x
-            $restored += ("{0}:{1}:{2}" -f $action, $x.path, $x.name)
+            Restore-Reclaim11RegistryWrite -Row $x
+            $restored += ("reg:{0}:{1}" -f $x.path, $x.name)
         } catch {
             $failed += ("reg:{0}:{1} {2}" -f $x.path, $x.name, $_.Exception.Message)
         }
     }
+    if ($m.PSObject.Properties["created_keys"] -and $failed.Count -eq 0) {
+        foreach ($entry in @($m.created_keys | Sort-Object { ([string]$_.path).Length } -Descending)) {
+            $p = [string]$entry.path
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            try {
+                $key = Get-Reclaim11RegistryKey -Path $p
+                if ($null -eq $key) { continue }
+                try {
+                    $empty = ($key.GetValueNames().Count -eq 0) -and ($key.GetSubKeyNames().Count -eq 0)
+                } finally {
+                    $key.Dispose()
+                }
+                if (-not $empty) { continue }
+                Remove-Item -LiteralPath $p -ErrorAction Stop
+                $restored += ("empty-key:{0}" -f $p)
+            } catch {
+                $failed += ("empty-key:{0} {1}" -f $p, $_.Exception.Message)
+            }
+        }
+    }
     [pscustomobject]@{
         manifest = $Manifest
-        restored = $restored
-        failed   = $failed
+        restored = @($restored)
+        failed   = @($failed)
     }
 }
 
@@ -251,6 +432,11 @@ if ($MyInvocation.InvocationName -ne ".") {
         $res = Restore-Reclaim11QolBackup -Manifest $Restore
         $res | ConvertTo-Json -Depth 6
         if (@($res.failed).Count -gt 0) { exit 1 }
+        return
+    }
+    if ($CreateRestorePoint) {
+        $rp = New-Reclaim11RestorePoint -Description $RestorePointDescription -WhatIf:$WhatIf
+        $rp | ConvertTo-Json -Depth 6
         return
     }
     $plan = Invoke-Reclaim11QolPack -Root $script:Reclaim11Here -WhatIf:$WhatIf
