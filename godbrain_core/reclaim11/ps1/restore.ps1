@@ -26,6 +26,7 @@ function Get-Reclaim11RestoreKind {
         '^reclaim11-telemetry' { return "telemetry" }
         '^reclaim11-nic' { return "nic" }
         '^reclaim11-latency' { return "latency" }
+        '^reclaim11-qol' { return "qol" }
         '^reclaim11-noob' { return "safe" }
         '^reclaim11-killing' { return "kill" }
         default { return "unknown" }
@@ -84,6 +85,7 @@ function Restore-Reclaim11ByKind {
         "telemetry" { return Restore-Reclaim11TelemetryBackup -Manifest $path -Root $Root }
         "nic" { return Restore-Reclaim11NicBackup -Manifest $path -Root $Root }
         "latency" { return Restore-Reclaim11LatencyBackup -Manifest $path }
+        "qol" { return Restore-Reclaim11QolBackup -Manifest $path }
         "safe" { return Restore-Reclaim11NoobBackup -Manifest $path }
         "kill" { throw "Restore-Reclaim11ByKind: killing blows have no restore" }
         default { throw ("Restore-Reclaim11ByKind: unknown id {0}" -f $Item.id) }
@@ -128,7 +130,7 @@ function Restore-Reclaim11Selected {
 }
 
 if ($MyInvocation.InvocationName -ne ".") {
-    $kinds = @("xbox", "telemetry", "nic", "latency", "safe")
+    $kinds = @("xbox", "telemetry", "nic", "latency", "qol", "safe")
     $plan = Restore-Reclaim11Selected -Kinds $kinds -WhatIf:$WhatIf
     $plan | ConvertTo-Json -Depth 6
     if (@($plan.failed).Count -gt 0) { exit 1 }

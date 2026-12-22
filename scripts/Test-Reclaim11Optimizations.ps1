@@ -11,7 +11,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 $ps1 = Join-Path $RepoRoot "godbrain_core\reclaim11\ps1"
-foreach ($name in @("nic_tune.ps1", "latency_bake.ps1", "restore.ps1")) {
+foreach ($name in @("nic_tune.ps1", "latency_bake.ps1", "qol_pack.ps1", "restore.ps1")) {
     . (Join-Path $ps1 $name)
 }
 $script:ReadRestoreManifests = ${function:Get-Reclaim11RestoreManifests}
@@ -157,7 +157,8 @@ function Get-Reclaim11RegistryKey {
 function New-Item {
     [CmdletBinding()]
     param([string]$Path, [switch]$Force)
-    if (-not $Path.StartsWith("HKLM:\", [StringComparison]::OrdinalIgnoreCase)) { throw "Unexpected fixture create: $Path" }
+    if (-not $Path.StartsWith("HKLM:\", [StringComparison]::OrdinalIgnoreCase) -and
+        -not $Path.StartsWith("HKCU:\", [StringComparison]::OrdinalIgnoreCase)) { throw "Unexpected fixture create: $Path" }
     if ($script:F.RequireBackup -and $script:F.Backups -eq 0) { throw "Create preceded backup" }
     $script:F.Registry[$Path] = @{}
     $script:F.Events.Add("create:$Path")
@@ -266,6 +267,7 @@ function Write-FixtureManifest {
 }
 function Write-Reclaim11NicManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
 function Write-Reclaim11LatencyManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
+function Write-Reclaim11QolManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
 function Save-FixtureRestore {
     param($Plan)
     [IO.File]::WriteAllText($script:Manifest, $script:F.Saved[$Plan.manifest_path])
@@ -555,6 +557,39 @@ try {
             $env:SystemRoot = $oldRoot
         }
         Assert-True (-not [string]::IsNullOrWhiteSpace($errorText) -and $ErrorActionPreference -eq $oldPreference) "Failed invocation became a successful empty BCD read or changed error handling"
+    }
+    Invoke-FixtureCase "QoL Pack TEST previews all 13 Anti-OEM and W11 UX keys without mutating" {
+        $plan = Invoke-Reclaim11QolPack -Root $RepoRoot -WhatIf
+        Assert-True ($plan.registry.Count -eq 13 -and $plan.would.Count -eq 13) "Unexpected QoL plan size: $($plan.registry.Count)"
+        Assert-True (@($plan.registry | Where-Object { $_.name -eq "DisableWpbtExecution" -and $_.wanted -eq 1 }).Count -eq 1) "Missing WPBT block"
+        Assert-True (@($plan.registry | Where-Object { $_.name -eq "DisableAIDataAnalysis" -and $_.wanted -eq 1 }).Count -eq 1) "Missing Windows AI/Recall block"
+        Assert-True (@($plan.registry | Where-Object { $_.name -eq "TaskbarEndTask" -and $_.wanted -eq 1 }).Count -eq 1) "Missing Taskbar End Task"
+        Assert-True ($script:F.Backups -eq 0 -and $script:F.Events.Count -eq 0) "QoL TEST mutated fixture"
+    }
+    Invoke-FixtureCase "QoL Pack apply backs up first and restores exact original values, types, and absence" {
+        $wpbtPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
+        $expPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        Add-FixtureValue $wpbtPath "DisableWpbtExecution" "DWord" 0
+        Add-FixtureValue $expPath "LaunchTo" "DWord" 2
+        $plan = Invoke-Reclaim11QolPack -Root $RepoRoot
+        Assert-True ($plan.failed.Count -eq 0 -and $plan.applied.Count -eq 13 -and $script:F.Events[0] -eq "backup") "QoL apply failed: $($plan.failed -join '; ')"
+        Assert-True ($script:F.Registry[$wpbtPath].DisableWpbtExecution.value -eq 1) "WPBT not enabled"
+        Assert-True ($script:F.Registry[$expPath].LaunchTo.value -eq 1) "Explorer LaunchTo not set to This PC"
+        Save-FixtureRestore $plan
+        $script:F.RestoreItems = @([pscustomobject]@{ kind = "qol"; path = $script:Manifest; id = $plan.id })
+        $restore = Restore-Reclaim11Selected -Kinds @("qol") -Root $RepoRoot
+        Assert-True ($restore.failed.Count -eq 0) "QoL aggregate restore failed: $($restore.failed -join '; ')"
+        Assert-True ($script:F.Registry[$wpbtPath].DisableWpbtExecution.value -eq 0) "WPBT original value not restored"
+        Assert-True ($script:F.Registry[$expPath].LaunchTo.value -eq 2) "Explorer LaunchTo original value not restored"
+        Assert-True (-not $script:F.Registry["HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI"].ContainsKey("DisableAIDataAnalysis")) "Originally absent Recall key not deleted on restore"
+    }
+    Invoke-FixtureCase "QoL Pack refuses WinPE MiniNT and Desk Palette preview reports cleanly" {
+        $script:F.Pe = $true
+        $errorText = ""
+        try { Invoke-Reclaim11QolPack -Root $RepoRoot | Out-Null } catch { $errorText = $_.Exception.Message }
+        Assert-True ($errorText -match "WinPE") "QoL did not refuse WinPE"
+        $pal = Start-Reclaim11DeskPalette -Root $script:Temp -WhatIf
+        Assert-True ($pal.what_if -and -not $pal.mutate -and -not $pal.found) "Desk Palette WhatIf should report missing cleanly"
     }
     Invoke-FixtureCase "Snapshots round-trip all supported registry kinds through JSON" {
         $script:F.RequireBackup = $false
