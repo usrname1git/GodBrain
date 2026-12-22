@@ -275,19 +275,30 @@ function Write-Reclaim11QolManifest { param($Manifest, $Path) Write-FixtureManif
 function Write-Reclaim11DnsManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
 function Write-Reclaim11AppsManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
 function Get-DnsClientServerAddress {
-    param([string]$InterfaceAlias, [string]$AddressFamily)
-    $addrs = if ($script:F.Dns.ContainsKey($InterfaceAlias)) { @($script:F.Dns[$InterfaceAlias]) } else { @() }
-    [pscustomobject]@{ InterfaceAlias = $InterfaceAlias; ServerAddresses = $addrs }
+    param([string]$InterfaceAlias, [string]$AddressFamily = "IPv4")
+    $key = "${InterfaceAlias}|${AddressFamily}"
+    $addrs = if ($script:F.Dns.ContainsKey($key)) { @($script:F.Dns[$key]) } else { @() }
+    [pscustomobject]@{ InterfaceAlias = $InterfaceAlias; AddressFamily = $AddressFamily; ServerAddresses = $addrs }
 }
 function Set-DnsClientServerAddress {
-    param([string]$InterfaceAlias, [string[]]$ServerAddresses, [switch]$ResetServerAddresses)
-    if ($script:F.RequireBackup -and $script:F.Backups -eq 0) { throw "DNS mutation preceded backup" }
-    if ($ResetServerAddresses) {
-        $script:F.Dns[$InterfaceAlias] = @()
-        $script:F.Events.Add("dns-reset:$InterfaceAlias")
-    } else {
-        $script:F.Dns[$InterfaceAlias] = @($ServerAddresses)
-        $script:F.Events.Add("dns-set:${InterfaceAlias}:$($ServerAddresses -join ',')")
+    param(
+        [Parameter(ValueFromPipeline = $true)]$InputObject,
+        [string]$InterfaceAlias = "",
+        [string[]]$ServerAddresses,
+        [switch]$ResetServerAddresses
+    )
+    process {
+        if ($script:F.RequireBackup -and $script:F.Backups -eq 0) { throw "DNS mutation preceded backup" }
+        $alias = if ($InputObject -and $InputObject.PSObject.Properties["InterfaceAlias"]) { [string]$InputObject.InterfaceAlias } else { $InterfaceAlias }
+        $fam = if ($InputObject -and $InputObject.PSObject.Properties["AddressFamily"]) { [string]$InputObject.AddressFamily } else { "IPv4" }
+        $key = "${alias}|${fam}"
+        if ($ResetServerAddresses) {
+            $script:F.Dns[$key] = @()
+            $script:F.Events.Add("dns-reset:${key}")
+        } else {
+            $script:F.Dns[$key] = @($ServerAddresses)
+            $script:F.Events.Add("dns-set:${key}:$($ServerAddresses -join ',')")
+        }
     }
 }
 function Find-Reclaim11Winget {
@@ -656,22 +667,29 @@ try {
         $pal = Start-Reclaim11DeskPalette -Root $script:Temp -WhatIf
         Assert-True ($pal.what_if -and -not $pal.mutate -and -not $pal.found) "Desk Palette WhatIf should report missing cleanly"
     }
-    Invoke-FixtureCase "DNS Switcher targets physical Up adapters only, skips Tailscale/disconnected, and restores static+DHCP cleanly" {
+    Invoke-FixtureCase "DNS Switcher targets physical Up adapters only, applies IPv4+IPv6, skips Tailscale/disconnected, and restores static+DHCP independently per family" {
         Add-FixtureValue $script:TcpPath "NameServer" "String" "192.168.1.1"
+        $tcp6Path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$script:TcpGuid"
+        Add-FixtureValue $tcp6Path "NameServer" "String" "2001:db8::53"
         $wifiPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{55555555-5555-4555-8555-555555555555}"
         Add-FixtureValue $wifiPath "NameServer" "String" ""
+        $wifi6Path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{55555555-5555-4555-8555-555555555555}"
+        Add-FixtureValue $wifi6Path "NameServer" "String" "2001:db8::99"
         $preview = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $RepoRoot -WhatIf
         Assert-True ($preview.adapters.Count -eq 2 -and $preview.skipped.Count -eq 2 -and $script:F.Events.Count -eq 0) "DNS preview adapter filtering wrong"
         $plan = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $RepoRoot
         Assert-True ($plan.failed.Count -eq 0 -and $plan.applied.Count -eq 2 -and $script:F.Events[0] -eq "backup") "DNS apply failed"
-        Assert-True (($script:F.Dns["Ethernet"] -join ",") -eq "1.1.1.1,1.0.0.1") "Ethernet DNS not switched to Cloudflare"
-        Assert-True (-not $script:F.Dns.ContainsKey("Tailscale")) "Tailscale virtual adapter was mutated"
+        Assert-True (($script:F.Dns["Ethernet|IPv4"] -join ",") -eq "1.1.1.1,1.0.0.1") "Ethernet IPv4 DNS not switched to Cloudflare"
+        Assert-True (($script:F.Dns["Ethernet|IPv6"] -join ",") -eq "2606:4700:4700::1111,2606:4700:4700::1001") "Ethernet IPv6 DNS not switched to Cloudflare"
+        Assert-True (-not $script:F.Dns.ContainsKey("Tailscale|IPv4") -and -not $script:F.Dns.ContainsKey("Tailscale|IPv6")) "Tailscale virtual adapter was mutated"
         Save-FixtureRestore $plan
         $script:F.RestoreItems = @([pscustomobject]@{ kind = "dns"; path = $script:Manifest; id = $plan.id })
         $restore = Restore-Reclaim11Selected -Kinds @("dns") -Root $RepoRoot
         Assert-True ($restore.failed.Count -eq 0) "DNS aggregate restore failed: $($restore.failed -join '; ')"
-        Assert-True (($script:F.Dns["Ethernet"] -join ",") -eq "192.168.1.1") "Prior static DNS not restored on Ethernet"
-        Assert-True (@($script:F.Dns["Wi-Fi"]).Count -eq 0) "Prior DHCP DNS not restored on Wi-Fi"
+        Assert-True (($script:F.Dns["Ethernet|IPv4"] -join ",") -eq "192.168.1.1") "Prior static IPv4 DNS not restored on Ethernet"
+        Assert-True (($script:F.Dns["Ethernet|IPv6"] -join ",") -eq "2001:db8::53") "Prior static IPv6 DNS not restored on Ethernet"
+        Assert-True (@($script:F.Dns["Wi-Fi|IPv4"]).Count -eq 0) "Prior DHCP IPv4 DNS not restored on Wi-Fi"
+        Assert-True (($script:F.Dns["Wi-Fi|IPv6"] -join ",") -eq "2001:db8::99") "Prior static IPv6 DNS on Wi-Fi was wiped by IPv4 DHCP reset!"
     }
     Invoke-FixtureCase "DNS Switcher refuses WinPE and non-admin execution" {
         $script:F.Pe = $true
@@ -725,6 +743,14 @@ try {
         $after.os.computer = '<script>alert("xss")</script>'
         $html = ConvertTo-Reclaim11AuditHtml -Snapshot $after -Diff $diff
         Assert-True ($html -notmatch '<script>' -and $html -match '&lt;script&gt;' -and $html -match [regex]::Escape($after.sha256)) "Audit HTML failed XSS encoding or sha256 stamp"
+        $auditDir = Join-Path $script:Temp "audit-out"
+        try {
+            $first = Export-Reclaim11AuditReport -Root $rRoot -OutDir $auditDir
+            $second = Export-Reclaim11AuditReport -Root $rRoot -OutDir $auditDir -BaselinePath $first.json_path
+            Assert-True ([IO.File]::Exists($second.html_path) -and [IO.File]::Exists($second.json_path)) "Exported audit artifacts missing"
+        } finally {
+            if ([IO.Directory]::Exists($auditDir)) { [IO.Directory]::Delete($auditDir, $true) }
+        }
     }
     Invoke-FixtureCase "Snapshots round-trip all supported registry kinds through JSON" {
         $script:F.RequireBackup = $false

@@ -103,44 +103,62 @@ function Get-Reclaim11DnsTargets {
 function Get-Reclaim11DnsBeforeState {
     param($Target)
     $tcpPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($Target.guid)"
-    $nsReg = Get-Reclaim11RegistrySnapshot -Path $tcpPath -Name "NameServer"
+    $tcp6Path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$($Target.guid)"
+    $nsReg4 = Get-Reclaim11RegistrySnapshot -Path $tcpPath -Name "NameServer"
+    $nsReg6 = Get-Reclaim11RegistrySnapshot -Path $tcp6Path -Name "NameServer"
     $staticV4 = @()
-    if ($nsReg.exists -and -not [string]::IsNullOrWhiteSpace([string]$nsReg.value)) {
-        $staticV4 = @(([string]$nsReg.value -split '[,\s]+') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($nsReg4.exists -and -not [string]::IsNullOrWhiteSpace([string]$nsReg4.value)) {
+        $staticV4 = @(([string]$nsReg4.value -split '[,\s]+') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $staticV6 = @()
+    if ($nsReg6.exists -and -not [string]::IsNullOrWhiteSpace([string]$nsReg6.value)) {
+        $staticV6 = @(([string]$nsReg6.value -split '[,\s]+') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     $activeV4 = @()
+    $activeV6 = @()
     if (Get-Command Get-DnsClientServerAddress -ErrorAction SilentlyContinue) {
         try {
-            $dns = Get-DnsClientServerAddress -InterfaceAlias $Target.name -AddressFamily IPv4 -ErrorAction Stop
-            if ($dns -and $dns.ServerAddresses) {
-                $activeV4 = @($dns.ServerAddresses | ForEach-Object { [string]$_ })
+            $dns4 = Get-DnsClientServerAddress -InterfaceAlias $Target.name -AddressFamily IPv4 -ErrorAction Stop
+            if ($dns4 -and $dns4.ServerAddresses) {
+                $activeV4 = @($dns4.ServerAddresses | ForEach-Object { [string]$_ })
             }
-        } catch {
-            # keep registry snapshot if query fails
-        }
+        } catch { }
+        try {
+            $dns6 = Get-DnsClientServerAddress -InterfaceAlias $Target.name -AddressFamily IPv6 -ErrorAction Stop
+            if ($dns6 -and $dns6.ServerAddresses) {
+                $activeV6 = @($dns6.ServerAddresses | ForEach-Object { [string]$_ })
+            }
+        } catch { }
     }
     [pscustomobject]@{
-        adapter           = [string]$Target.name
-        guid              = [string]$Target.guid
-        if_index          = [int]$Target.if_index
-        was_dhcp          = ($staticV4.Count -eq 0)
-        static_ipv4       = @($staticV4)
-        active_ipv4       = @($activeV4)
-        registry_path     = $tcpPath
-        before_snapshot   = $nsReg
+        adapter          = [string]$Target.name
+        guid             = [string]$Target.guid
+        if_index         = [int]$Target.if_index
+        was_dhcp         = ($staticV4.Count -eq 0)
+        was_dhcp_v6      = ($staticV6.Count -eq 0)
+        static_ipv4      = @($staticV4)
+        static_ipv6      = @($staticV6)
+        active_ipv4      = @($activeV4)
+        active_ipv6      = @($activeV6)
+        registry_path    = $tcpPath
+        registry_path_v6 = $tcp6Path
+        before_snapshot  = $nsReg4
     }
 }
 
 function Set-Reclaim11AdapterDns {
     param(
         [string]$InterfaceAlias,
+        [ValidateSet("IPv4", "IPv6")]
+        [string]$AddressFamily = "IPv4",
         [string[]]$ServerAddresses,
         [switch]$ResetToDhcp
     )
+    $targetObj = Get-DnsClientServerAddress -InterfaceAlias $InterfaceAlias -AddressFamily $AddressFamily -ErrorAction Stop
     if ($ResetToDhcp -or @($ServerAddresses).Count -eq 0) {
-        Set-DnsClientServerAddress -InterfaceAlias $InterfaceAlias -ResetServerAddresses -ErrorAction Stop
+        $targetObj | Set-DnsClientServerAddress -ResetServerAddresses -ErrorAction Stop
     } else {
-        Set-DnsClientServerAddress -InterfaceAlias $InterfaceAlias -ServerAddresses $ServerAddresses -ErrorAction Stop
+        $targetObj | Set-DnsClientServerAddress -ServerAddresses $ServerAddresses -ErrorAction Stop
     }
 }
 
@@ -188,10 +206,14 @@ function Invoke-Reclaim11DnsTune {
             guid            = $before.guid
             if_index        = $before.if_index
             was_dhcp        = $before.was_dhcp
+            was_dhcp_v6     = $before.was_dhcp_v6
             before_ipv4     = @($before.static_ipv4)
+            before_ipv6     = @($before.static_ipv6)
             active_ipv4     = @($before.active_ipv4)
+            active_ipv6     = @($before.active_ipv6)
             wanted_provider = $Provider
             wanted_ipv4     = @($spec.ipv4)
+            wanted_ipv6     = @($spec.ipv6)
         }
     }
 
@@ -246,11 +268,15 @@ function Invoke-Reclaim11DnsTune {
     foreach ($e in $entries) {
         try {
             if ($Provider -eq "DHCP") {
-                Set-Reclaim11AdapterDns -InterfaceAlias $e.adapter -ResetToDhcp
-                $applied += ("dns:{0}:DHCP" -f $e.adapter)
+                Set-Reclaim11AdapterDns -InterfaceAlias $e.adapter -AddressFamily IPv4 -ResetToDhcp
+                Set-Reclaim11AdapterDns -InterfaceAlias $e.adapter -AddressFamily IPv6 -ResetToDhcp
+                $applied += ("dns:{0}:DHCP(v4+v6)" -f $e.adapter)
             } else {
-                Set-Reclaim11AdapterDns -InterfaceAlias $e.adapter -ServerAddresses @($e.wanted_ipv4)
-                $applied += ("dns:{0}:{1}" -f $e.adapter, ($e.wanted_ipv4 -join ","))
+                Set-Reclaim11AdapterDns -InterfaceAlias $e.adapter -AddressFamily IPv4 -ServerAddresses @($e.wanted_ipv4)
+                if (@($e.wanted_ipv6).Count -gt 0) {
+                    Set-Reclaim11AdapterDns -InterfaceAlias $e.adapter -AddressFamily IPv6 -ServerAddresses @($e.wanted_ipv6)
+                }
+                $applied += ("dns:{0}:v4={1};v6={2}" -f $e.adapter, ($e.wanted_ipv4 -join ","), ($e.wanted_ipv6 -join ","))
             }
         } catch {
             $failed += ("dns:{0}:{1}" -f $e.adapter, $_.Exception.Message)
@@ -290,11 +316,23 @@ function Restore-Reclaim11DnsBackup {
         $alias = [string]$live[0].name
         try {
             if ([bool]$e.was_dhcp -or @($e.before_ipv4).Count -eq 0) {
-                Set-Reclaim11AdapterDns -InterfaceAlias $alias -ResetToDhcp
-                $restored += ("dns:{0}:DHCP" -f $alias)
+                Set-Reclaim11AdapterDns -InterfaceAlias $alias -AddressFamily IPv4 -ResetToDhcp
+                $restored += ("dns:{0}:v4=DHCP" -f $alias)
             } else {
-                Set-Reclaim11AdapterDns -InterfaceAlias $alias -ServerAddresses @($e.before_ipv4 | ForEach-Object { [string]$_ })
-                $restored += ("dns:{0}:{1}" -f $alias, (@($e.before_ipv4) -join ","))
+                Set-Reclaim11AdapterDns -InterfaceAlias $alias -AddressFamily IPv4 -ServerAddresses @($e.before_ipv4 | ForEach-Object { [string]$_ })
+                $restored += ("dns:{0}:v4={1}" -f $alias, (@($e.before_ipv4) -join ","))
+            }
+            $hasV6State = $e.PSObject.Properties["was_dhcp_v6"] -or $e.PSObject.Properties["before_ipv6"]
+            if ($hasV6State) {
+                $wasDhcp6 = if ($e.PSObject.Properties["was_dhcp_v6"]) { [bool]$e.was_dhcp_v6 } else { $true }
+                $before6 = @(if ($e.PSObject.Properties["before_ipv6"]) { @($e.before_ipv6 | ForEach-Object { [string]$_ }) } else { @() })
+                if ($wasDhcp6 -or $before6.Count -eq 0) {
+                    Set-Reclaim11AdapterDns -InterfaceAlias $alias -AddressFamily IPv6 -ResetToDhcp
+                    $restored += ("dns:{0}:v6=DHCP" -f $alias)
+                } else {
+                    Set-Reclaim11AdapterDns -InterfaceAlias $alias -AddressFamily IPv6 -ServerAddresses $before6
+                    $restored += ("dns:{0}:v6={1}" -f $alias, ($before6 -join ","))
+                }
             }
         } catch {
             $failed += ("dns:{0} {1}" -f $alias, $_.Exception.Message)

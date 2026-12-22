@@ -65,6 +65,17 @@ function Get-Reclaim11RestoreManifests {
     @($out | Sort-Object at, stamp -Descending)
 }
 
+$script:Reclaim11RestoreWorkerMap = @{
+    "xbox"      = @{ fn = "Restore-Reclaim11XboxBackup"; file = "xbox_cleanse.ps1" }
+    "telemetry" = @{ fn = "Restore-Reclaim11TelemetryBackup"; file = "telemetry_cleanse.ps1" }
+    "nic"       = @{ fn = "Restore-Reclaim11NicBackup"; file = "nic_tune.ps1" }
+    "latency"   = @{ fn = "Restore-Reclaim11LatencyBackup"; file = "latency_bake.ps1" }
+    "qol"       = @{ fn = "Restore-Reclaim11QolBackup"; file = "qol_pack.ps1" }
+    "dns"       = @{ fn = "Restore-Reclaim11DnsBackup"; file = "dns_tune.ps1" }
+    "apps"      = @{ fn = "Restore-Reclaim11AppsBackup"; file = "apps_pack.ps1" }
+    "safe"      = @{ fn = "Restore-Reclaim11NoobBackup"; file = "noob_cleanse.ps1" }
+}
+
 function Restore-Reclaim11ByKind {
     param(
         $Item,
@@ -82,6 +93,12 @@ function Restore-Reclaim11ByKind {
     }
     $kind = [string]$Item.kind
     $path = [string]$Item.path
+    if ($script:Reclaim11RestoreWorkerMap.ContainsKey($kind)) {
+        $spec = $script:Reclaim11RestoreWorkerMap[$kind]
+        if (-not (Get-Command $spec.fn -ErrorAction SilentlyContinue)) {
+            . (Resolve-Reclaim11Worker -Name $spec.file -Root $Root)
+        }
+    }
     switch ($kind) {
         "xbox" { return Restore-Reclaim11XboxBackup -Manifest $path -Root $Root }
         "telemetry" { return Restore-Reclaim11TelemetryBackup -Manifest $path -Root $Root }
@@ -135,7 +152,14 @@ function Restore-Reclaim11Selected {
 
 if ($MyInvocation.InvocationName -ne ".") {
     $kinds = @("xbox", "telemetry", "nic", "latency", "qol", "dns", "apps", "safe")
-    $plan = Restore-Reclaim11Selected -Kinds $kinds -WhatIf:$WhatIf
+    $root = Get-Reclaim11Root
+    foreach ($k in $kinds) {
+        $spec = $script:Reclaim11RestoreWorkerMap[$k]
+        if (-not (Get-Command $spec.fn -ErrorAction SilentlyContinue)) {
+            . (Resolve-Reclaim11Worker -Name $spec.file -Root $root)
+        }
+    }
+    $plan = Restore-Reclaim11Selected -Kinds $kinds -Root $root -WhatIf:$WhatIf
     $plan | ConvertTo-Json -Depth 6
     if (@($plan.failed).Count -gt 0) { exit 1 }
 }

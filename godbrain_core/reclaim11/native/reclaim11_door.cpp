@@ -328,6 +328,7 @@ struct DoorApp {
 
     std::mutex work_mu;
     HANDLE active_job = nullptr;
+    bool cancel_requested = false;
     std::atomic<bool> busy{false};
     std::thread worker;
 
@@ -381,6 +382,7 @@ struct DoorApp {
 
     void stop_active_work() {
         std::lock_guard<std::mutex> lk(work_mu);
+        cancel_requested = true;
         if (active_job) {
             TerminateJobObject(active_job, 1);
             CloseHandle(active_job);
@@ -391,6 +393,10 @@ struct DoorApp {
     void run_pwsh_worker(const std::wstring& label, const std::wstring& script_rel, const std::vector<std::wstring>& extra_args) {
         if (busy.exchange(true)) return;
         if (worker.joinable()) worker.join();
+        {
+            std::lock_guard<std::mutex> lk(work_mu);
+            cancel_requested = false;
+        }
         set_buttons_enabled(false);
 
         fs::path script_path = kit_root / script_rel;
@@ -432,11 +438,22 @@ struct DoorApp {
             SetHandleInformation(read_pipe.h, HANDLE_FLAG_INHERIT, 0);
 
             HANDLE job = CreateJobObjectW(nullptr, nullptr);
-            if (job) {
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-                jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            if (!job) {
+                post_log(L"[ERROR] CreateJobObjectW failed.\n");
+                PostMessageW(hwnd, WM_APP_WORK_DONE, 1, 0);
+                return;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            {
                 std::lock_guard<std::mutex> lk(work_mu);
+                if (cancel_requested) {
+                    CloseHandle(job);
+                    post_log(L"[CANCELLED] Worker cancelled before launch.\n");
+                    PostMessageW(hwnd, WM_APP_WORK_DONE, 1, 0);
+                    return;
+                }
                 active_job = job;
             }
 
@@ -466,9 +483,23 @@ struct DoorApp {
 
             ScopedHandle proc(pi.hProcess);
             ScopedHandle thr(pi.hThread);
+            bool assigned = false;
+            bool cancelled = false;
             {
                 std::lock_guard<std::mutex> lk(work_mu);
-                if (active_job) AssignProcessToJobObject(active_job, proc.h);
+                cancelled = cancel_requested || (active_job == nullptr);
+                if (!cancelled) {
+                    assigned = (AssignProcessToJobObject(active_job, proc.h) != FALSE);
+                }
+            }
+            if (cancelled || !assigned) {
+                TerminateProcess(proc.h, 1);
+                WaitForSingleObject(proc.h, 5000);
+                stop_active_work();
+                post_log(cancelled ? L"[CANCELLED] Worker terminated before resume.\n"
+                                   : L"[ERROR] AssignProcessToJobObject failed; child terminated.\n");
+                PostMessageW(hwnd, WM_APP_WORK_DONE, 1, 0);
+                return;
             }
             ResumeThread(thr.h);
 
@@ -645,6 +676,7 @@ LRESULT CALLBACK door_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                 0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CTRL_LOG_EDIT)), nullptr, nullptr);
             SendMessageW(app->log_edit, WM_SETFONT, reinterpret_cast<WPARAM>(app->font_mono), TRUE);
+            SendMessageW(app->log_edit, EM_SETLIMITTEXT, 0, 0);
 
             app->set_buttons_enabled(true);
             layout_controls(hwnd, app);
@@ -867,9 +899,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show_cmd) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool self_test = false;
+    bool no_elevate = false;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
-            if (std::wstring(argv[i]) == L"--self-test") self_test = true;
+            std::wstring arg(argv[i]);
+            if (arg == L"--self-test") self_test = true;
+            if (arg == L"--no-elevate") no_elevate = true;
         }
         LocalFree(argv);
     }
@@ -879,6 +914,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show_cmd) {
 
     wchar_t exe_buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    if (!no_elevate && !is_process_admin()) {
+        HINSTANCE rc = ShellExecuteW(nullptr, L"runas", exe_buf, L"--no-elevate", nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(rc) > 32) {
+            return 0;
+        }
+    }
     DoorApp app{};
     app.kit_root = resolve_kit_root(fs::path(exe_buf).parent_path());
     app.pwsh_path = resolve_pwsh_path();

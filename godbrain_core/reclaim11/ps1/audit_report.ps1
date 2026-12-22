@@ -429,7 +429,7 @@ function Export-Reclaim11AuditReport {
         $OutDir = Join-Path $env:SystemDrive.TrimEnd("\") "reclaim11\audit"
     }
     if (-not (Test-Path -LiteralPath $OutDir)) {
-        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+        $null = [System.IO.Directory]::CreateDirectory($OutDir)
     }
     $snap = Get-Reclaim11AuditSnapshot -Root $Root
     $diff = $null
@@ -438,7 +438,8 @@ function Export-Reclaim11AuditReport {
                 elseif (-not $SaveBaseline -and (Test-Path -LiteralPath $defaultBaseline)) { $defaultBaseline }
                 else { "" }
     if ($baseFile -and (Test-Path -LiteralPath $baseFile)) {
-        $before = Get-Content -LiteralPath $baseFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $beforeRaw = Get-Content -LiteralPath $baseFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $before = if ($beforeRaw.PSObject.Properties["snapshot"]) { $beforeRaw.snapshot } else { $beforeRaw }
         $diff = Compare-Reclaim11AuditSnapshots -Before $before -After $snap
     }
 

@@ -257,6 +257,8 @@ function Invoke-Reclaim11AppsPack {
     $manifest | Add-Member -NotePropertyName what_if -NotePropertyValue $false
     $manifest | Add-Member -NotePropertyName mutate -NotePropertyValue $true
     $manifest | Add-Member -NotePropertyName manifest_path -NotePropertyValue $manPath
+    $manifest | Add-Member -NotePropertyName applied -NotePropertyValue @()
+    $manifest | Add-Member -NotePropertyName failed -NotePropertyValue @()
     Write-Reclaim11AppsManifest -Manifest $manifest -Path $manPath
 
     $newly = @()
@@ -276,11 +278,11 @@ function Invoke-Reclaim11AppsPack {
         } catch {
             $failed += ("install:{0}:{1}" -f $id, $_.Exception.Message)
         }
+        $manifest.newly_installed = @($newly)
+        $manifest.applied = @($applied)
+        $manifest.failed = @($failed)
+        Write-Reclaim11AppsManifest -Manifest $manifest -Path $manPath
     }
-    $manifest.newly_installed = @($newly)
-    $manifest | Add-Member -NotePropertyName applied -NotePropertyValue $applied
-    $manifest | Add-Member -NotePropertyName failed -NotePropertyValue $failed
-    Write-Reclaim11AppsManifest -Manifest $manifest -Path $manPath
     $manifest
 }
 
