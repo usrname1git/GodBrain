@@ -209,8 +209,14 @@
         <Button x:Name="BtnNoobIntelNic" Content="INTEL RSS / BUFFERS" MinHeight="44" Margin="0"
                 ToolTip="Separate I225-V/I226-V profile: expose RSS and Rx/Tx256, restore PnPCapabilities24. Preview and backup first; no automatic restart."/>
       </UniformGrid>
-      <Button x:Name="BtnNoobLatency" Content="LATENCY BAKE  (BCD + mouse + NVIDIA + power)" MinHeight="44" Margin="0,0,0,8"/>
-      <Button x:Name="BtnNoobRustDesk" Content="INSTALL RUSTDESK TO GET REMOTE SUPPORT" MinHeight="44" Margin="0,0,0,8"/>
+      <UniformGrid Columns="2" Margin="0,0,0,8">
+        <Button x:Name="BtnNoobLatency" Content="LATENCY BAKE  (BCD + mouse + NVIDIA + power)" MinHeight="44"/>
+        <Button x:Name="BtnNoobQol" Content="ANTI-OEM + W11 QOL  (WPBT, AI off, End Task)" MinHeight="44" Margin="0"/>
+      </UniformGrid>
+      <UniformGrid Columns="2" Margin="0,0,0,8">
+        <Button x:Name="BtnNoobPalette" Content="DESK PALETTE  (Alt+Space 0-VRAM Search)" MinHeight="44"/>
+        <Button x:Name="BtnNoobRustDesk" Content="INSTALL RUSTDESK  (Remote Support)" MinHeight="44" Margin="0"/>
+      </UniformGrid>
       <Button x:Name="BtnNoobSafe" Content="SAFE CLEANSE  (needs WinPE receipt)" MinHeight="44" IsEnabled="False"/>
     </StackPanel>
   </DockPanel>
@@ -218,9 +224,11 @@
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
         <Button x:Name="BtnExpertBack" Content="SWITCH DOOR" MinWidth="110" Height="34"/>
-        <Button x:Name="BtnScan" Content="SCAN" MinWidth="80" Height="34"/>
-        <Button x:Name="BtnPrep" Content="PREP MEDIA" MinWidth="104" Height="34"/>
-        <Button x:Name="BtnRustDesk" Content="RUSTDESK" MinWidth="100" Height="34"/>
+        <Button x:Name="BtnScan" Content="SCAN" MinWidth="74" Height="34"/>
+        <Button x:Name="BtnPrep" Content="PREP MEDIA" MinWidth="98" Height="34"/>
+        <Button x:Name="BtnPalette" Content="PALETTE (Alt+Space)" MinWidth="136" Height="34"
+                ToolTip="Launch GodBrain Desk Palette: 0.0 MB VRAM native Win32/GDI Alt+Space search, DDC/CI monitor controls &amp; services."/>
+        <Button x:Name="BtnRustDesk" Content="RUSTDESK" MinWidth="92" Height="34"/>
         <Button x:Name="BtnIntelNic" Content="INTEL RSS / BUFFERS" MinWidth="148" Height="34" Margin="0"
                 ToolTip="Separate I225-V/I226-V profile; preview then confirm. Not part of RUN ALL FIXES. Restore through NIC backups."/>
       </StackPanel>
@@ -316,6 +324,15 @@
               <StackPanel Margin="0,0,10,0">
                 <TextBlock Text="Latency bake" FontWeight="SemiBold"/>
                 <TextBlock Text="BCD + mouse 200 + NVIDIA + USB/ASPM" Foreground="#9EB1CB" FontSize="11" TextWrapping="Wrap"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <Border x:Name="RowQol" Style="{StaticResource ActionRow}">
+            <DockPanel>
+              <ToggleButton x:Name="BtnQol" Style="{StaticResource BiosToggle}" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+              <StackPanel Margin="0,0,10,0">
+                <TextBlock Text="Anti-OEM + W11 QoL" FontWeight="SemiBold"/>
+                <TextBlock Text="Block WPBT, AI/Recall/Copilot off, End Task, This PC (restore.json)" Foreground="#9EB1CB" FontSize="11" TextWrapping="Wrap"/>
               </StackPanel>
             </DockPanel>
           </Border>

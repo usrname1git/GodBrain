@@ -25,6 +25,7 @@ $here = Get-Reclaim11Root
 . (Join-Path $ps1Dir "telemetry_cleanse.ps1")
 . (Join-Path $ps1Dir "nic_tune.ps1")
 . (Join-Path $ps1Dir "latency_bake.ps1")
+. (Join-Path $ps1Dir "qol_pack.ps1")
 . (Join-Path $ps1Dir "install_pwsh.ps1")
 . (Join-Path $ps1Dir "rustdesk.ps1")
 . (Join-Path $ps1Dir "restore.ps1")
@@ -70,6 +71,8 @@ if ($Test) {
     Write-Host (Format-Reclaim11TestReport -Plan $nic -Title "nic_tune")
     $lat = Invoke-Reclaim11LatencyBake -Root $here -WhatIf
     Write-Host (Format-Reclaim11TestReport -Plan $lat -Title "latency_bake")
+    $qol = Invoke-Reclaim11QolPack -Root $here -WhatIf
+    Write-Host (Format-Reclaim11TestReport -Plan $qol -Title "qol_pack")
     $rd = Install-Reclaim11RustDesk -Root $here -WhatIf -PasswordMode one-time -InstallService
     Write-Host (Format-Reclaim11TestReport -Plan $rd -Title "rustdesk")
     if ($OutJson) {
@@ -82,6 +85,7 @@ if ($Test) {
             safe    = $safe
             nic     = $nic
             latency = $lat
+            qol     = $qol
             rustdesk = $rd
         }
         Write-Reclaim11InventoryFile -Inventory $bundle -Path $OutJson | Out-Null
@@ -213,6 +217,7 @@ $btnXbox = Get-Ui BtnXbox
 $btnTelemetry = Get-Ui BtnTelemetry
 $btnNic = Get-Ui BtnNic
 $btnLatency = Get-Ui BtnLatency
+$btnQol = Get-Ui BtnQol
 $btnKill = Get-Ui BtnKill
 $btnReaper = Get-Ui BtnReaper
 $btnRun  = Get-Ui BtnRun
@@ -241,8 +246,11 @@ $btnNoobNic = Get-Ui BtnNoobNic
 $btnNoobIntelNic = Get-Ui BtnNoobIntelNic
 $btnIntelNic = Get-Ui BtnIntelNic
 $btnNoobLatency = Get-Ui BtnNoobLatency
+$btnNoobQol = Get-Ui BtnNoobQol
+$btnNoobPalette = Get-Ui BtnNoobPalette
 $btnNoobRustDesk = Get-Ui BtnNoobRustDesk
 $btnNoobSafe = Get-Ui BtnNoobSafe
+$btnPalette = Get-Ui BtnPalette
 $btnRustDesk = Get-Ui BtnRustDesk
 $actionsHeader = Get-Ui ActionsHeader
 $actionsHint = Get-Ui ActionsHint
@@ -274,6 +282,7 @@ Add-Reclaim11RowToggle (Get-Ui RowXbox) $btnXbox
 Add-Reclaim11RowToggle (Get-Ui RowTelemetry) $btnTelemetry
 Add-Reclaim11RowToggle (Get-Ui RowNic) $btnNic
 Add-Reclaim11RowToggle (Get-Ui RowLatency) $btnLatency
+Add-Reclaim11RowToggle (Get-Ui RowQol) $btnQol
 Add-Reclaim11RowToggle (Get-Ui RowKill) $btnKill
 Add-Reclaim11RowToggle (Get-Ui RowReaper) $btnReaper
 Add-Reclaim11RowToggle (Get-Ui RowHideCaptures) $togHideCaptures
@@ -298,6 +307,7 @@ function Apply-Reclaim11ExpertGates {
     $btnTelemetry.IsEnabled = $true
     $btnNic.IsEnabled = $true
     $btnLatency.IsEnabled = $true
+    $btnQol.IsEnabled = $true
     $btnKill.IsEnabled = $pe
     if (-not $pe) { $btnKill.IsChecked = $false }
     $btnReaper.IsEnabled = $pe
@@ -374,6 +384,7 @@ function Show-Reclaim11Door {
         $btnTelemetry.IsEnabled = [bool]$kinds["telemetry"]
         $btnNic.IsEnabled = [bool]$kinds["nic"]
         $btnLatency.IsEnabled = [bool]$kinds["latency"]
+        $btnQol.IsEnabled = [bool]$kinds["qol"]
         $btnKill.IsEnabled = $false
         $btnReaper.IsEnabled = $false
         if (-not $btnSafe.IsEnabled) { $btnSafe.IsChecked = $false }
@@ -381,6 +392,7 @@ function Show-Reclaim11Door {
         if (-not $btnTelemetry.IsEnabled) { $btnTelemetry.IsChecked = $false }
         if (-not $btnNic.IsEnabled) { $btnNic.IsChecked = $false }
         if (-not $btnLatency.IsEnabled) { $btnLatency.IsChecked = $false }
+        if (-not $btnQol.IsEnabled) { $btnQol.IsChecked = $false }
         $btnKill.IsChecked = $false
         $btnReaper.IsChecked = $false
     } elseif ($Name -eq "expert") {
@@ -469,6 +481,7 @@ function Get-Reclaim11RestoreKindsFromTicks {
     if ([bool]$btnTelemetry.IsEnabled -and [bool]$btnTelemetry.IsChecked) { $kinds += "telemetry" }
     if ([bool]$btnNic.IsEnabled -and [bool]$btnNic.IsChecked) { $kinds += "nic" }
     if ([bool]$btnLatency.IsEnabled -and [bool]$btnLatency.IsChecked) { $kinds += "latency" }
+    if ([bool]$btnQol.IsEnabled -and [bool]$btnQol.IsChecked) { $kinds += "qol" }
     $kinds
 }
 
@@ -502,11 +515,12 @@ $btnRun.Add_Click({
         $doTelemetry = [bool]$btnTelemetry.IsChecked
         $doNic = [bool]$btnNic.IsChecked
         $doLatency = [bool]$btnLatency.IsChecked
+        $doQol = [bool]$btnQol.IsChecked
         $doKill = [bool]$btnKill.IsChecked
         $doReaper = [bool]$btnReaper.IsChecked
         $removeWu = if ($doReaper) { Get-Reclaim11RemoveWindowsUpdate } else { $false }
-        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doKill -or $doReaper)) {
-            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
+        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doQol -or $doKill -or $doReaper)) {
+            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Anti-OEM QoL, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
             return
         }
         $unlocked = $false
@@ -585,6 +599,16 @@ $btnRun.Add_Click({
                 [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 latency bake") | Out-Null
             }
         }
+        if ($doQol) {
+            try {
+                $plan = Invoke-Reclaim11QolPack -Root $here
+                Add-Log (Format-Reclaim11ActionReport -Plan $plan -Title "Anti-OEM/QoL")
+                Add-Log ("manifest {0}" -f $plan.manifest_path)
+            } catch {
+                Add-Log ("QOL FAIL  {0}" -f $_.Exception.Message)
+                [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 Anti-OEM + QoL") | Out-Null
+            }
+        }
         if ($doKill) {
             try {
                 $plan = Invoke-Reclaim11KillingBlows -Root $here
@@ -644,10 +668,11 @@ $btnTest.Add_Click({
         $doTelemetry = [bool]$btnTelemetry.IsChecked
         $doNic = [bool]$btnNic.IsChecked
         $doLatency = [bool]$btnLatency.IsChecked
+        $doQol = [bool]$btnQol.IsChecked
         $doKill = [bool]$btnKill.IsChecked
         $doReaper = [bool]$btnReaper.IsChecked
-        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doKill -or $doReaper)) {
-            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
+        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doQol -or $doKill -or $doReaper)) {
+            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Anti-OEM QoL, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
             return
         }
         Add-Log "TEST ONLY (DeviceCleanupCmd -t). mutate=false."
@@ -671,6 +696,10 @@ $btnTest.Add_Click({
         if ($doLatency) {
             $plan = Invoke-Reclaim11LatencyBake -Root $here -WhatIf
             Add-Log (Format-Reclaim11TestReport -Plan $plan -Title "latency_bake")
+        }
+        if ($doQol) {
+            $plan = Invoke-Reclaim11QolPack -Root $here -WhatIf
+            Add-Log (Format-Reclaim11TestReport -Plan $plan -Title "qol_pack")
         }
         if ($doKill) {
             $plan = Invoke-Reclaim11KillingBlows -Root $here -WhatIf
@@ -714,7 +743,7 @@ $btnDoorRestoreAll.Add_Click({
     if ($q -ne "Yes") { return }
     $script:ProcessRunning = $true
     try {
-        $plan = Restore-Reclaim11Selected -Kinds @("xbox", "telemetry", "nic", "latency", "safe") -Root $here
+        $plan = Restore-Reclaim11Selected -Kinds @("xbox", "telemetry", "nic", "latency", "qol", "safe") -Root $here
         $msg = ("Restored {0} manifest(s). Failed {1}." -f @($plan.items).Count, @($plan.failed).Count)
         if (@($plan.failed).Count -gt 0) { $msg = $msg + "`n`n" + (@($plan.failed) -join "`n") }
         [System.Windows.MessageBox]::Show($msg, "Reclaim11 Restore Everything") | Out-Null
@@ -748,6 +777,8 @@ $btnNoobTest.Add_Click({
         Add-NoobLog (Format-Reclaim11TestReport -Plan $nic -Title "nic")
         $lat = Invoke-Reclaim11LatencyBake -Root $here -WhatIf
         Add-NoobLog (Format-Reclaim11TestReport -Plan $lat -Title "latency")
+        $qol = Invoke-Reclaim11QolPack -Root $here -WhatIf
+        Add-NoobLog (Format-Reclaim11TestReport -Plan $qol -Title "qol")
         $pe = $false
         if ($script:LastInventory -and $script:LastInventory.gates) {
             $pe = [bool]$script:LastInventory.gates.killing_blows
@@ -791,6 +822,11 @@ $btnNoobFix.Add_Click({
             Add-NoobLog (Format-Reclaim11ActionReport -Plan $plan -Title "Latency/NVIDIA")
             Add-NoobLog ("latency  {0}" -f $plan.manifest_path)
         } catch { Add-NoobLog ("LATENCY FAIL  {0}" -f $_.Exception.Message) }
+        try {
+            $plan = Invoke-Reclaim11QolPack -Root $here
+            Add-NoobLog (Format-Reclaim11ActionReport -Plan $plan -Title "Anti-OEM/QoL")
+            Add-NoobLog ("qol  {0}" -f $plan.manifest_path)
+        } catch { Add-NoobLog ("QOL FAIL  {0}" -f $_.Exception.Message) }
     } finally { $script:ProcessRunning = $false }
 })
 
@@ -885,6 +921,39 @@ $btnNoobLatency.Add_Click({
         [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 latency bake") | Out-Null
     } finally { $script:ProcessRunning = $false }
 })
+
+$btnNoobQol.Add_Click({
+    if ($script:ProcessRunning) { return }
+    $q = [System.Windows.MessageBox]::Show(
+        "Anti-OEM + W11 QoL Pack: block BIOS WPBT injection, disable Windows AI/Recall/Copilot & Activity Feed, enable Taskbar End Task, open Explorer to This PC, strip Start/Explorer ads. restore.json first. Continue?",
+        "Reclaim11 ANTI-OEM + W11 QOL",
+        "YesNo",
+        "Warning")
+    if ($q -ne "Yes") { return }
+    $script:ProcessRunning = $true
+    try {
+        $plan = Invoke-Reclaim11QolPack -Root $here
+        Add-NoobLog (Format-Reclaim11ActionReport -Plan $plan -Title "Anti-OEM/QoL")
+        Add-NoobLog ("qol  {0}" -f $plan.manifest_path)
+    } catch {
+        Add-NoobLog ("QOL FAIL  {0}" -f $_.Exception.Message)
+        [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 Anti-OEM + QoL") | Out-Null
+    } finally { $script:ProcessRunning = $false }
+})
+
+function Invoke-Reclaim11DeskPaletteUi {
+    try {
+        $res = Start-Reclaim11DeskPalette -Root $here
+        $msg = "Desk Palette launched (Alt+Space, 0.0 MB VRAM): $($res.exe_path)"
+        if ($script:UiDoor -eq "noob") { Add-NoobLog $msg } else { Add-Log $msg }
+    } catch {
+        $msg = "DESK PALETTE  $($_.Exception.Message)"
+        if ($script:UiDoor -eq "noob") { Add-NoobLog $msg } else { Add-Log $msg }
+        [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 Desk Palette") | Out-Null
+    }
+}
+if ($btnNoobPalette) { $btnNoobPalette.Add_Click({ Invoke-Reclaim11DeskPaletteUi }) }
+if ($btnPalette) { $btnPalette.Add_Click({ Invoke-Reclaim11DeskPaletteUi }) }
 
 $btnNoobTel.Add_Click({
     if ($script:ProcessRunning) { return }
