@@ -39,7 +39,7 @@ if ($OutZip -match 'Reclaim11-kit-v\d+\.zip$' -and $OutZip -notmatch ("Reclaim11
 if ($BuildNative) {
     $buildDoor = Join-Path $PSScriptRoot "Build-Reclaim11Door.ps1"
     if (-not (Test-Path -LiteralPath $buildDoor)) { throw "New-Reclaim11KitZip: missing $buildDoor" }
-    & $buildDoor -RepoRoot (Split-Path -Parent $PSScriptRoot)
+    & $buildDoor -RepoRoot $RepoRoot
     if ($LASTEXITCODE -ne 0) { throw "New-Reclaim11KitZip: Build-Reclaim11Door.ps1 failed" }
 }
 
@@ -89,6 +89,9 @@ Copy-Item -LiteralPath (Join-Path $kit "README.md") -Destination (Join-Path $sta
 Copy-Item -LiteralPath (Join-Path $kit "native\reclaim11_door.cpp") -Destination (Join-Path $stage "native\reclaim11_door.cpp") -Force
 
 $doorExe = Join-Path $kit "reclaim11-door.exe"
+if ($BuildNative -and -not (Test-Path -LiteralPath $doorExe)) {
+    throw "New-Reclaim11KitZip: -BuildNative was set but missing $doorExe"
+}
 if (Test-Path -LiteralPath $doorExe) {
     Assert-Reclaim11MzBinary -Path $doorExe -Label "reclaim11-door.exe"
     Copy-Item -LiteralPath $doorExe -Destination (Join-Path $stage "reclaim11-door.exe") -Force
