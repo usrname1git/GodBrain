@@ -26,7 +26,14 @@ param(
     [switch]$Force,
     [switch]$RedoUnlocked,
     [switch]$Recheck,
-    [switch]$SkipDemucs
+    [switch]$SkipDemucs,
+    [string]$AlignLyrics = "",
+    [string]$ExportDiffs = "",
+    [string]$ConsentId = "",
+    [string]$Root = "",
+    [string]$Model = "",
+    [string]$IgnorePattern = "",
+    [switch]$NoWordTimestamps
 )
 $ErrorActionPreference = "Stop"
 $pyFile = Join-Path $PSScriptRoot "lyrics_loop.py"
@@ -51,6 +58,13 @@ if ($Force) { $pyArgs += "--force" }
 if ($RedoUnlocked) { $pyArgs += "--redo-unlocked" }
 if ($Recheck) { $pyArgs += "--recheck" }
 if ($SkipDemucs) { $pyArgs += "--skip-demucs" }
+if ($AlignLyrics) { $pyArgs += @("--align-lyrics", $AlignLyrics) }
+if ($ExportDiffs) { $pyArgs += @("--export-diffs", $ExportDiffs) }
+if ($ConsentId) { $pyArgs += @("--consent-id", $ConsentId) }
+if ($Root) { $pyArgs += @("--root", $Root) }
+if ($Model) { $pyArgs += @("--model", $Model) }
+if ($IgnorePattern) { $pyArgs += @("--ignore-pattern", $IgnorePattern) }
+if ($NoWordTimestamps) { $pyArgs += "--no-word-timestamps" }
 Write-Host "lyrics_loop $($pyArgs -join ' ')"
 & $python @pyArgs
 if ($LASTEXITCODE -ne 0) { throw "lyrics_loop failed $LASTEXITCODE" }
