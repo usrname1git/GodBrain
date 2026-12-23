@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import os
 import re
 import shutil
@@ -370,6 +371,8 @@ def preserve_locks(new_segs, old_locked):
                     n["asr_text"] = old["asr_text"]
                 if old.get("words"):
                     n["words"] = [dict(w) for w in old["words"]]
+                elif norm(old.get("text") or "") != norm(n.get("asr_text") or ""):
+                    n.pop("words", None)
                 if old.get("aligned"):
                     n["aligned"] = True
                 n["agree"] = max(float(n.get("agree") or 0), float(old.get("agree") or 1))
@@ -415,6 +418,8 @@ def apply_rewrite(segs, spec: str):
             if overlap(s["t0"], s["t1"], a, b) > 0.2:
                 if "asr_text" not in s:
                     s["asr_text"] = s["text"]
+                if s["text"] != text:
+                    s.pop("words", None)
                 s["text"] = text
                 s["locked"] = True
                 s["agree"] = 1.0
@@ -897,14 +902,14 @@ def align_known_lyrics(known_text: str, asr_segments) -> list[dict]:
                 idx = last_a + 1 + off
                 word_times[idx] = (t_start + off * step, t_start + (off + 1) * step)
 
-    # Enforce strict monotonic non-decreasing timestamps.
+    # Enforce strict monotonic, non-overlapping timestamps so exporters never clip or drop lines.
     cursor = 0.0
     for idx in range(n):
         t0, t1 = word_times[idx]
         t0 = max(cursor, t0)
         t1 = max(t0 + 0.02, t1)
         word_times[idx] = (round(t0, 3), round(t1, 3))
-        cursor = t0
+        cursor = round(t1, 3)
 
     # Regroup back into artist lines and capture overlapping ASR text for correction-diff tracking.
     by_line: list[list[int]] = [[] for _ in raw_lines]
@@ -1010,15 +1015,16 @@ def export_correction_diffs(
 ) -> list[dict]:
     records = build_correction_diffs(state, consent_id=consent_id, track_id=track_id)
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    wav_src = Path(state.get("wav") or "")
-    if audio_slices_dir is not None and wav_src.exists():
+    wav_raw = str(state.get("wav") or "").strip()
+    if audio_slices_dir is not None and wav_raw and Path(wav_raw).is_file():
+        wav_src = Path(wav_raw)
         audio_slices_dir.mkdir(parents=True, exist_ok=True)
         for idx, rec in enumerate(records):
             slice_name = f"{rec['track_id']}_{idx:04d}_{rec['t0']:.2f}-{rec['t1']:.2f}.wav"
             dst = audio_slices_dir / slice_name
             slice_wav(wav_src, dst, max(0.0, rec["t0"] - 0.1), rec["t1"] + 0.1)
             rec["audio_slice"] = slice_name
-    lines = [json.dumps(r, ensure_ascii=False) for r in records]
+    lines = [json.dumps(r, ensure_ascii=False, allow_nan=False) for r in records]
     out_jsonl.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return records
 
@@ -1106,7 +1112,7 @@ def load_state(st: Path):
 
 def save_state(st: Path, state):
     state["segments"] = sorted(state["segments"], key=lambda s: (float(s["t0"]), float(s["t1"])))
-    st.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    serialized = json.dumps(state, indent=2, allow_nan=False)
     segs = state["segments"]
     song = state.get("song_seconds")
     preroll = state.get("preroll_seconds") or 0.0
@@ -1114,37 +1120,20 @@ def save_state(st: Path, state):
     artist = state.get("artist") or ""
     album = state.get("album") or ""
     lang = state.get("language") or "en"
+    # Render before writing state.json so any validation error leaves disk untouched.
+    srt_text = render_srt(segs, song=song, preroll=preroll)
+    lrc_text = render_lrc(segs, title=title, artist=artist, album=album, song=song, preroll=preroll, enhanced=False)
+    elrc_text = render_lrc(segs, title=title, artist=artist, album=album, song=song, preroll=preroll, enhanced=True)
+    ttml_text = render_ttml(segs, title=title, artist=artist, language=lang, song=song, preroll=preroll)
+
+    tmp_st = st.with_name(f".{st.name}.tmp")
+    tmp_st.write_text(serialized, encoding="utf-8")
+    os.replace(tmp_st, st)
     write_md(st.with_name("lyrics.md"), title, segs, state.get("timing_notes") or [])
-    write_srt(st.with_name("lyrics.srt"), segs, song, preroll)
-    write_lrc(
-        st.with_name("lyrics.lrc"),
-        segs,
-        title=title,
-        artist=artist,
-        album=album,
-        song=song,
-        preroll=preroll,
-        enhanced=False,
-    )
-    write_lrc(
-        st.with_name("lyrics.elrc"),
-        segs,
-        title=title,
-        artist=artist,
-        album=album,
-        song=song,
-        preroll=preroll,
-        enhanced=True,
-    )
-    write_ttml(
-        st.with_name("lyrics.ttml"),
-        segs,
-        title=title,
-        artist=artist,
-        language=lang,
-        song=song,
-        preroll=preroll,
-    )
+    st.with_name("lyrics.srt").write_text(srt_text, encoding="utf-8")
+    st.with_name("lyrics.lrc").write_text(lrc_text, encoding="utf-8")
+    st.with_name("lyrics.elrc").write_text(elrc_text, encoding="utf-8")
+    st.with_name("lyrics.ttml").write_text(ttml_text, encoding="utf-8")
     write_plain(st.with_name("lyrics.txt"), segs)
 
 

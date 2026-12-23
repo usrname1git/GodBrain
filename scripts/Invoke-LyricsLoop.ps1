@@ -40,7 +40,8 @@ $pyFile = Join-Path $PSScriptRoot "lyrics_loop.py"
 if (-not (Test-Path -LiteralPath $pyFile)) { throw "missing $pyFile" }
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $python) { throw "python is not on PATH (faster-whisper lives in that interpreter)" }
-$pyArgs = @($pyFile, "--name", $Name, "--language", $Language, "--hint", $Hint, "--threads", "$Threads")
+$pyArgs = @($pyFile, "--name", $Name, "--language", $Language, "--threads", "$Threads")
+if ($Hint) { $pyArgs += @("--hint", $Hint) }
 if ($Artist) { $pyArgs += @("--artist", $Artist) }
 if ($Album) { $pyArgs += @("--album", $Album) }
 if ($RecordSeconds) { $pyArgs += @("--record", "$RecordSeconds") }

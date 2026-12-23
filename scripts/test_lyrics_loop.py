@@ -106,6 +106,40 @@ class LyricsLoopTests(unittest.TestCase):
         self.assertEqual(merged[0]["text"], "ride into the night")
         self.assertEqual(merged[0]["asr_text"], "ride into the knight")
         self.assertTrue(merged[0]["edited"])
+        # Stale word timings from "knight" must be cleared so eLRC/TTML export the corrected text.
+        self.assertNotIn("words", merged[0])
+        self.assertIn("ride into the night", ll.render_lrc(merged, enhanced=True))
+        self.assertNotIn("knight", ll.render_ttml(merged))
+
+    def test_forced_alignment_never_drops_lines_on_overlapping_asr_words(self):
+        asr = [
+            {
+                "t0": 1.0,
+                "t1": 4.0,
+                "text": "stay oh go",
+                "words": [
+                    {"t0": 1.0, "t1": 3.0, "w": "stay"},
+                    {"t0": 2.0, "t1": 2.2, "w": "oh"},
+                    {"t0": 3.5, "t1": 4.0, "w": "go"},
+                ],
+            }
+        ]
+        aligned = ll.align_known_lyrics("stay\noh\ngo\n", asr)
+        self.assertEqual(len(aligned), 3)
+        cues = ll._clipped_segments(aligned)
+        self.assertEqual([c["text"] for c in cues], ["stay", "oh", "go"])
+        for i in range(len(aligned) - 1):
+            self.assertLessEqual(aligned[i]["t1"], aligned[i + 1]["t0"] + 0.01)
+
+    def test_export_correction_diffs_skips_slicing_when_wav_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_jsonl = Path(tmp) / "diffs.jsonl"
+            slices = Path(tmp) / "slices"
+            state = {"name": "NoWav", "artist": "A", "wav": "", "segments": _sample_segments()}
+            recs = ll.export_correction_diffs(state, out_jsonl, audio_slices_dir=slices)
+            self.assertEqual(len(recs), 1)
+            self.assertNotIn("audio_slice", recs[0])
+            self.assertFalse(slices.exists())
 
     def test_forced_alignment_snaps_misheard_words_and_is_monotonic(self):
         asr = [
@@ -226,10 +260,10 @@ class LyricsStudioServerTests(unittest.TestCase):
         self.thread.join(timeout=3)
         self._tmp.cleanup()
 
-    def _req(self, path: str, method: str = "GET", body: dict | None = None, auth: bool = False):
+    def _req(self, path: str, method: str = "GET", body: dict | None = None, auth: bool = False, extra_headers: dict | None = None):
         url = f"http://127.0.0.1:{self.port}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {}
+        headers = dict(extra_headers or {})
         if data is not None:
             headers["Content-Type"] = "application/json"
         if auth:
@@ -242,33 +276,78 @@ class LyricsStudioServerTests(unittest.TestCase):
             return e.code, e.read().decode("utf-8", errors="replace"), dict(e.headers)
 
     def test_tracks_export_align_save_auth_and_traversal_refusal(self):
-        code, body, _ = self._req("/api/tracks")
+        # /api/health stays open without leaking host root path
+        c_h, b_h, _ = self._req("/api/health")
+        self.assertEqual(c_h, 200)
+        h_obj = json.loads(b_h)
+        self.assertTrue(h_obj["auth_required"])
+        self.assertNotIn("root", h_obj)
+
+        # All other /api/* routes fail closed without bearer when token configured
+        for protected in (
+            "/api/tracks",
+            "/api/track/autismo/demo_track",
+            "/api/track/autismo/demo_track/export?fmt=lrc",
+            "/api/track/autismo/demo_track/export?fmt=diffs",
+            "/api/track/autismo/demo_track/audio?kind=mix",
+        ):
+            c_u, _, _ = self._req(protected)
+            self.assertEqual(c_u, 401, protected)
+
+        code, body, _ = self._req("/api/tracks", auth=True)
         self.assertEqual(code, 200)
         tracks = json.loads(body)["tracks"]
         self.assertEqual(len(tracks), 1)
         self.assertEqual(tracks[0]["id"], "autismo/demo_track")
 
-        # Export LRC / eLRC / TTML / SRT
+        # Export LRC / eLRC / TTML / SRT / diffs with auth
         for fmt, needle in [
             ("lrc", "[00:01.50] Hello darkness"),
             ("elrc", "<00:01.50> Hello"),
             ("ttml", "<tt xml:lang="),
             ("srt", "00:00:01,500 -->"),
+            ("diffs", '"schema": "lyrics-correction-v1"'),
         ]:
-            c, b, _ = self._req(f"/api/track/autismo/demo_track/export?fmt={fmt}")
+            c, b, _ = self._req(f"/api/track/autismo/demo_track/export?fmt={fmt}", auth=True)
             self.assertEqual(c, 200, fmt)
             self.assertIn(needle, b)
 
-        # Opt-in diffs require bearer when token configured
-        c_unauth, _, _ = self._req("/api/track/autismo/demo_track/export?fmt=diffs")
-        self.assertEqual(c_unauth, 401)
-        c_auth, b_diffs, _ = self._req("/api/track/autismo/demo_track/export?fmt=diffs", auth=True)
-        self.assertEqual(c_auth, 200)
-        self.assertIn('"schema": "lyrics-correction-v1"', b_diffs)
+        # RFC 9110 Range header edge cases
+        wav_size = (self.root / "autismo" / "demo_track" / "mix.wav").stat().st_size
+        c_suf, _, h_suf = self._req(
+            "/api/track/autismo/demo_track/audio?kind=mix",
+            auth=True,
+            extra_headers={"Range": "bytes=-100"},
+        )
+        self.assertEqual(c_suf, 206)
+        self.assertEqual(h_suf.get("Content-Range"), f"bytes {wav_size - 100}-{wav_size - 1}/{wav_size}")
+        c_bad0, _, _ = self._req("/api/track/autismo/demo_track/audio?kind=mix", auth=True, extra_headers={"Range": "bytes=-0"})
+        self.assertEqual(c_bad0, 416)
+        c_empty, _, _ = self._req("/api/track/autismo/demo_track/audio?kind=mix", auth=True, extra_headers={"Range": "bytes=-"})
+        self.assertEqual(c_empty, 416)
 
         # POST without auth fails closed
         c_post_unauth, _, _ = self._req("/api/track/autismo/demo_track/align", method="POST", body={"known_text": "Hello darkness my old friend"})
         self.assertEqual(c_post_unauth, 401)
+
+        # Invalid/NaN/Infinity numbers on /save return 400 and never corrupt state.json
+        for bad_seg in (
+            {"t0": "not-a-number", "t1": 2.0, "text": "x"},
+            {"t0": 1.0, "t1": "Infinity", "text": "x"},
+            {"t0": "NaN", "t1": 2.0, "text": "x"},
+        ):
+            c_bad, _, _ = self._req("/api/track/autismo/demo_track/save", method="POST", body={"segments": [bad_seg]}, auth=True)
+            self.assertEqual(c_bad, 400)
+        # state.json must still parse cleanly
+        self.assertEqual(len(ll.load_state(self.root / "autismo" / "demo_track" / "state.json")["segments"]), 2)
+
+        # Track literally named 'save' stays reachable via GET
+        save_dir = self.root / "autismo" / "save"
+        save_dir.mkdir(parents=True)
+        ll.save_state(save_dir / "state.json", {"name": "Save", "artist": "Autismo", "segments": _sample_segments()})
+        c_named, b_named, _ = self._req("/api/track/autismo/save", auth=True)
+        self.assertEqual(c_named, 200)
+        self.assertEqual(json.loads(b_named)["name"], "Save")
 
         # POST align with auth succeeds and updates state + exports
         c_align, b_align, _ = self._req(
@@ -283,7 +362,7 @@ class LyricsStudioServerTests(unittest.TestCase):
         self.assertEqual(aligned_state["segments"][1]["text"], "I've come to talk with you again")
 
         # Path traversal is rejected
-        c_trav, _, _ = self._req("/api/track/..%2F..%2FWindows/export?fmt=lrc")
+        c_trav, _, _ = self._req("/api/track/..%2F..%2FWindows/export?fmt=lrc", auth=True)
         self.assertIn(c_trav, (400, 404))
 
     def test_non_loopback_without_token_refuses(self):

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import re
 import urllib.parse
@@ -136,13 +137,14 @@ STUDIO_HTML = """<!DOCTYPE html>
 <header>
   <div class="brand">GodBrain Lyrics Sync Studio</div>
   <div class="toolbar">
+    <button id="btnAuth" style="display:none">Set Token</button>
     <button id="btnAlignDrawer">Forced Align Lyrics</button>
     <button id="btnSave" class="primary">Save &amp; Rebuild Exports</button>
-    <a id="dlLrc" class="btn" href="#">LRC</a>
-    <a id="dlElrc" class="btn" href="#">eLRC (Word)</a>
-    <a id="dlTtml" class="btn" href="#">TTML</a>
-    <a id="dlSrt" class="btn" href="#">SRT</a>
-    <a id="dlDiffs" class="btn" href="#">Opt-In Diffs JSONL</a>
+    <button id="dlLrc">LRC</button>
+    <button id="dlElrc">eLRC (Word)</button>
+    <button id="dlTtml">TTML</button>
+    <button id="dlSrt">SRT</button>
+    <button id="dlDiffs">Opt-In Diffs JSONL</button>
   </div>
 </header>
 <div class="layout">
@@ -179,17 +181,58 @@ STUDIO_HTML = """<!DOCTYPE html>
 let currentId = null;
 let currentState = null;
 let audioKind = "mix";
+let apiToken = sessionStorage.getItem("lyrics_studio_token") || "";
+let audioBlobUrl = null;
 const player = document.getElementById("player");
 const statusEl = document.getElementById("status");
 const karaokeEl = document.getElementById("karaoke");
 const segListEl = document.getElementById("segList");
+const btnAuth = document.getElementById("btnAuth");
 
 function setStatus(msg){ statusEl.textContent = msg; }
 function esc(s){ return String(s||"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
 function encId(id){ return id.split("/").map(encodeURIComponent).join("/"); }
+function authHeaders(extra){
+  const h = Object.assign({}, extra || {});
+  if(apiToken) h["Authorization"] = "Bearer " + apiToken;
+  return h;
+}
+async function apiFetch(url, opts){
+  const cfg = Object.assign({}, opts || {});
+  cfg.headers = authHeaders(cfg.headers);
+  const res = await fetch(url, cfg);
+  if(res.status === 401 || res.status === 403){
+    btnAuth.style.display = "inline-block";
+    setStatus("Auth required: click Set Token");
+  }
+  return res;
+}
+btnAuth.onclick = () => {
+  const val = window.prompt("Enter Studio Bearer Token:", apiToken);
+  if(val !== null){
+    apiToken = val.trim();
+    sessionStorage.setItem("lyrics_studio_token", apiToken);
+    loadTracks();
+  }
+};
+
+async function initAuth(){
+  try{
+    const res = await fetch("/api/health");
+    const h = await res.json();
+    if(h.auth_required){
+      btnAuth.style.display = "inline-block";
+      if(!apiToken){
+        const val = window.prompt("Enter Studio Bearer Token:");
+        if(val){ apiToken = val.trim(); sessionStorage.setItem("lyrics_studio_token", apiToken); }
+      }
+    }
+  }catch(_){}
+}
 
 async function loadTracks(){
-  const res = await fetch("/api/tracks");
+  const res = await apiFetch("/api/tracks");
+  if(!res.ok) return;
   const data = await res.json();
   const list = document.getElementById("trackList");
   list.innerHTML = "";
@@ -203,33 +246,53 @@ async function loadTracks(){
   if(!currentId && data.tracks.length > 0) selectTrack(data.tracks[0].id);
 }
 
-function updateDownloads(){
+async function downloadExport(fmt, ext){
   if(!currentId) return;
-  const eid = encId(currentId);
-  document.getElementById("dlLrc").href = `/api/track/${eid}/export?fmt=lrc`;
-  document.getElementById("dlElrc").href = `/api/track/${eid}/export?fmt=elrc`;
-  document.getElementById("dlTtml").href = `/api/track/${eid}/export?fmt=ttml`;
-  document.getElementById("dlSrt").href = `/api/track/${eid}/export?fmt=srt`;
-  document.getElementById("dlDiffs").href = `/api/track/${eid}/export?fmt=diffs`;
+  const res = await apiFetch(`/api/track/${encId(currentId)}/export?fmt=${encodeURIComponent(fmt)}`);
+  if(!res.ok){ setStatus("Export failed: " + res.status); return; }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = ((currentState && currentState.name) || "lyrics").replace(/[^\\w\\-]+/g,"_") + "." + ext;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+document.getElementById("dlLrc").onclick = () => downloadExport("lrc", "lrc");
+document.getElementById("dlElrc").onclick = () => downloadExport("elrc", "elrc");
+document.getElementById("dlTtml").onclick = () => downloadExport("ttml", "ttml");
+document.getElementById("dlSrt").onclick = () => downloadExport("srt", "srt");
+document.getElementById("dlDiffs").onclick = () => downloadExport("diffs", "jsonl");
 
 async function selectTrack(id){
   currentId = id;
-  const res = await fetch(`/api/track/${encId(id)}`);
+  const res = await apiFetch(`/api/track/${encId(id)}`);
+  if(!res.ok) return;
   currentState = await res.json();
   document.getElementById("curTitle").textContent = (currentState.artist ? currentState.artist + " - " : "") + (currentState.name || id);
-  updateDownloads();
-  setAudioSource(audioKind);
+  await setAudioSource(audioKind);
   renderSegments();
   loadTracks();
   setStatus(`Loaded ${currentState.segments.length} segments`);
 }
 
-function setAudioSource(kind){
+async function setAudioSource(kind){
   audioKind = kind;
   if(!currentId) return;
   const t = player.currentTime || 0;
-  player.src = `/api/track/${encId(currentId)}/audio?kind=${encodeURIComponent(kind)}`;
+  const url = `/api/track/${encId(currentId)}/audio?kind=${encodeURIComponent(kind)}`;
+  if(apiToken){
+    if(audioBlobUrl){ URL.revokeObjectURL(audioBlobUrl); audioBlobUrl = null; }
+    const res = await apiFetch(url);
+    if(!res.ok) return;
+    const blob = await res.blob();
+    audioBlobUrl = URL.createObjectURL(blob);
+    player.src = audioBlobUrl;
+  } else {
+    player.src = url;
+  }
   player.onloadedmetadata = () => { if(t > 0 && t < player.duration) player.currentTime = t; };
 }
 
@@ -256,6 +319,7 @@ function renderSegments(){
     row.querySelector('[data-f="t1"]').onchange = e => { s.t1 = parseFloat(e.target.value)||0; };
     row.querySelector('.txt').onchange = e => {
       if(s.asr_text === undefined) s.asr_text = s.text;
+      if(s.text !== e.target.value) delete s.words;
       s.text = e.target.value;
       s.edited = true;
       s.locked = true;
@@ -297,7 +361,7 @@ document.getElementById("btnAlignDrawer").onclick = () => document.getElementByI
 
 document.getElementById("btnSave").onclick = async () => {
   if(!currentId || !currentState) return;
-  const res = await fetch(`/api/track/${encId(currentId)}/save`, {
+  const res = await apiFetch(`/api/track/${encId(currentId)}/save`, {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({segments: currentState.segments})
@@ -313,7 +377,7 @@ document.getElementById("btnDoAlign").onclick = async () => {
   if(!currentId) return;
   const known = document.getElementById("knownText").value;
   if(!known.trim()){ setStatus("Paste known lyrics first"); return; }
-  const res = await fetch(`/api/track/${encId(currentId)}/align`, {
+  const res = await apiFetch(`/api/track/${encId(currentId)}/align`, {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({known_text: known})
@@ -326,7 +390,7 @@ document.getElementById("btnDoAlign").onclick = async () => {
   setStatus(`Aligned ${currentState.segments.length} lines with word timestamps`);
 };
 
-loadTracks();
+initAuth().then(loadTracks);
 </script>
 </body>
 </html>
@@ -379,18 +443,27 @@ def make_handler(root: Path, token: str = ""):
                 raise ValueError("JSON object required")
             return obj
 
-        def _parse_track_route(self, path: str) -> tuple[str, str]:
+        def _parse_track_route(self, path: str, method: str) -> tuple[str, str]:
             # /api/track/<id>[/<action>]
             rest = path[len("/api/track/") :]
-            if rest.endswith("/save"):
-                return urllib.parse.unquote(rest[: -len("/save")]), "save"
-            if rest.endswith("/align"):
-                return urllib.parse.unquote(rest[: -len("/align")]), "align"
+            full_id = urllib.parse.unquote(rest)
+            if method == "POST":
+                if rest.endswith("/save"):
+                    return urllib.parse.unquote(rest[: -len("/save")]), "save"
+                if rest.endswith("/align"):
+                    return urllib.parse.unquote(rest[: -len("/align")]), "align"
+                return full_id, "unknown"
+            # On GET, resolve exact track path first so tracks named 'save'/'audio'/'export' stay reachable.
+            try:
+                resolve_track_dir(root, full_id)
+                return full_id, "get"
+            except (ValueError, FileNotFoundError):
+                pass
             if rest.endswith("/export"):
                 return urllib.parse.unquote(rest[: -len("/export")]), "export"
             if rest.endswith("/audio"):
                 return urllib.parse.unquote(rest[: -len("/audio")]), "audio"
-            return urllib.parse.unquote(rest), "get"
+            return full_id, "get"
 
         def _serve_audio(self, wav_path: Path):
             if not wav_path.is_file():
@@ -402,18 +475,35 @@ def make_handler(root: Path, token: str = ""):
             partial = False
             if rng:
                 m = RANGE_RE.match(rng)
-                if m:
-                    s_str, e_str = m.group(1), m.group(2)
-                    if s_str:
-                        start = int(s_str)
-                    if e_str:
-                        end = min(size - 1, int(e_str))
-                    if start >= size or end < start:
+                if not m:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                s_str, e_str = m.group(1), m.group(2)
+                if not s_str and not e_str:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                if not s_str:
+                    suffix = int(e_str)
+                    if suffix <= 0 or size == 0:
                         self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                         self.send_header("Content-Range", f"bytes */{size}")
                         self.end_headers()
                         return
-                    partial = True
+                    start = max(0, size - suffix)
+                    end = size - 1
+                else:
+                    start = int(s_str)
+                    end = min(size - 1, int(e_str)) if e_str else (size - 1)
+                    if size == 0 or start >= size or end < start:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                partial = True
             length = end - start + 1
             self.send_response(HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK)
             self.send_header("Content-Type", "audio/wav")
@@ -441,13 +531,15 @@ def make_handler(root: Path, token: str = ""):
                 self._send_text(HTTPStatus.OK, STUDIO_HTML, "text/html; charset=utf-8")
                 return
             if path == "/api/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "root": str(root)})
+                self._send_json(HTTPStatus.OK, {"ok": True, "auth_required": bool(token)})
+                return
+            if path.startswith("/api/") and not self._check_auth():
                 return
             if path == "/api/tracks":
                 self._send_json(HTTPStatus.OK, {"tracks": list_tracks(root)})
                 return
             if path.startswith("/api/track/"):
-                tid, action = self._parse_track_route(path)
+                tid, action = self._parse_track_route(path, "GET")
                 try:
                     tdir = resolve_track_dir(root, tid)
                 except ValueError as e:
@@ -531,7 +623,7 @@ def make_handler(root: Path, token: str = ""):
             if not path.startswith("/api/track/"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
-            tid, action = self._parse_track_route(path)
+            tid, action = self._parse_track_route(path, "POST")
             try:
                 tdir = resolve_track_dir(root, tid)
             except ValueError as e:
@@ -556,36 +648,57 @@ def make_handler(root: Path, token: str = ""):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "segments list required"})
                     return
                 cleaned = []
-                for s in raw_segs:
-                    if not isinstance(s, dict):
-                        continue
-                    t0 = round(max(0.0, float(s.get("t0", 0.0))), 2)
-                    t1 = round(max(t0 + 0.05, float(s.get("t1", t0 + 0.5))), 2)
-                    row = {
-                        "t0": t0,
-                        "t1": t1,
-                        "text": str(s.get("text") or "").strip(),
-                        "locked": bool(s.get("locked", False)),
-                        "agree": round(float(s.get("agree", 1.0)), 3),
-                    }
-                    if s.get("asr_text") is not None:
-                        row["asr_text"] = str(s.get("asr_text"))
-                    if s.get("edited"):
-                        row["edited"] = True
-                    if s.get("aligned"):
-                        row["aligned"] = True
-                    if isinstance(s.get("words"), list):
-                        row["words"] = [
-                            {
-                                "t0": round(float(w["t0"]), 3),
-                                "t1": round(float(w["t1"]), 3),
-                                "w": str(w["w"]),
-                            }
-                            for w in s["words"]
-                            if isinstance(w, dict) and w.get("w")
-                        ]
-                    if row["text"]:
+                try:
+                    for s in raw_segs:
+                        if not isinstance(s, dict):
+                            raise ValueError("each segment must be an object")
+                        raw_t0 = float(s.get("t0", 0.0))
+                        raw_t1 = float(s.get("t1", raw_t0 + 0.5))
+                        raw_agree = float(s.get("agree", 1.0))
+                        if not (math.isfinite(raw_t0) and math.isfinite(raw_t1) and math.isfinite(raw_agree)):
+                            raise ValueError("non-finite timestamp or agree value")
+                        t0 = round(max(0.0, raw_t0), 2)
+                        t1 = round(max(t0 + 0.05, raw_t1), 2)
+                        text = str(s.get("text") or "").strip()
+                        if not text:
+                            continue
+                        row = {
+                            "t0": t0,
+                            "t1": t1,
+                            "text": text,
+                            "locked": bool(s.get("locked", False)),
+                            "agree": round(raw_agree, 3),
+                        }
+                        if s.get("asr_text") is not None:
+                            row["asr_text"] = str(s.get("asr_text"))
+                        if s.get("edited"):
+                            row["edited"] = True
+                        if s.get("aligned"):
+                            row["aligned"] = True
+                        if isinstance(s.get("words"), list):
+                            words_clean = []
+                            for w in s["words"]:
+                                if not isinstance(w, dict) or not w.get("w"):
+                                    continue
+                                wt0 = float(w["t0"])
+                                wt1 = float(w["t1"])
+                                if not (math.isfinite(wt0) and math.isfinite(wt1)):
+                                    raise ValueError("non-finite word timestamp")
+                                words_clean.append(
+                                    {
+                                        "t0": round(max(0.0, wt0), 3),
+                                        "t1": round(max(max(0.0, wt0), wt1), 3),
+                                        "w": str(w["w"]),
+                                    }
+                                )
+                            # Drop stale word timings if their text no longer matches edited line text.
+                            joined_words = " ".join(w["w"] for w in words_clean)
+                            if words_clean and ll.norm(joined_words) == ll.norm(text):
+                                row["words"] = words_clean
                         cleaned.append(row)
+                except (ValueError, TypeError, KeyError) as e:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid segment data: {e}"})
+                    return
                 state["segments"] = cleaned
                 ll.save_state(stpath, state)
                 self._send_json(HTTPStatus.OK, {"ok": True, "state": state})
