@@ -915,7 +915,7 @@ try {
         }
         Assert-True ($readme.Contains("Current AC Power Setting Index")) "README must identify the current locale-dependent parser"
     }
-    Invoke-FixtureCase "PREP prefers v14 and preserves explicit legacy ISO discovery" {
+    Invoke-FixtureCase "PREP prefers v15 and preserves explicit legacy ISO discovery" {
         $tokens = $null
         $errors = $null
         $source = Get-Content -LiteralPath (Join-Path $ps1 "Reclaim11.ps1") -Raw -Encoding UTF8
@@ -932,15 +932,15 @@ try {
                 $isoFiles -contains (Split-Path -Leaf $LiteralPath)
             }
             . ([scriptblock]::Create($helper.Extent.Text))
-            $isoFiles = @("Reclaim11-WinPE-v13.iso", "Reclaim11-WinPE-v14.iso")
+            $isoFiles = @("Reclaim11-WinPE-v14.iso", "Reclaim11-WinPE-v15.iso")
             $info = Get-Reclaim11PrepIsoPath
-            Assert-True ($info.have -and $info.iso -eq "C:\Reclaim11\Reclaim11-WinPE-v14.iso") "v14 was not preferred"
-            $isoFiles = @("Reclaim11-WinPE-v13.iso")
+            Assert-True ($info.have -and $info.iso -eq "C:\Reclaim11\Reclaim11-WinPE-v15.iso") "v15 was not preferred"
+            $isoFiles = @("Reclaim11-WinPE-v14.iso")
             $info = Get-Reclaim11PrepIsoPath
-            Assert-True ($info.have -and $info.iso -eq "C:\Reclaim11\Reclaim11-WinPE-v13.iso") "Legacy ISO discovery changed"
+            Assert-True ($info.have -and $info.iso -eq "C:\Reclaim11\Reclaim11-WinPE-v14.iso") "Legacy v14 ISO discovery changed"
             $isoFiles = @()
             $info = Get-Reclaim11PrepIsoPath
-            Assert-True (-not $info.have -and $info.want -eq "C:\Reclaim11\Reclaim11-WinPE-v14.iso") "Missing ISO did not request a v14 build"
+            Assert-True (-not $info.have -and $info.want -eq "C:\Reclaim11\Reclaim11-WinPE-v15.iso") "Missing ISO did not request a v15 build"
         }
     }
     Invoke-FixtureCase "Restore order uses exact receipt times across same-second legacy/new stamps" {

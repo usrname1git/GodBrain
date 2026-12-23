@@ -1,11 +1,13 @@
 [CmdletBinding()]
-param([string]$RepoRoot = (Split-Path $PSScriptRoot -Parent))
+param([string]$RepoRoot = $PSScriptRoot)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$source = Join-Path $RepoRoot "godbrain_core\reclaim11\native\reclaim11_door.cpp"
-$exe = Join-Path $RepoRoot "godbrain_core\reclaim11\reclaim11-door.exe"
+. (Join-Path $PSScriptRoot "Resolve-Reclaim11Kit.ps1")
+
+$source = Join-Path $Reclaim11Root "native\reclaim11_door.cpp"
+$exe = Join-Path $Reclaim11Root "reclaim11-door.exe"
 $objects = Join-Path $RepoRoot "build\reclaim11_door"
 if (-not (Test-Path -LiteralPath $source)) { throw "Missing native door source: $source" }
 New-Item -ItemType Directory -Path $objects -Force | Out-Null

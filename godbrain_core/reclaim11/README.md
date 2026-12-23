@@ -1,8 +1,8 @@
 # Reclaim11
 
-**Current standalone kit: [Reclaim11 v14](https://github.com/usrname1git/GodBrain/releases/tag/reclaim11-v14).**
+**Current standalone kit: [Reclaim11 v15](https://github.com/usrname1git/GodBrain/releases/tag/reclaim11-v15).**
 
-![Reclaim11 v14 Power User preview showing Intel RSS / BUFFERS and Keep Windows Update enabled](ui/Power_User_UI_Maximized.jpg)
+![Reclaim11 v15 Power User preview showing Old Glory theme, QoL v2, DNS Switcher, App-Pack, and Keep Windows Update enabled](ui/Power_User_UI_Maximized.jpg)
 
 *Sanitized UI preview. No host scan or repair actions were run.*
 
@@ -15,7 +15,7 @@ telemetry, NIC, Start junk, BCD timer, USB/ASPM, power registry).
 Killing blows and Grim Reaper stay locked until a WinPE receipt. Exact
 flags are under Advanced.
 
-## New in v14
+## New in v15
 
 ### Native C++ Win32 Door, QoL v2, Reversible DNS, Deterministic App-Pack & SHA-256 Audit Report
 
@@ -55,7 +55,7 @@ The ordinary NIC tuner now includes hidden declared properties via
 `-AllProperties`, reports missing RSS/buffer controls instead of skipping them
 silently, and keeps Rx and Tx matching separate. An RSS queue property without
 driver-declared choices retains its current value instead of assuming eight.
-Use the v14 kit for this action; existing extracted kits are not updated
+Use the v15 kit for this action; existing extracted kits are not updated
 automatically.
 
 ### Keep core Windows Update
@@ -121,14 +121,14 @@ pwsh -NoProfile -STA -File .\scripts\Test-Reclaim11WindowsUpdate.ps1
 - The [GUID reference](#finding-the-power-plan-and-usb-setting) distinguishes
   power schemes, subgroups, individual settings and device-specific identifiers.
   Missing settings are skipped; High Performance activation remains opt-in.
-- The standalone ZIP includes UI screenshots and v14 media-builder
+- The standalone ZIP includes UI screenshots, native `reclaim11-door.exe` + source, `apps.json`, and v15 media-builder
   defaults. Shipped PowerShell scripts use explicit UTF-8 encoding for
   Windows PowerShell 5.1 / WinPE readers. It does not include a prebuilt WinPE ISO.
 
 ## What to do
 
-1. Get `Reclaim11-kit-v14.zip` from
-   [GitHub Releases](https://github.com/usrname1git/GodBrain/releases/tag/reclaim11-v14)
+1. Get `Reclaim11-kit-v15.zip` from
+   [GitHub Releases](https://github.com/usrname1git/GodBrain/releases/tag/reclaim11-v15)
    and unzip it. Check the `.sha256` next to the zip.
 2. Double-click `Reclaim11.cmd`. You do not type `pwsh`. The `.cmd` hops
    to a hidden host so Windows Terminal does not stay as an empty black
@@ -165,7 +165,7 @@ Recommended. Photos, Calculator, Store, Notepad stay. Game Mode stays.
 The Xbox controller driver (`xboxgip`) stays.
 
 VMware CD/DVD browses the **host**. Copy
-`C:\Reclaim11\Reclaim11-WinPE-v14.iso` out of the VM, then attach that
+`C:\Reclaim11\Reclaim11-WinPE-v15.iso` out of the VM, then attach that
 host path. USB EFI is the same WinPE.
 
 ### Rails
@@ -350,13 +350,13 @@ The kit zip ships `winpe\reclaim11-stub.exe` (MZ). PREP does not need Visual Stu
 pwsh -NoProfile -File .\scripts\New-Reclaim11WinPeIso.ps1
 ```
 
-Output: `C:\Reclaim11\Reclaim11-WinPE-v14.iso`.
+Output: `C:\Reclaim11\Reclaim11-WinPE-v15.iso`.
 v1/v2 copied EXE over `.sys` and bootloop; do not attach those.
 
 ### Boot the ISO in VMware
 
 The VM CD/DVD picker browses the **host**, not the guest. Copy
-`C:\Reclaim11\Reclaim11-WinPE-v14.iso` out of the VM (shared folder or
+`C:\Reclaim11\Reclaim11-WinPE-v15.iso` out of the VM (shared folder or
 drag-drop), then VM Settings → CD/DVD → Use ISO image file → that host
 path. EFI firmware. Boot the CD (firmware menu). USB EFI passthrough of
 the PREP stick is the same WinPE; VMware USB is slow, not a kit hang.
@@ -366,12 +366,12 @@ Delete the ISO and click PREP MEDIA again after a kit update — an
 existing ISO skips the rebuild, and both ISO and USB bake scripts into
 `boot.wim`.
 
-PREP prefers the v14 filename but retains older ISO discovery for compatibility.
+PREP prefers the v15 filename but retains older ISO discovery for compatibility.
 If only an older ISO exists, it can be reused instead of rebuilt. Remove the
-outdated ISO before preparing v14; renaming an old ISO does not update its
+outdated ISO before preparing v15; renaming an old ISO does not update its
 embedded scripts.
 
-Snapshot, attach **v14**. PE **deletes** catalog
+Snapshot, attach **v15**. PE **deletes** catalog
 `drivers\WdBoot.sys` / `WdFilter.sys` / `WdNisDrv.sys` / `WdDevFlt.sys`
 (exact names, never a `Wd*.sys` glob), stubs catalog usermode EXEs,
 `reg delete` pack-A keys then Start=4 fallback, IFEO +
