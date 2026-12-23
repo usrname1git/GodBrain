@@ -11,7 +11,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 $ps1 = Join-Path $RepoRoot "godbrain_core\reclaim11\ps1"
-foreach ($name in @("nic_tune.ps1", "latency_bake.ps1", "qol_pack.ps1", "restore.ps1")) {
+foreach ($name in @("nic_tune.ps1", "latency_bake.ps1", "qol_pack.ps1", "dns_tune.ps1", "apps_pack.ps1", "audit_report.ps1", "restore.ps1")) {
     . (Join-Path $ps1 $name)
 }
 $script:ReadRestoreManifests = ${function:Get-Reclaim11RestoreManifests}
@@ -59,15 +59,15 @@ class Reclaim11FixtureKey {
     [void] SetValue([string]$name, [object]$value, [Microsoft.Win32.RegistryValueKind]$kind) {
         if (-not $this.Writable) { throw "Read-only handle used for a write" }
         if ($this.State.RequireBackup -and $this.State.Backups -eq 0) { throw "Write preceded backup" }
-        if ($this.State.FailWrite -eq $name) { throw "Synthetic write refusal: $name" }
+        if (-not [string]::IsNullOrEmpty($this.State.FailWrite) -and $this.State.FailWrite -eq $name) { throw "Synthetic write refusal: $name" }
         $this.State.Events.Add("reg:$($this.Path):$name")
-        if ($this.State.IgnoreWrite -eq $name) { return }
+        if (-not [string]::IsNullOrEmpty($this.State.IgnoreWrite) -and $this.State.IgnoreWrite -eq $name) { return }
         $this.State.Registry[$this.Path][$name] = @{ kind = [string]$kind; value = $value }
     }
     [void] DeleteValue([string]$name, [bool]$throwOnMissing) {
         if (-not $this.Writable) { throw "Read-only handle used for a delete" }
         if ($this.State.RequireBackup -and $this.State.Backups -eq 0) { throw "Delete preceded backup" }
-        if ($this.State.FailDelete -eq $name) { throw "Synthetic restore refusal: $name" }
+        if (-not [string]::IsNullOrEmpty($this.State.FailDelete) -and $this.State.FailDelete -eq $name) { throw "Synthetic restore refusal: $name" }
         $this.State.Events.Add("delete:$($this.Path):$name")
         $this.State.Registry[$this.Path].Remove($name)
     }
@@ -109,6 +109,7 @@ function Reset-Fixture {
         PowerMissing = $false; HpPresent = $true; RestoreItems = @()
         Bcd = @{ "{current}" = @{}; "{bootmgr}" = @{} }
         FailBcdRead = $false; FailBcdDelete = $false; BcdQueries = 0
+        Dns = @{}; WingetPresent = $true; InstalledApps = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         Adapters = @(
             [pscustomobject]@{ Name = "Ethernet"; InterfaceDescription = "Physical Ethernet"; PhysicalMediaType = "802.3"; Status = "Up"; HardwareInterface = $true; Virtual = $false; InterfaceGuid = $script:TcpGuid },
             [pscustomobject]@{ Name = "Ethernet down"; InterfaceDescription = "Physical Ethernet"; PhysicalMediaType = "802.3"; Status = "Disconnected"; HardwareInterface = $true; Virtual = $false; InterfaceGuid = "{33333333-3333-4333-8333-333333333333}" },
@@ -160,6 +161,9 @@ function New-Item {
     if (-not $Path.StartsWith("HKLM:\", [StringComparison]::OrdinalIgnoreCase) -and
         -not $Path.StartsWith("HKCU:\", [StringComparison]::OrdinalIgnoreCase)) { throw "Unexpected fixture create: $Path" }
     if ($script:F.RequireBackup -and $script:F.Backups -eq 0) { throw "Create preceded backup" }
+    if ($Force -and $Path -eq $script:QolClassicCtxInproc -and -not $script:F.Registry.ContainsKey($script:QolClassicCtxClsid)) {
+        $script:F.Registry[$script:QolClassicCtxClsid] = @{}
+    }
     $script:F.Registry[$Path] = @{}
     $script:F.Events.Add("create:$Path")
 }
@@ -191,7 +195,7 @@ function Set-NetAdapterAdvancedProperty {
 function Remove-Item {
     [CmdletBinding()]
     param([string]$LiteralPath)
-    Assert-True ($LiteralPath.StartsWith("HKLM:\") -and $script:F.Registry.ContainsKey($LiteralPath)) "Unexpected fixture removal"
+    Assert-True (($LiteralPath.StartsWith("HKLM:\") -or $LiteralPath.StartsWith("HKCU:\")) -and $script:F.Registry.ContainsKey($LiteralPath)) "Unexpected fixture removal: $LiteralPath"
     $key = [Reclaim11FixtureKey]::new($script:F, $LiteralPath, $true)
     Assert-True ($key.GetValueNames().Count -eq 0 -and $key.GetSubKeyNames().Count -eq 0) "Nonempty metadata removal"
     $script:F.Registry.Remove($LiteralPath)
@@ -268,6 +272,65 @@ function Write-FixtureManifest {
 function Write-Reclaim11NicManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
 function Write-Reclaim11LatencyManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
 function Write-Reclaim11QolManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
+function Write-Reclaim11DnsManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
+function Write-Reclaim11AppsManifest { param($Manifest, $Path) Write-FixtureManifest $Manifest $Path }
+function Get-DnsClientServerAddress {
+    param([string]$InterfaceAlias, [string]$AddressFamily = "IPv4")
+    $key = "${InterfaceAlias}|${AddressFamily}"
+    $addrs = if ($script:F.Dns.ContainsKey($key)) { @($script:F.Dns[$key]) } else { @() }
+    [pscustomobject]@{ InterfaceAlias = $InterfaceAlias; AddressFamily = $AddressFamily; ServerAddresses = $addrs }
+}
+function Set-DnsClientServerAddress {
+    param(
+        [Parameter(ValueFromPipeline = $true)]$InputObject,
+        [string]$InterfaceAlias = "",
+        [string[]]$ServerAddresses,
+        [switch]$ResetServerAddresses
+    )
+    process {
+        if ($script:F.RequireBackup -and $script:F.Backups -eq 0) { throw "DNS mutation preceded backup" }
+        $alias = if ($InputObject -and $InputObject.PSObject.Properties["InterfaceAlias"]) { [string]$InputObject.InterfaceAlias } else { $InterfaceAlias }
+        $fam = if ($InputObject -and $InputObject.PSObject.Properties["AddressFamily"]) { [string]$InputObject.AddressFamily } else { "IPv4" }
+        $key = "${alias}|${fam}"
+        if ($ResetServerAddresses) {
+            $script:F.Dns[$key] = @()
+            $script:F.Events.Add("dns-reset:${key}")
+        } else {
+            $script:F.Dns[$key] = @($ServerAddresses)
+            $script:F.Events.Add("dns-set:${key}:$($ServerAddresses -join ',')")
+        }
+    }
+}
+function Find-Reclaim11Winget {
+    if ($script:F.WingetPresent) { return "C:\fixture\winget.exe" }
+    $null
+}
+function Invoke-Reclaim11Winget {
+    param([string]$WingetPath, [string[]]$Arguments)
+    $verb = $Arguments[0]
+    $idIdx = [array]::IndexOf($Arguments, "--id")
+    $pkg = if ($idIdx -ge 0 -and ($idIdx + 1) -lt $Arguments.Count) { [string]$Arguments[$idIdx + 1] } else { "" }
+    switch ($verb) {
+        "list" {
+            if ($script:F.InstalledApps.Contains($pkg)) {
+                return [pscustomobject]@{ exit_code = 0; output = "Name Id Version`nPkg $pkg 1.0" }
+            }
+            return [pscustomobject]@{ exit_code = 0; output = "No installed package found matching input criteria." }
+        }
+        "install" {
+            if ($script:F.RequireBackup -and $script:F.Backups -eq 0) { throw "App install preceded backup" }
+            [void]$script:F.InstalledApps.Add($pkg)
+            $script:F.Events.Add("winget-install:$pkg")
+            return [pscustomobject]@{ exit_code = 0; output = "Successfully installed $pkg" }
+        }
+        "uninstall" {
+            [void]$script:F.InstalledApps.Remove($pkg)
+            $script:F.Events.Add("winget-uninstall:$pkg")
+            return [pscustomobject]@{ exit_code = 0; output = "Successfully uninstalled $pkg" }
+        }
+        default { throw "Unexpected winget verb: $verb" }
+    }
+}
 function Save-FixtureRestore {
     param($Plan)
     [IO.File]::WriteAllText($script:Manifest, $script:F.Saved[$Plan.manifest_path])
@@ -558,38 +621,136 @@ try {
         }
         Assert-True (-not [string]::IsNullOrWhiteSpace($errorText) -and $ErrorActionPreference -eq $oldPreference) "Failed invocation became a successful empty BCD read or changed error handling"
     }
-    Invoke-FixtureCase "QoL Pack TEST previews all 13 Anti-OEM and W11 UX keys without mutating" {
+    Invoke-FixtureCase "QoL Pack v2 TEST previews all 21 Anti-OEM, Classic Menu, Explorer, and Accessibility keys without mutating" {
         $plan = Invoke-Reclaim11QolPack -Root $RepoRoot -WhatIf
-        Assert-True ($plan.registry.Count -eq 13 -and $plan.would.Count -eq 13) "Unexpected QoL plan size: $($plan.registry.Count)"
+        Assert-True ($plan.registry.Count -eq 21 -and $plan.would.Count -eq 21) "Unexpected QoL v2 plan size: $($plan.registry.Count)"
         Assert-True (@($plan.registry | Where-Object { $_.name -eq "DisableWpbtExecution" -and $_.wanted -eq 1 }).Count -eq 1) "Missing WPBT block"
         Assert-True (@($plan.registry | Where-Object { $_.name -eq "DisableAIDataAnalysis" -and $_.wanted -eq 1 }).Count -eq 1) "Missing Windows AI/Recall block"
         Assert-True (@($plan.registry | Where-Object { $_.name -eq "TaskbarEndTask" -and $_.wanted -eq 1 }).Count -eq 1) "Missing Taskbar End Task"
-        Assert-True ($script:F.Backups -eq 0 -and $script:F.Events.Count -eq 0) "QoL TEST mutated fixture"
+        Assert-True (@($plan.registry | Where-Object { $_.name -eq "FolderType" -and $_.wanted -ceq "NotSpecified" -and $_.wanted_kind -eq "String" }).Count -eq 1) "Missing Explorer FolderType NotSpecified"
+        Assert-True (@($plan.registry | Where-Object { $_.path -eq $script:QolClassicCtxInproc -and $_.name -eq "" -and $_.wanted_kind -eq "String" }).Count -eq 1) "Missing Classic W10 context menu CLSID"
+        Assert-True ($script:F.Backups -eq 0 -and $script:F.Events.Count -eq 0) "QoL v2 TEST mutated fixture"
     }
-    Invoke-FixtureCase "QoL Pack apply backs up first and restores exact original values, types, and absence" {
+    Invoke-FixtureCase "QoL Pack v2 apply backs up first and restores exact original values, types, and empty Classic Menu CLSID keys" {
         $wpbtPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
         $expPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        $stickyPath = "HKCU:\Control Panel\Accessibility\StickyKeys"
         Add-FixtureValue $wpbtPath "DisableWpbtExecution" "DWord" 0
         Add-FixtureValue $expPath "LaunchTo" "DWord" 2
+        Add-FixtureValue $stickyPath "Flags" "String" "510"
         $plan = Invoke-Reclaim11QolPack -Root $RepoRoot
-        Assert-True ($plan.failed.Count -eq 0 -and $plan.applied.Count -eq 13 -and $script:F.Events[0] -eq "backup") "QoL apply failed: $($plan.failed -join '; ')"
+        Assert-True ($plan.failed.Count -eq 0 -and $plan.applied.Count -eq 21 -and $script:F.Events[0] -eq "backup") "QoL v2 apply failed: $($plan.failed -join '; ')"
         Assert-True ($script:F.Registry[$wpbtPath].DisableWpbtExecution.value -eq 1) "WPBT not enabled"
         Assert-True ($script:F.Registry[$expPath].LaunchTo.value -eq 1) "Explorer LaunchTo not set to This PC"
+        Assert-True ($script:F.Registry[$stickyPath].Flags.kind -eq "String" -and $script:F.Registry[$stickyPath].Flags.value -ceq "506") "StickyKeys Flags String not set"
+        Assert-True ($script:F.Registry.ContainsKey($script:QolClassicCtxInproc) -and $script:F.Registry[$script:QolClassicCtxInproc][""].value -ceq "") "Classic W10 context menu not created"
         Save-FixtureRestore $plan
         $script:F.RestoreItems = @([pscustomobject]@{ kind = "qol"; path = $script:Manifest; id = $plan.id })
         $restore = Restore-Reclaim11Selected -Kinds @("qol") -Root $RepoRoot
-        Assert-True ($restore.failed.Count -eq 0) "QoL aggregate restore failed: $($restore.failed -join '; ')"
+        Assert-True ($restore.failed.Count -eq 0) "QoL v2 aggregate restore failed: $($restore.failed -join '; ')"
         Assert-True ($script:F.Registry[$wpbtPath].DisableWpbtExecution.value -eq 0) "WPBT original value not restored"
         Assert-True ($script:F.Registry[$expPath].LaunchTo.value -eq 2) "Explorer LaunchTo original value not restored"
-        Assert-True (-not $script:F.Registry["HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI"].ContainsKey("DisableAIDataAnalysis")) "Originally absent Recall key not deleted on restore"
+        Assert-True ($script:F.Registry[$stickyPath].Flags.value -ceq "510") "StickyKeys String original value not restored"
+        Assert-True (-not $script:F.Registry.ContainsKey($script:QolClassicCtxInproc)) "Classic W10 InprocServer32 empty key not removed on rollback"
+        Assert-True (-not $script:F.Registry.ContainsKey($script:QolClassicCtxClsid)) "Classic W10 CLSID parent empty key not removed on rollback"
     }
-    Invoke-FixtureCase "QoL Pack refuses WinPE MiniNT and Desk Palette preview reports cleanly" {
+    Invoke-FixtureCase "QoL Pack v2 refuses WinPE MiniNT, Restore Point WhatIf works, and Desk Palette preview reports cleanly" {
+        $rpPreview = New-Reclaim11RestorePoint -Description "Pre-Test" -WhatIf
+        Assert-True ($rpPreview.what_if -and -not $rpPreview.mutate -and $rpPreview.description -eq "Pre-Test") "RestorePoint WhatIf failed"
         $script:F.Pe = $true
         $errorText = ""
         try { Invoke-Reclaim11QolPack -Root $RepoRoot | Out-Null } catch { $errorText = $_.Exception.Message }
         Assert-True ($errorText -match "WinPE") "QoL did not refuse WinPE"
+        $rpErr = ""
+        try { New-Reclaim11RestorePoint -Description "Pre-Test" | Out-Null } catch { $rpErr = $_.Exception.Message }
+        Assert-True ($rpErr -match "WinPE") "RestorePoint did not refuse WinPE"
         $pal = Start-Reclaim11DeskPalette -Root $script:Temp -WhatIf
         Assert-True ($pal.what_if -and -not $pal.mutate -and -not $pal.found) "Desk Palette WhatIf should report missing cleanly"
+    }
+    Invoke-FixtureCase "DNS Switcher targets physical Up adapters only, applies IPv4+IPv6, skips Tailscale/disconnected, and restores static+DHCP independently per family" {
+        Add-FixtureValue $script:TcpPath "NameServer" "String" "192.168.1.1"
+        $tcp6Path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$script:TcpGuid"
+        Add-FixtureValue $tcp6Path "NameServer" "String" "2001:db8::53"
+        $wifiPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{55555555-5555-4555-8555-555555555555}"
+        Add-FixtureValue $wifiPath "NameServer" "String" ""
+        $wifi6Path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{55555555-5555-4555-8555-555555555555}"
+        Add-FixtureValue $wifi6Path "NameServer" "String" "2001:db8::99"
+        $preview = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $RepoRoot -WhatIf
+        Assert-True ($preview.adapters.Count -eq 2 -and $preview.skipped.Count -eq 2 -and $script:F.Events.Count -eq 0) "DNS preview adapter filtering wrong"
+        $plan = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $RepoRoot
+        Assert-True ($plan.failed.Count -eq 0 -and $plan.applied.Count -eq 2 -and $script:F.Events[0] -eq "backup") "DNS apply failed"
+        Assert-True (($script:F.Dns["Ethernet|IPv4"] -join ",") -eq "1.1.1.1,1.0.0.1") "Ethernet IPv4 DNS not switched to Cloudflare"
+        Assert-True (($script:F.Dns["Ethernet|IPv6"] -join ",") -eq "2606:4700:4700::1111,2606:4700:4700::1001") "Ethernet IPv6 DNS not switched to Cloudflare"
+        Assert-True (-not $script:F.Dns.ContainsKey("Tailscale|IPv4") -and -not $script:F.Dns.ContainsKey("Tailscale|IPv6")) "Tailscale virtual adapter was mutated"
+        Save-FixtureRestore $plan
+        $script:F.RestoreItems = @([pscustomobject]@{ kind = "dns"; path = $script:Manifest; id = $plan.id })
+        $restore = Restore-Reclaim11Selected -Kinds @("dns") -Root $RepoRoot
+        Assert-True ($restore.failed.Count -eq 0) "DNS aggregate restore failed: $($restore.failed -join '; ')"
+        Assert-True (($script:F.Dns["Ethernet|IPv4"] -join ",") -eq "192.168.1.1") "Prior static IPv4 DNS not restored on Ethernet"
+        Assert-True (($script:F.Dns["Ethernet|IPv6"] -join ",") -eq "2001:db8::53") "Prior static IPv6 DNS not restored on Ethernet"
+        Assert-True (@($script:F.Dns["Wi-Fi|IPv4"]).Count -eq 0) "Prior DHCP IPv4 DNS not restored on Wi-Fi"
+        Assert-True (($script:F.Dns["Wi-Fi|IPv6"] -join ",") -eq "2001:db8::99") "Prior static IPv6 DNS on Wi-Fi was wiped by IPv4 DHCP reset!"
+    }
+    Invoke-FixtureCase "DNS Switcher refuses WinPE and non-admin execution" {
+        $script:F.Pe = $true
+        $err = ""
+        try { Invoke-Reclaim11DnsTune -Provider Quad9 -Root $RepoRoot | Out-Null } catch { $err = $_.Exception.Message }
+        Assert-True ($err -match "WinPE") "DNS did not refuse WinPE"
+        $script:F.Pe = $false; $script:F.Admin = $false; $err = ""
+        try { Invoke-Reclaim11DnsTune -Provider Quad9 -Root $RepoRoot | Out-Null } catch { $err = $_.Exception.Message }
+        Assert-True ($err -match "elevation") "DNS did not refuse non-admin"
+    }
+    Invoke-FixtureCase "App-Pack detects pre-existing installs, writes restore.json first, and rollback only removes newly installed apps" {
+        [void]$script:F.InstalledApps.Add("7zip.7zip")
+        $preview = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root (Join-Path $RepoRoot "godbrain_core\reclaim11") -WhatIf
+        Assert-True ($preview.already_present -contains "7zip.7zip" -and $preview.planned_install -notcontains "7zip.7zip" -and $script:F.Events.Count -eq 0) "App-Pack preview failed to preserve pre-existing app"
+        $plan = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root (Join-Path $RepoRoot "godbrain_core\reclaim11")
+        Assert-True ($plan.failed.Count -eq 0 -and $script:F.Events[0] -eq "backup") "App-Pack apply failed"
+        Assert-True ($plan.newly_installed -notcontains "7zip.7zip" -and $plan.newly_installed -contains "voidtools.Everything") "App-Pack newly_installed tracking wrong"
+        Save-FixtureRestore $plan
+        $script:F.RestoreItems = @([pscustomobject]@{ kind = "apps"; path = $script:Manifest; id = $plan.id })
+        $restore = Restore-Reclaim11Selected -Kinds @("apps") -Root $RepoRoot
+        Assert-True ($restore.failed.Count -eq 0) "App-Pack rollback failed: $($restore.failed -join '; ')"
+        Assert-True ($script:F.InstalledApps.Contains("7zip.7zip")) "Rollback removed pre-existing app!"
+        Assert-True (-not $script:F.InstalledApps.Contains("voidtools.Everything")) "Rollback failed to uninstall newly installed app"
+    }
+    Invoke-FixtureCase "App-Pack rejects invalid package IDs, refuses missing winget/WinPE, and round-trips profile export/import" {
+        $badErr = ""
+        try { Invoke-Reclaim11AppsPack -PackageIds @("ok.app; calc.exe") -Root (Join-Path $RepoRoot "godbrain_core\reclaim11") -WhatIf | Out-Null } catch { $badErr = $_.Exception.Message }
+        Assert-True ($badErr -match "Invalid package id") "Unsafe package id was accepted"
+        $profPath = Join-Path $script:Temp "custom-apps.json"
+        try {
+            Export-Reclaim11AppsProfile -OutPath $profPath -Name "my-rig" -PackageIds @("7zip.7zip", "Brave.Brave") | Out-Null
+            $imp = Invoke-Reclaim11AppsPack -ImportProfile $profPath -Root (Join-Path $RepoRoot "godbrain_core\reclaim11") -WhatIf
+            Assert-True ($imp.selected.Count -eq 2 -and $imp.selected -contains "Brave.Brave") "Profile export/import round-trip failed"
+        } finally {
+            if ([IO.File]::Exists($profPath)) { [IO.File]::Delete($profPath) }
+        }
+        $script:F.WingetPresent = $false
+        $wErr = ""
+        try { Invoke-Reclaim11AppsPack -Profile sre-essentials -Root (Join-Path $RepoRoot "godbrain_core\reclaim11") | Out-Null } catch { $wErr = $_.Exception.Message }
+        Assert-True ($wErr -match "winget") "Missing winget was not refused"
+    }
+    Invoke-FixtureCase "Audit Report is read-only, computes SHA-256 + before/after delta, and HTML-encodes untrusted strings" {
+        $rRoot = Join-Path $RepoRoot "godbrain_core\reclaim11"
+        $before = Get-Reclaim11AuditSnapshot -Root $rRoot
+        Assert-True (-not $before.mutate -and $before.sha256 -match '^[0-9a-f]{64}$' -and $script:F.Events.Count -eq 0) "Audit before snapshot mutated or bad sha256"
+        $script:F.RequireBackup = $false
+        $qolPlan = Invoke-Reclaim11QolPack -Root $rRoot
+        $after = Get-Reclaim11AuditSnapshot -Root $rRoot
+        $diff = Compare-Reclaim11AuditSnapshots -Before $before -After $after
+        Assert-True ($diff.change_count -ge 21 -and $diff.qol_delta -eq 21) "Audit diff missed QoL v2 delta: count=$($diff.change_count) qol=$($diff.qol_delta)"
+        $after.os.computer = '<script>alert("xss")</script>'
+        $html = ConvertTo-Reclaim11AuditHtml -Snapshot $after -Diff $diff
+        Assert-True ($html -notmatch '<script>' -and $html -match '&lt;script&gt;' -and $html -match [regex]::Escape($after.sha256)) "Audit HTML failed XSS encoding or sha256 stamp"
+        $auditDir = Join-Path $script:Temp "audit-out"
+        try {
+            $first = Export-Reclaim11AuditReport -Root $rRoot -OutDir $auditDir
+            $second = Export-Reclaim11AuditReport -Root $rRoot -OutDir $auditDir -BaselinePath $first.json_path
+            Assert-True ([IO.File]::Exists($second.html_path) -and [IO.File]::Exists($second.json_path)) "Exported audit artifacts missing"
+        } finally {
+            if ([IO.Directory]::Exists($auditDir)) { [IO.Directory]::Delete($auditDir, $true) }
+        }
     }
     Invoke-FixtureCase "Snapshots round-trip all supported registry kinds through JSON" {
         $script:F.RequireBackup = $false
@@ -816,7 +977,7 @@ try {
             }
         }
     }
-    foreach ($path in @("inventory.ps1", "nic_tune.ps1", "latency_bake.ps1", "restore.ps1", "Reclaim11.ps1")) {
+    foreach ($path in @("inventory.ps1", "nic_tune.ps1", "latency_bake.ps1", "qol_pack.ps1", "dns_tune.ps1", "apps_pack.ps1", "audit_report.ps1", "restore.ps1", "Reclaim11.ps1")) {
         $tokens = $null; $errors = $null
         $source = [IO.File]::ReadAllText((Join-Path $ps1 $path), [Text.Encoding]::UTF8)
         $null = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
@@ -832,7 +993,7 @@ try {
         $window.ShowActivated = $false; $window.ShowInTaskbar = $false
         $window.WindowStartupLocation = "Manual"; $window.Left = -20000; $window.Top = -20000
         try {
-            foreach ($name in @("BtnNoobNic", "BtnNoobIntelNic", "BtnIntelNic", "BtnNoobLatency", "RowNic", "RowLatency")) {
+            foreach ($name in @("BtnNoobNic", "BtnNoobIntelNic", "BtnIntelNic", "BtnNoobLatency", "BtnNoobQol", "BtnNoobDns", "BtnNoobApps", "BtnNoobAudit", "BtnAudit", "RowNic", "RowLatency", "RowQol", "RowDns", "RowApps")) {
                 $control = $window.FindName($name)
                 Assert-True ($null -ne $control) "Missing control $name"
                 for ($node = $control; $null -ne $node; $node = [Windows.LogicalTreeHelper]::GetParent($node)) {

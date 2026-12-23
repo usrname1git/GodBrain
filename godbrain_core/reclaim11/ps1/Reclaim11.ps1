@@ -26,6 +26,9 @@ $here = Get-Reclaim11Root
 . (Join-Path $ps1Dir "nic_tune.ps1")
 . (Join-Path $ps1Dir "latency_bake.ps1")
 . (Join-Path $ps1Dir "qol_pack.ps1")
+. (Join-Path $ps1Dir "dns_tune.ps1")
+. (Join-Path $ps1Dir "apps_pack.ps1")
+. (Join-Path $ps1Dir "audit_report.ps1")
 . (Join-Path $ps1Dir "install_pwsh.ps1")
 . (Join-Path $ps1Dir "rustdesk.ps1")
 . (Join-Path $ps1Dir "restore.ps1")
@@ -73,6 +76,10 @@ if ($Test) {
     Write-Host (Format-Reclaim11TestReport -Plan $lat -Title "latency_bake")
     $qol = Invoke-Reclaim11QolPack -Root $here -WhatIf
     Write-Host (Format-Reclaim11TestReport -Plan $qol -Title "qol_pack")
+    $dns = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $here -WhatIf
+    Write-Host (Format-Reclaim11TestReport -Plan $dns -Title "dns_tune")
+    $apps = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root $here -WhatIf
+    Write-Host (Format-Reclaim11TestReport -Plan $apps -Title "apps_pack")
     $rd = Install-Reclaim11RustDesk -Root $here -WhatIf -PasswordMode one-time -InstallService
     Write-Host (Format-Reclaim11TestReport -Plan $rd -Title "rustdesk")
     if ($OutJson) {
@@ -86,6 +93,8 @@ if ($Test) {
             nic     = $nic
             latency = $lat
             qol     = $qol
+            dns     = $dns
+            apps    = $apps
             rustdesk = $rd
         }
         Write-Reclaim11InventoryFile -Inventory $bundle -Path $OutJson | Out-Null
@@ -218,8 +227,11 @@ $btnTelemetry = Get-Ui BtnTelemetry
 $btnNic = Get-Ui BtnNic
 $btnLatency = Get-Ui BtnLatency
 $btnQol = Get-Ui BtnQol
+$btnDns = Get-Ui BtnDns
+$btnApps = Get-Ui BtnApps
 $btnKill = Get-Ui BtnKill
 $btnReaper = Get-Ui BtnReaper
+$btnAudit = Get-Ui BtnAudit
 $btnRun  = Get-Ui BtnRun
 $btnTest = Get-Ui BtnTest
 $togHideCaptures = Get-Ui TogHideCaptures
@@ -247,6 +259,9 @@ $btnNoobIntelNic = Get-Ui BtnNoobIntelNic
 $btnIntelNic = Get-Ui BtnIntelNic
 $btnNoobLatency = Get-Ui BtnNoobLatency
 $btnNoobQol = Get-Ui BtnNoobQol
+$btnNoobDns = Get-Ui BtnNoobDns
+$btnNoobApps = Get-Ui BtnNoobApps
+$btnNoobAudit = Get-Ui BtnNoobAudit
 $btnNoobPalette = Get-Ui BtnNoobPalette
 $btnNoobRustDesk = Get-Ui BtnNoobRustDesk
 $btnNoobSafe = Get-Ui BtnNoobSafe
@@ -283,6 +298,8 @@ Add-Reclaim11RowToggle (Get-Ui RowTelemetry) $btnTelemetry
 Add-Reclaim11RowToggle (Get-Ui RowNic) $btnNic
 Add-Reclaim11RowToggle (Get-Ui RowLatency) $btnLatency
 Add-Reclaim11RowToggle (Get-Ui RowQol) $btnQol
+Add-Reclaim11RowToggle (Get-Ui RowDns) $btnDns
+Add-Reclaim11RowToggle (Get-Ui RowApps) $btnApps
 Add-Reclaim11RowToggle (Get-Ui RowKill) $btnKill
 Add-Reclaim11RowToggle (Get-Ui RowReaper) $btnReaper
 Add-Reclaim11RowToggle (Get-Ui RowHideCaptures) $togHideCaptures
@@ -308,6 +325,8 @@ function Apply-Reclaim11ExpertGates {
     $btnNic.IsEnabled = $true
     $btnLatency.IsEnabled = $true
     $btnQol.IsEnabled = $true
+    $btnDns.IsEnabled = $true
+    $btnApps.IsEnabled = $true
     $btnKill.IsEnabled = $pe
     if (-not $pe) { $btnKill.IsChecked = $false }
     $btnReaper.IsEnabled = $pe
@@ -385,6 +404,8 @@ function Show-Reclaim11Door {
         $btnNic.IsEnabled = [bool]$kinds["nic"]
         $btnLatency.IsEnabled = [bool]$kinds["latency"]
         $btnQol.IsEnabled = [bool]$kinds["qol"]
+        $btnDns.IsEnabled = [bool]$kinds["dns"]
+        $btnApps.IsEnabled = [bool]$kinds["apps"]
         $btnKill.IsEnabled = $false
         $btnReaper.IsEnabled = $false
         if (-not $btnSafe.IsEnabled) { $btnSafe.IsChecked = $false }
@@ -393,6 +414,8 @@ function Show-Reclaim11Door {
         if (-not $btnNic.IsEnabled) { $btnNic.IsChecked = $false }
         if (-not $btnLatency.IsEnabled) { $btnLatency.IsChecked = $false }
         if (-not $btnQol.IsEnabled) { $btnQol.IsChecked = $false }
+        if (-not $btnDns.IsEnabled) { $btnDns.IsChecked = $false }
+        if (-not $btnApps.IsEnabled) { $btnApps.IsChecked = $false }
         $btnKill.IsChecked = $false
         $btnReaper.IsChecked = $false
     } elseif ($Name -eq "expert") {
@@ -482,6 +505,8 @@ function Get-Reclaim11RestoreKindsFromTicks {
     if ([bool]$btnNic.IsEnabled -and [bool]$btnNic.IsChecked) { $kinds += "nic" }
     if ([bool]$btnLatency.IsEnabled -and [bool]$btnLatency.IsChecked) { $kinds += "latency" }
     if ([bool]$btnQol.IsEnabled -and [bool]$btnQol.IsChecked) { $kinds += "qol" }
+    if ([bool]$btnDns.IsEnabled -and [bool]$btnDns.IsChecked) { $kinds += "dns" }
+    if ([bool]$btnApps.IsEnabled -and [bool]$btnApps.IsChecked) { $kinds += "apps" }
     $kinds
 }
 
@@ -516,11 +541,13 @@ $btnRun.Add_Click({
         $doNic = [bool]$btnNic.IsChecked
         $doLatency = [bool]$btnLatency.IsChecked
         $doQol = [bool]$btnQol.IsChecked
+        $doDns = [bool]$btnDns.IsChecked
+        $doApps = [bool]$btnApps.IsChecked
         $doKill = [bool]$btnKill.IsChecked
         $doReaper = [bool]$btnReaper.IsChecked
         $removeWu = if ($doReaper) { Get-Reclaim11RemoveWindowsUpdate } else { $false }
-        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doQol -or $doKill -or $doReaper)) {
-            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Anti-OEM QoL, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
+        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doQol -or $doDns -or $doApps -or $doKill -or $doReaper)) {
+            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Anti-OEM QoL, DNS, App-Pack, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
             return
         }
         $unlocked = $false
@@ -609,6 +636,26 @@ $btnRun.Add_Click({
                 [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 Anti-OEM + QoL") | Out-Null
             }
         }
+        if ($doDns) {
+            try {
+                $plan = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $here
+                Add-Log (Format-Reclaim11ActionReport -Plan $plan -Title "DNS Switcher")
+                Add-Log ("manifest {0}" -f $plan.manifest_path)
+            } catch {
+                Add-Log ("DNS FAIL  {0}" -f $_.Exception.Message)
+                [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 DNS Switcher") | Out-Null
+            }
+        }
+        if ($doApps) {
+            try {
+                $plan = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root $here
+                Add-Log (Format-Reclaim11ActionReport -Plan $plan -Title "App-Pack")
+                Add-Log ("manifest {0}" -f $plan.manifest_path)
+            } catch {
+                Add-Log ("APPS FAIL  {0}" -f $_.Exception.Message)
+                [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 App-Pack") | Out-Null
+            }
+        }
         if ($doKill) {
             try {
                 $plan = Invoke-Reclaim11KillingBlows -Root $here
@@ -669,10 +716,12 @@ $btnTest.Add_Click({
         $doNic = [bool]$btnNic.IsChecked
         $doLatency = [bool]$btnLatency.IsChecked
         $doQol = [bool]$btnQol.IsChecked
+        $doDns = [bool]$btnDns.IsChecked
+        $doApps = [bool]$btnApps.IsChecked
         $doKill = [bool]$btnKill.IsChecked
         $doReaper = [bool]$btnReaper.IsChecked
-        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doQol -or $doKill -or $doReaper)) {
-            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Anti-OEM QoL, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
+        if (-not ($doSafe -or $doXbox -or $doTelemetry -or $doNic -or $doLatency -or $doQol -or $doDns -or $doApps -or $doKill -or $doReaper)) {
+            [System.Windows.MessageBox]::Show("Select Safe cleanse, Hide Xbox, telemetry, NIC, latency bake, Anti-OEM QoL, DNS, App-Pack, Killing blows, and/or Send Grim Reaper.", "Reclaim11") | Out-Null
             return
         }
         Add-Log "TEST ONLY (DeviceCleanupCmd -t). mutate=false."
@@ -700,6 +749,14 @@ $btnTest.Add_Click({
         if ($doQol) {
             $plan = Invoke-Reclaim11QolPack -Root $here -WhatIf
             Add-Log (Format-Reclaim11TestReport -Plan $plan -Title "qol_pack")
+        }
+        if ($doDns) {
+            $plan = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $here -WhatIf
+            Add-Log (Format-Reclaim11TestReport -Plan $plan -Title "dns_tune")
+        }
+        if ($doApps) {
+            $plan = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root $here -WhatIf
+            Add-Log (Format-Reclaim11TestReport -Plan $plan -Title "apps_pack")
         }
         if ($doKill) {
             $plan = Invoke-Reclaim11KillingBlows -Root $here -WhatIf
@@ -730,20 +787,21 @@ $btnDoorNoob.Add_Click({
 $btnDoorExpert.Add_Click({ Show-Reclaim11Door "expert" })
 $btnDoorRestoreAll.Add_Click({
     if ($script:ProcessRunning) { return }
-    $rows = @(Get-Reclaim11RestoreManifests | Where-Object { @("xbox", "telemetry", "nic", "latency", "safe") -contains $_.kind })
+    $allKinds = @("xbox", "telemetry", "nic", "latency", "qol", "dns", "apps", "safe")
+    $rows = @(Get-Reclaim11RestoreManifests | Where-Object { $allKinds -contains $_.kind })
     if ($rows.Count -lt 1) {
         [System.Windows.MessageBox]::Show("Nothing to restore. No restore.json under C:\reclaim11\backup.", "Reclaim11 Restore Everything") | Out-Null
         return
     }
     $q = [System.Windows.MessageBox]::Show(
-        ("Restore Xbox, telemetry, NIC, latency bake, and Safe cleanse from {0} backup(s). Newest first. Not Grim Reaper. Continue?" -f $rows.Count),
+        ("Restore Xbox, telemetry, NIC, latency bake, QoL, DNS, App-Pack, and Safe cleanse from {0} backup(s). Newest first. Not Grim Reaper. Continue?" -f $rows.Count),
         "Reclaim11 Restore Everything",
         "YesNo",
         "Warning")
     if ($q -ne "Yes") { return }
     $script:ProcessRunning = $true
     try {
-        $plan = Restore-Reclaim11Selected -Kinds @("xbox", "telemetry", "nic", "latency", "qol", "safe") -Root $here
+        $plan = Restore-Reclaim11Selected -Kinds $allKinds -Root $here
         $msg = ("Restored {0} manifest(s). Failed {1}." -f @($plan.items).Count, @($plan.failed).Count)
         if (@($plan.failed).Count -gt 0) { $msg = $msg + "`n`n" + (@($plan.failed) -join "`n") }
         [System.Windows.MessageBox]::Show($msg, "Reclaim11 Restore Everything") | Out-Null
@@ -779,6 +837,10 @@ $btnNoobTest.Add_Click({
         Add-NoobLog (Format-Reclaim11TestReport -Plan $lat -Title "latency")
         $qol = Invoke-Reclaim11QolPack -Root $here -WhatIf
         Add-NoobLog (Format-Reclaim11TestReport -Plan $qol -Title "qol")
+        $dns = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $here -WhatIf
+        Add-NoobLog (Format-Reclaim11TestReport -Plan $dns -Title "dns")
+        $apps = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root $here -WhatIf
+        Add-NoobLog (Format-Reclaim11TestReport -Plan $apps -Title "apps")
         $pe = $false
         if ($script:LastInventory -and $script:LastInventory.gates) {
             $pe = [bool]$script:LastInventory.gates.killing_blows
@@ -925,8 +987,8 @@ $btnNoobLatency.Add_Click({
 $btnNoobQol.Add_Click({
     if ($script:ProcessRunning) { return }
     $q = [System.Windows.MessageBox]::Show(
-        "Anti-OEM + W11 QoL Pack: block BIOS WPBT injection, disable Windows AI/Recall/Copilot & Activity Feed, enable Taskbar End Task, open Explorer to This PC, strip Start/Explorer ads. restore.json first. Continue?",
-        "Reclaim11 ANTI-OEM + W11 QOL",
+        "Anti-OEM + W11 QoL Pack v2: block BIOS WPBT injection, disable Windows AI/Recall/Copilot & Activity Feed, Classic W10 right-click menu, Explorer This PC/extensions/no folder sniffing/no Recent-Frequent, Taskbar End Task, Sticky/Filter Keys nag off. restore.json first. Continue?",
+        "Reclaim11 ANTI-OEM + W11 QOL v2",
         "YesNo",
         "Warning")
     if ($q -ne "Yes") { return }
@@ -940,6 +1002,65 @@ $btnNoobQol.Add_Click({
         [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 Anti-OEM + QoL") | Out-Null
     } finally { $script:ProcessRunning = $false }
 })
+
+if ($btnNoobDns) {
+    $btnNoobDns.Add_Click({
+        if ($script:ProcessRunning) { return }
+        $q = [System.Windows.MessageBox]::Show(
+            "Switch connected physical Ethernet/Wi-Fi adapters to Cloudflare DNS (1.1.1.1 / 1.0.0.1). Virtual/Tailscale adapters are skipped. Prior DNS/DHCP state is backed up to restore.json first. Continue?",
+            "Reclaim11 DNS Switcher",
+            "YesNo",
+            "Warning")
+        if ($q -ne "Yes") { return }
+        $script:ProcessRunning = $true
+        try {
+            $plan = Invoke-Reclaim11DnsTune -Provider Cloudflare -Root $here
+            Add-NoobLog (Format-Reclaim11ActionReport -Plan $plan -Title "DNS Switcher")
+            Add-NoobLog ("dns  {0}" -f $plan.manifest_path)
+        } catch {
+            Add-NoobLog ("DNS FAIL  {0}" -f $_.Exception.Message)
+            [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 DNS Switcher") | Out-Null
+        } finally { $script:ProcessRunning = $false }
+    })
+}
+
+if ($btnNoobApps) {
+    $btnNoobApps.Add_Click({
+        if ($script:ProcessRunning) { return }
+        $q = [System.Windows.MessageBox]::Show(
+            "Install deterministic SRE Essentials App-Pack via winget (7-Zip, Everything, Notepad++, Sysinternals, PowerShell 7, Windows Terminal). Pre-existing apps are untouched; restore.json only uninstalls newly installed packages. Continue?",
+            "Reclaim11 App-Pack",
+            "YesNo",
+            "Warning")
+        if ($q -ne "Yes") { return }
+        $script:ProcessRunning = $true
+        try {
+            $plan = Invoke-Reclaim11AppsPack -Profile sre-essentials -Root $here
+            Add-NoobLog (Format-Reclaim11ActionReport -Plan $plan -Title "App-Pack")
+            Add-NoobLog ("apps  {0}" -f $plan.manifest_path)
+        } catch {
+            Add-NoobLog ("APPS FAIL  {0}" -f $_.Exception.Message)
+            [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 App-Pack") | Out-Null
+        } finally { $script:ProcessRunning = $false }
+    })
+}
+
+function Invoke-Reclaim11AuditReportUi {
+    if ($script:ProcessRunning) { return }
+    $script:ProcessRunning = $true
+    try {
+        $res = Export-Reclaim11AuditReport -Root $here
+        $msg = "Audit exported (mutate=false): QoL=$($res.qol_applied)/$($res.qol_total) changes=$($res.change_count) sha256=$($res.sha256.Substring(0, 16))...`nHTML: $($res.html_path)`nJSON: $($res.json_path)"
+        if ($script:UiDoor -eq "noob") { Add-NoobLog $msg } else { Add-Log $msg }
+        [System.Windows.MessageBox]::Show($msg, "Reclaim11 SRE Audit Report") | Out-Null
+    } catch {
+        $msg = "AUDIT FAIL  $($_.Exception.Message)"
+        if ($script:UiDoor -eq "noob") { Add-NoobLog $msg } else { Add-Log $msg }
+        [System.Windows.MessageBox]::Show($_.Exception.Message, "Reclaim11 SRE Audit Report") | Out-Null
+    } finally { $script:ProcessRunning = $false }
+}
+if ($btnNoobAudit) { $btnNoobAudit.Add_Click({ Invoke-Reclaim11AuditReportUi }) }
+if ($btnAudit) { $btnAudit.Add_Click({ Invoke-Reclaim11AuditReportUi }) }
 
 function Invoke-Reclaim11DeskPaletteUi {
     try {

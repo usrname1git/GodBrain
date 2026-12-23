@@ -17,6 +17,14 @@ flags are under Advanced.
 
 ## New in v14
 
+### Native C++ Win32 Door, QoL v2, Reversible DNS, Deterministic App-Pack & SHA-256 Audit Report
+
+- **Native C++17 Win32 Door (`native\reclaim11_door.cpp`):** Zero-.NET, `0.0 MB VRAM` Old Glory dark-mode Win32 launcher built via `.\scripts\Build-Reclaim11Door.ps1` (`reclaim11-door.exe --self-test` verifies 11 offline checks). Reads `os_pin`, Secure Boot, `BFE`/`mpssvc`, WPBT, WinPE receipt, and backup count directly via Win32 APIs and streams worker output over Job-Object-controlled pipes. `Reclaim11.cmd` prefers `reclaim11-door.exe` when present (`--wpf` opens the full PowerShell WPF Power User console).
+- **Anti-OEM + Windows 11 QoL Pack v2 (`ps1\qol_pack.ps1`):** 21 typed reversible registry entries backed up to `restore.json` before write: BIOS **WPBT** block (`DisableWpbtExecution=1`), Store consumer features off, Windows **AI / Recall / Copilot** & Activity Feed off, **Classic Windows 10 right-click context menu** (removes empty created CLSID keys on rollback), Explorer **This PC** / file extensions / auto-folder-type sniffing off (`FolderType=NotSpecified`) / Recent & Frequent clutter off, **Taskbar End Task**, and Sticky Keys / Filter Keys prompt nag off. Includes `New-Reclaim11RestorePoint` (`-CreateRestorePoint`, `-T` dry-run) and **Desk Palette (`Alt+Space`)** launcher integration.
+- **Hardware-Bound Reversible DNS Switcher (`ps1\dns_tune.ps1`):** Switches connected **physical** Ethernet/Wi-Fi adapters (`Cloudflare`, `Quad9`, `Google`, or `DHCP`) while skipping virtual/Tailscale/Hyper-V/disconnected adapters. Backs up exact prior static IPv4 DNS or DHCP state per `InterfaceGuid` to `restore.json` before write and restores cleanly through `restore.ps1`.
+- **Deterministic App-Pack Manifest (`apps.json` + `ps1\apps_pack.ps1`):** Curated, exact-ID `winget` profiles (`sre-essentials`, `gamer-clean`, `dev-workstation`) plus JSON profile export/import (`-ExportProfile` / `-ImportProfile`). Checks pre-existing installs before applying so `restore.json` rollback uninstalls **only** `newly_installed` packages and never touches pre-existing apps.
+- **Verifiable Before/After SRE Audit Report (`ps1\audit_report.ps1`):** Read-only (`mutate=false`) host compliance snapshot with canonical **SHA-256** integrity hash, Before→After diff engine (`Compare-Reclaim11AuditSnapshots`), and standalone Old Glory dark-mode HTML + JSON export.
+
 ### Explicit Intel hidden NIC profile
 
 **INTEL RSS / BUFFERS** is a separate button in both Beginner and Power User
