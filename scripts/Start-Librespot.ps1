@@ -71,10 +71,19 @@ if (Test-Path -LiteralPath $eventCmd) {
     $args += @("--onevent", $eventCmd)
 }
 
+function Format-WinArg([string]$v) {
+    if ([string]::IsNullOrEmpty($v) -or $v -match '[\s"]') {
+        $escaped = ($v -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+        return "`"$escaped`""
+    }
+    return $v
+}
+
 if ($Background) {
     $log = Join-Path $CacheDir "librespot.log"
     $err = Join-Path $CacheDir "librespot.err.log"
-    $p = Start-Process -FilePath $ExePath -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+    $quotedArgs = ($args | ForEach-Object { Format-WinArg ([string]$_) }) -join ' '
+    $p = Start-Process -FilePath $ExePath -ArgumentList $quotedArgs -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
     Write-Host "librespot started in background: PID=$($p.Id) name='$Name' bitrate=${Bitrate}kbps log=$log"
 } else {
     Write-Host "Starting Spotify Connect speaker '$Name' (${Bitrate}kbps, native Rust WASAPI)..."

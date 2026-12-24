@@ -3844,6 +3844,18 @@ $script:lyrBadge.Size = New-Object System.Drawing.Size(164, 20)
 $script:lyrBadge.Anchor = "Top, Right"
 $pageLyrics.Controls.Add($script:lyrBadge)
 
+function Format-DeskProcessArgs([string[]]$ArgArray) {
+    $parts = foreach ($v in $ArgArray) {
+        if ([string]::IsNullOrEmpty($v) -or $v -match '[\s"]') {
+            $escaped = ($v -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            "`"$escaped`""
+        } else {
+            $v
+        }
+    }
+    return ($parts -join ' ')
+}
+
 function Get-LyricsCommonArgs {
     $trackArg = Get-LyricsTrackCliName
     $a = @("-NoProfile", "-File", $Lyrics, "-Name", $trackArg, "-Language", $(if ($script:lyrLang.Text) { $script:lyrLang.Text.Trim() } else { "en" }))
@@ -3890,7 +3902,7 @@ $go.Add_Click({
     $err = Join-Path $env:TEMP "desk-lyrics.err.log"
     Remove-Item $log, $err -ErrorAction SilentlyContinue
     $args = @(Get-LyricsCommonArgs) + @("-RecordSeconds", $script:lyrSong.Text, "-Song", $script:lyrSong.Text) + $force
-    Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
+    Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
     $deadline = (Get-Date).AddSeconds(45)
     $saw = $false
     while ((Get-Date) -lt $deadline) {
@@ -3931,7 +3943,7 @@ Add-Button $pageLyrics "Transcribe Audio File" 208 194 180 {
     Remove-Item $log, $err -ErrorAction SilentlyContinue
     $args = @(Get-LyricsCommonArgs) + @("-Path", $audio) + $force
     if ($script:lyrSong.Text) { $args += @("-Song", $script:lyrSong.Text) }
-    Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
+    Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
     [System.Windows.Forms.MessageBox]::Show("Transcription started (htdemucs + 2-pass Whisper + LRC/eLRC/TTML/SRT).`nLog: $log", "Transcribe Audio File")
 } $true 32
 
@@ -3941,7 +3953,7 @@ Add-Button $pageLyrics "Whisper Again" 396 194 180 {
     $err = Join-Path $env:TEMP "desk-lyrics-recheck.err.log"
     Remove-Item $log, $err -ErrorAction SilentlyContinue
     $args = @(Get-LyricsCommonArgs) + @("-Recheck")
-    Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
+    Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
     [System.Windows.Forms.MessageBox]::Show("Whisper again started for $($script:lyrTrack.Text). Draft lines get a fresh pass; locked words stay. Log: $log", "Whisper Again")
 } $false 32
 
@@ -3972,7 +3984,7 @@ Add-Button $pageLyrics "Forced Align" 161 232 133 {
     $err = Join-Path $env:TEMP "desk-lyrics-align.err.log"
     Remove-Item $log, $err -ErrorAction SilentlyContinue
     $args = @(Get-LyricsCommonArgs) + @("-AlignLyrics", $dlg.FileName)
-    $proc = Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
+    $proc = Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
     $out = if ($proc.ExitCode -eq 0 -and (Test-Path $log)) { Get-Content -LiteralPath $log -Raw } elseif (Test-Path $err) { Get-Content -LiteralPath $err -Raw } else { "Done." }
     Refresh-LyricsLibrary
     [System.Windows.Forms.MessageBox]::Show($out.Trim(), "Forced Align")
@@ -3994,7 +4006,7 @@ Add-Button $pageLyrics "Export Diffs" 302 232 133 {
     $err = Join-Path $env:TEMP "desk-lyrics-diffs.err.log"
     Remove-Item $log, $err -ErrorAction SilentlyContinue
     $args = @(Get-LyricsCommonArgs) + @("-ExportDiffs", $dlg.FileName, "-ConsentId", "desk-menu-opt-in")
-    $proc = Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
+    $proc = Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
     $out = if ($proc.ExitCode -eq 0 -and (Test-Path $log)) { Get-Content -LiteralPath $log -Raw } elseif (Test-Path $err) { Get-Content -LiteralPath $err -Raw } else { "Export finished." }
     [System.Windows.Forms.MessageBox]::Show($out.Trim(), "Opt-In Diff Export")
 } $false 30

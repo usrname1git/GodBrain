@@ -35,9 +35,22 @@ def main() -> None:
         "position_ms": int(os.environ.get("POSITION_MS") or 0),
     }
     OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = OUT_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(OUT_FILE)
+    tmp = OUT_FILE.with_name(f"{OUT_FILE.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        for _ in range(8):
+            try:
+                os.replace(tmp, OUT_FILE)
+                return
+            except PermissionError:
+                time.sleep(0.025)
+        os.replace(tmp, OUT_FILE)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

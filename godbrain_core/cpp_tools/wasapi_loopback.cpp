@@ -480,8 +480,8 @@ int RunSelfTest() {
 }
 
 struct Options {
-    std::string out_file;
-    std::string out_dir;
+    std::wstring out_file;
+    std::wstring out_dir;
     std::string process_name;
     DWORD pid = 0;
     double seconds = 0.0;
@@ -490,22 +490,27 @@ struct Options {
     double silence_db = -48.0;
     double min_track_sec = 20.0;
     double max_idle_sec = 20.0;
-    std::string stop_file;
-    std::string split_file;
+    std::wstring stop_file;
+    std::wstring split_file;
     bool list_audio_procs = false;
     bool self_test = false;
 };
 
-bool ParseArgs(int argc, char** argv, Options& opt) {
+bool ParseArgs(int argc, wchar_t** argv, Options& opt) {
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need_val = [&](std::string& dst) -> bool {
+        std::string a = WideToUtf8(argv[i]);
+        auto need_wval = [&](std::wstring& dst) -> bool {
             if (i + 1 >= argc) return false;
             dst = argv[++i];
             return true;
         };
-        if (a == "--out") { if (!need_val(opt.out_file)) return false; }
-        else if (a == "--out-dir") { if (!need_val(opt.out_dir)) return false; }
+        auto need_val = [&](std::string& dst) -> bool {
+            if (i + 1 >= argc) return false;
+            dst = WideToUtf8(argv[++i]);
+            return true;
+        };
+        if (a == "--out") { if (!need_wval(opt.out_file)) return false; }
+        else if (a == "--out-dir") { if (!need_wval(opt.out_dir)) return false; }
         else if (a == "--process") { if (!need_val(opt.process_name)) return false; }
         else if (a == "--pid") {
             std::string v; if (!need_val(v)) return false;
@@ -529,9 +534,9 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             std::string v; if (!need_val(v)) return false;
             opt.max_idle_sec = std::max(3.0, std::atof(v.c_str()));
         } else if (a == "--stop-file") {
-            if (!need_val(opt.stop_file)) return false;
+            if (!need_wval(opt.stop_file)) return false;
         } else if (a == "--split-file") {
-            if (!need_val(opt.split_file)) return false;
+            if (!need_wval(opt.split_file)) return false;
         } else if (a == "--list-audio-procs") {
             opt.list_audio_procs = true;
         } else if (a == "--self-test") {
@@ -546,7 +551,7 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     Options opt;
     if (!ParseArgs(argc, argv, opt)) {
         std::cerr << "Usage: wasapi-loopback.exe [--list-audio-procs | --self-test | "
@@ -652,13 +657,13 @@ int main(int argc, char** argv) {
         return 7;
     }
 
-    const fs::path stop_path = opt.stop_file.empty() ? fs::path{} : fs::path(Utf8ToWide(opt.stop_file));
+    const fs::path stop_path = opt.stop_file.empty() ? fs::path{} : fs::path(opt.stop_file);
     uint64_t discontinuities = 0;
 
     if (!opt.split_silence) {
         WavWriter writer;
-        if (!writer.Open(fs::path(Utf8ToWide(opt.out_file)))) {
-            std::cerr << "Failed to open output WAV: " << opt.out_file << "\n";
+        if (!writer.Open(fs::path(opt.out_file))) {
+            std::cerr << "Failed to open output WAV: " << WideToUtf8(opt.out_file) << "\n";
             client->Stop();
             if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
             capture->Release();
@@ -716,16 +721,16 @@ int main(int argc, char** argv) {
             }
         }
         writer.Finalize(0);
-        std::cout << "{\"event\":\"capture_done\",\"path\":\"" << JsonEscape(opt.out_file)
+        std::cout << "{\"event\":\"capture_done\",\"path\":\"" << JsonEscape(WideToUtf8(opt.out_file))
                   << "\",\"duration_sec\":" << writer.DurationSec()
                   << ",\"discontinuities\":" << discontinuities << "}\n" << std::flush;
     } else {
-        fs::path out_dir(Utf8ToWide(opt.out_dir));
+        fs::path out_dir(opt.out_dir);
         std::error_code ec;
         fs::create_directories(out_dir, ec);
 
         std::cout << "{\"event\":\"listening\",\"mode\":\"" << JsonEscape(mode_label)
-                  << "\",\"out_dir\":\"" << JsonEscape(opt.out_dir) << "\"}\n" << std::flush;
+                  << "\",\"out_dir\":\"" << JsonEscape(WideToUtf8(opt.out_dir)) << "\"}\n" << std::flush;
 
         int track_idx = 0;
         bool recording_track = false;
@@ -734,7 +739,7 @@ int main(int argc, char** argv) {
         uint64_t track_discont = 0;
         ULONGLONG last_audio_tick = GetTickCount64();
         ULONGLONG idle_after_track_start = 0;
-        const fs::path split_path = opt.split_file.empty() ? fs::path{} : fs::path(Utf8ToWide(opt.split_file));
+        const fs::path split_path = opt.split_file.empty() ? fs::path{} : fs::path(opt.split_file);
         const bool auto_silence_split = (opt.silence_sec > 0.0);
         const uint64_t silence_split_frames = auto_silence_split
             ? static_cast<uint64_t>(std::llround(opt.silence_sec * kSampleRate))
@@ -761,9 +766,12 @@ int main(int argc, char** argv) {
                           << ",\"discontinuities\":" << track_discont << "}\n" << std::flush;
                 idle_after_track_start = GetTickCount64();
             } else {
+                const double eff_sec = static_cast<double>(effective) / static_cast<double>(kSampleRate);
                 writer.Close();
                 std::error_code rm_ec;
                 fs::remove(p, rm_ec);
+                std::cout << "{\"event\":\"track_discarded\",\"index\":" << track_idx
+                          << ",\"duration_sec\":" << eff_sec << "}\n" << std::flush;
                 --track_idx;
             }
             recording_track = false;

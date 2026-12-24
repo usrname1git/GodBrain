@@ -73,7 +73,7 @@ export const NON_VENDOR_NAME_LINE_REGEX =
   /^(?:sponsrad|sponsored|annons|ny|nyhet|stängt|stängd|öppnar\b.*|populär|bästsäljare|foodora\s*pro|pro|fri\s+leverans|free\s+delivery|from\s+\d.*|från\s+\d.*|\d+[.,]\d$|\(\d+.*|\d+\s*[-–]?\s*\d*\s*min|\d+\s*kr)$/i;
 
 export const STOCKHOLM_VENDOR_REGEX =
-  /\bstockholm\b|\bvasagatan\b|\bsveavägen\b|\bsergels\s*torg\b|\bsödermalm\b|\böstermalm\b|\bkungsholmen\b|\bhötorget\b|\bslussen\b/i;
+  /(?:^|[^\p{L}\p{N}])(stockholm|vasagatan|sveavägen|sergels\s*torg|södermalm|östermalm|kungsholmen|hötorget|slussen)(?=$|[^\p{L}\p{N}])/iu;
 
 export function isOutOfAreaStockholmVendor(candidate) {
   const hay = `${candidate?.name || ''} ${candidate?.url || ''} ${candidate?.tags || ''} ${candidate?.raw || ''}`;

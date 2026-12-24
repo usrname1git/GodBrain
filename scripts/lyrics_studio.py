@@ -189,6 +189,19 @@ def _split_segments(segs: list[dict], split_sec: float) -> tuple[list[dict], lis
     return part1, part2
 
 
+def _replace_with_retry(src: Path, dst: Path, attempts: int = 8, delay: float = 0.1) -> None:
+    last_err: OSError | None = None
+    for _ in range(attempts):
+        try:
+            src.replace(dst)
+            return
+        except OSError as exc:
+            last_err = exc
+            time.sleep(delay)
+    assert last_err is not None
+    raise last_err
+
+
 def split_track_at(
     root: Path,
     tdir: Path,
@@ -217,16 +230,22 @@ def split_track_at(
     dir2.mkdir(parents=True, exist_ok=True)
 
     tmp_mix1 = tdir / ".mix.part1.wav"
-    dur1 = _slice_wav_pcm(mix, tmp_mix1, 0.0, split_sec)
-    dur2 = _slice_wav_pcm(mix, dir2 / "mix.wav", split_sec, None)
-    tmp_mix1.replace(mix)
+    tmp_voc1 = tdir / ".vocals.part1.wav"
+    try:
+        dur1 = _slice_wav_pcm(mix, tmp_mix1, 0.0, split_sec)
+        dur2 = _slice_wav_pcm(mix, dir2 / "mix.wav", split_sec, None)
+        _replace_with_retry(tmp_mix1, mix)
 
-    vocals = tdir / "vocals.wav"
-    if vocals.is_file():
-        tmp_voc1 = tdir / ".vocals.part1.wav"
-        _slice_wav_pcm(vocals, tmp_voc1, 0.0, split_sec)
-        _slice_wav_pcm(vocals, dir2 / "vocals.wav", split_sec, None)
-        tmp_voc1.replace(vocals)
+        vocals = tdir / "vocals.wav"
+        if vocals.is_file():
+            _slice_wav_pcm(vocals, tmp_voc1, 0.0, split_sec)
+            _slice_wav_pcm(vocals, dir2 / "vocals.wav", split_sec, None)
+            _replace_with_retry(tmp_voc1, vocals)
+    except Exception:
+        tmp_mix1.unlink(missing_ok=True)
+        tmp_voc1.unlink(missing_ok=True)
+        shutil.rmtree(dir2, ignore_errors=True)
+        raise
 
     segs1, segs2 = _split_segments(state.get("segments") or [], split_sec)
     pa1, pa2 = _split_segments(state.get("pass_a") or [], split_sec)
@@ -823,6 +842,13 @@ class LiveCaptureManager:
                                         self._state["version"] += 1
                                         verb = "Merged into existing" if existing_dir is not None else f"Captured #{idx:02d}"
                                         self._state["message"] = f"{verb} ({tlabel}) -> queued for Whisper sync!"
+                        elif kind == "track_discarded":
+                            with meta_lock:
+                                if meta_fifo:
+                                    meta_fifo.pop(0)
+                            with self._lock:
+                                self._state["recording_now"] = False
+                                self._state["message"] = f"Skipped short clip ({float(ev.get('duration_sec') or 0):.0f}s) — still listening"
                         elif kind == "album_done":
                             with self._lock:
                                 self._state["recording_now"] = False
@@ -2684,6 +2710,12 @@ document.getElementById("btnSplitGo").onclick = async () => {
   if(!currentId) return;
   const sec = parseSplitTime(document.getElementById("splTime").value);
   if(!Number.isFinite(sec) || sec <= 0.5){ window.alert("Enter a valid split time (e.g. 5:01 or 301)."); return; }
+  // Release <audio> handle FIRST so Windows unlocks mix.wav/vocals.wav before atomic replace!
+  player.pause();
+  player.removeAttribute("src");
+  try { player.load(); } catch(_){}
+  if(audioBlobUrl){ URL.revokeObjectURL(audioBlobUrl); audioBlobUrl = null; }
+  await new Promise(r => setTimeout(r, 90));
   const res = await apiFetch(`/api/track/${encId(currentId)}/split`, {
     method: "POST",
     headers: {"Content-Type": "application/json"},
@@ -3428,6 +3460,9 @@ def make_handler(
                 except ValueError as e:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
                     return
+                except OSError as e:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": f"audio file locked on disk ({e}); pause playback and retry"})
+                    return
                 self._send_json(HTTPStatus.OK, result)
                 return
 
@@ -3439,20 +3474,21 @@ def make_handler(
                 last_err = None
                 for _attempt in range(8):
                     try:
-                        def _clear_ro(func, p, _exc):
+                        def _clear_ro(func, p, exc):
                             try:
                                 os.chmod(p, 0o666)
-                                func(p)
                             except OSError:
                                 pass
+                            func(p)
                         shutil.rmtree(tdir, onexc=_clear_ro)
                         last_err = None
                         break
                     except OSError as exc:
                         last_err = exc
                         time.sleep(0.12)
-                if last_err is not None and tdir.exists():
-                    self._send_json(HTTPStatus.CONFLICT, {"error": f"file still locked on disk ({last_err}); pause/switch track and try again"})
+                if tdir.exists():
+                    err_msg = str(last_err) if last_err is not None else "directory still present"
+                    self._send_json(HTTPStatus.CONFLICT, {"error": f"file still locked on disk ({err_msg}); pause/switch track and try again"})
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "deleted": tid})
                 return
