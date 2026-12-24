@@ -69,6 +69,21 @@ export const DEFAULT_MARKET_PROFILE = {
 export const HARD_BLOCKED_VENDOR_REGEX =
   /\b(presentkort|gift\s*card|giftcard)\b|\/city\/|\/gift[-_]?card/i;
 
+export const NON_VENDOR_NAME_LINE_REGEX =
+  /^(?:sponsrad|sponsored|annons|ny|nyhet|stängt|stängd|öppnar\b.*|populär|bästsäljare|foodora\s*pro|pro|fri\s+leverans|free\s+delivery|from\s+\d.*|från\s+\d.*|\d+[.,]\d$|\(\d+.*|\d+\s*[-–]?\s*\d*\s*min|\d+\s*kr)$/i;
+
+export const STOCKHOLM_VENDOR_REGEX =
+  /\bstockholm\b|\bvasagatan\b|\bsveavägen\b|\bsergels\s*torg\b|\bsödermalm\b|\böstermalm\b|\bkungsholmen\b|\bhötorget\b|\bslussen\b/i;
+
+export function isOutOfAreaStockholmVendor(candidate) {
+  const hay = `${candidate?.name || ''} ${candidate?.url || ''} ${candidate?.tags || ''} ${candidate?.raw || ''}`;
+  return STOCKHOLM_VENDOR_REGEX.test(hay);
+}
+
+export function isStockholmLocationText(addressText) {
+  return STOCKHOLM_VENDOR_REGEX.test(String(addressText || ''));
+}
+
 const WEAK_BEER_REGEX =
   /(?:^|[^\p{L}\p{N}])(lättöl|alkoholfria?|alk\.?\s*fri|af|alcohol[\s-]*free|non[\s-]*alcoholic|0(?:[.,]0)?\s*%|0[.,]5\s*%|2[.,]25\s*%|2[.,]8\s*%|3[.,]2\s*%)(?=$|[^\p{L}\p{N}])/iu;
 
@@ -301,9 +316,12 @@ export function rankFoodoraDeals(candidates, queryTerms = [], limit = 5, options
   const excludes = (options?.excludes || []).map(normalizeText).filter(Boolean);
   const tasteLikes = (options?.tasteLikes || []).map(normalizeText).filter(Boolean);
   const discoverMode = Boolean(options?.discoverMode);
+  const allowStockholm = Boolean(options?.allowStockholm);
 
   const scored = (candidates || [])
     .filter((c) => c && c.name && c.url)
+    .filter((c) => !NON_VENDOR_NAME_LINE_REGEX.test(String(c.name).trim()))
+    .filter((c) => allowStockholm || !isOutOfAreaStockholmVendor(c))
     .filter((c) => !isExcludedCandidate(c, excludes))
     .map((c) => {
       const hay = normalizeText(`${c.name} ${c.deal || ''} ${c.tags || ''} ${c.raw || ''}`);

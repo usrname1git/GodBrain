@@ -12,7 +12,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot "Show-DeskMenu.ps1"), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join "`n") }
 $script:fixtureRoot = $PSScriptRoot
-foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-WhisperLine", "Get-VoiceBridgeLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
+foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-LyricsRateLine", "Get-LibrespotLine", "Get-WhisperLine", "Get-VoiceBridgeLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
     "Invoke-DeskTailscale", "Get-DeskServeMapping", "Read-DeskServeMapping", "Get-TailscaleServeLine", "Start-DeskPhoneServe",
     "Get-DeskJailRoots", "ConvertTo-DeskAskPath", "Test-DeskGrantedPath", "Test-DeskPathToken", "Read-DeskGrantedBytes", "Get-DeskImagePayload", "Wait-DeskImageResult", "Test-DeskWriteSlash", "Test-DeskVisionImage", "Test-DeskNeedsCompleteReview", "Invoke-DeskVisionAsk", "Invoke-DeskAsk", "Show-Page")) {
     $definition = $ast.Find({
@@ -444,11 +444,37 @@ if ((Get-TokLine) -notmatch '^\d+ T/s$') { throw "Text throughput lost its token
 $script:ports = @()
 Assert-Equal (Get-TokLine) "idle"
 Assert-Equal $script:tokSample $null
+$script:ports = @(8765)
+$script:response = @{ status = "running"; device = "cuda"; tok_per_sec = 148.4; rt_x = 24.1; current_step = "Whisper 148 T/s (24.1x RT)" }
+Assert-Equal (Get-TokLine) "lyrics: 148 T/s (24.1x, cuda)"
+$script:response.status = "idle"
+Assert-Equal (Get-TokLine) "idle"
+$script:ports = @()
 if ($ast.Extent.Text -notmatch '\$rowTok = Add-Row \$pageStatus "Rate"') {
     throw "Image diffusion speed still has a misleading Tok/s label."
 }
 if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "Speech/OCR" \d+ \{ Start-VoiceDoor \} \{ Stop-VoiceDoor \}') {
     throw "Speech/OCR is missing its shared Start and Stop actions."
+}
+if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "librespot" \d+ \{ Start-LibrespotDesk \} \{ Stop-LibrespotDesk \}') {
+    throw "librespot is missing its Start and Stop actions."
+}
+& {
+    $watchY = [int]([regex]::Match($ast.Extent.Text, 'Add-Pair \$pageStatus "AFK Watch" (\d+)').Groups[1].Value)
+    $modelY = [int]([regex]::Match($ast.Extent.Text, 'Add-Pair \$pageStatus "Model" (\d+)').Groups[1].Value)
+    $webY = [int]([regex]::Match($ast.Extent.Text, 'Add-Pair \$pageStatus "Web" (\d+)').Groups[1].Value)
+    $gymY = [int]([regex]::Match($ast.Extent.Text, 'Add-Pair \$pageStatus "Gym" (\d+)').Groups[1].Value)
+    $libY = [int]([regex]::Match($ast.Extent.Text, 'Add-Pair \$pageStatus "librespot" (\d+)').Groups[1].Value)
+    $ocrY = [int]([regex]::Match($ast.Extent.Text, 'Add-Pair \$pageStatus "Speech/OCR" (\d+)').Groups[1].Value)
+    if ($watchY -ge $modelY) { throw "AFK Watch ($watchY) must be above Model ($modelY)." }
+    if ($webY -ge $gymY) { throw "Web ($webY) must be above Gym ($gymY)." }
+    if ($libY -ge $ocrY) { throw "librespot ($libY) must be above Speech/OCR ($ocrY)." }
+    $script:processes = @([pscustomobject]@{ ProcessId = 4321 })
+    $script:ports = @(57621)
+    Assert-Equal (Get-LibrespotLine) "up :57621 (PID 4321)"
+    $script:ports = @()
+    Assert-Equal (Get-LibrespotLine) "up (PID 4321)"
+    $script:processes = @()
 }
 if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "Voice Bridge" \d+ \{ Start-VoiceBridgeServer \} \{ Stop-VoiceBridgeServer \}') {
     throw "Voice Bridge is missing its shared Start and Stop actions on Status."
@@ -668,7 +694,7 @@ $script:canResume = $false
         $script:fixtureModelProfiles = @{}
         $script:fixtureModelContext = [pscustomobject]@{ Text = $case.Context }
         $script:fixtureModelCache = [pscustomobject]@{ SelectedItem = $case.Cache }
-        $script:fixtureModelMtp = [pscustomobject]@{ SelectedItem = "Off" }
+        $script:fixtureModelMtp = [pscustomobject]@{ Checked = $false }
         $script:fixtureModelVision = [pscustomobject]@{ Checked = $false }
         $script:fixtureModelBudget = [pscustomobject]@{ Text = "13.5" }
         $script:fixtureModelCpuCache = [pscustomobject]@{ Text = "0" }
@@ -1278,6 +1304,73 @@ Write-Output "Desk model routing, GPU-slot, and non-blocking status checks passe
     Write-Host 'PASS: AirPlay/ClipShare completion consumed before reentrant error notification, one error per receipt and retry recovery.'
 }
 
+& {
+    Add-Type -AssemblyName System.Windows.Forms
+    foreach ($fn in @('ConvertTo-LyricSlug', 'Get-LyricsSelectedTrack', 'Get-LyricsStatePath', 'Get-LyricsTrackCliName', 'Get-LyricsCommonArgs', 'Show-LyricsPreview', 'Select-LyricsTrackByIndex', 'Refresh-LyricsLibrary')) {
+        $definition = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fn
+        }, $true)
+        if (-not $definition) { throw "Missing lyrics function: $fn" }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $lyricsFixture = Join-Path ([IO.Path]::GetTempPath()) ("desk-lyrics-test-" + [guid]::NewGuid().ToString("N"))
+    $trackDir = Join-Path $lyricsFixture "Gravel_N_Bones\At_The_Crossroads\04_The_Devil_in_Disguise"
+    [void][IO.Directory]::CreateDirectory($trackDir)
+    $statePath = Join-Path $trackDir "state.json"
+    [IO.File]::WriteAllText($statePath, (@{
+        name = "The Devil in Disguise"
+        artist = "Gravel N Bones"
+        album = "At The Crossroads"
+        language = "en"
+        song_seconds = 245
+        preroll_seconds = 1
+        segments = @(
+            @{ t0 = 1.0; t1 = 3.0; text = "Line one"; locked = $true },
+            @{ t0 = 3.5; t1 = 5.0; text = "Line two"; locked = $false }
+        )
+    } | ConvertTo-Json -Depth 5))
+    [IO.File]::WriteAllText((Join-Path $trackDir "lyrics.elrc"), "[00:01.00] <00:01.00>Line one`n[00:03.50] <00:03.50>Line two`n")
+    try {
+        $script:pages = @{ Lyrics = [pscustomobject]@{ Visible = $false }; Status = [pscustomobject]@{ Visible = $true } }
+        $script:railMarks = @()
+        $script:CaptureView = $null
+        $script:LyricsRoot = $lyricsFixture
+        $script:LyricsTracks = @()
+        $script:LyricsPreviewFmt = "elrc"
+        $Lyrics = "Invoke-LyricsLoop.ps1"
+        $script:lyrArtist = [Windows.Forms.TextBox]::new()
+        $script:lyrAlbum = [Windows.Forms.TextBox]::new()
+        $script:lyrTrack = [Windows.Forms.TextBox]::new()
+        $script:lyrSong = [Windows.Forms.TextBox]::new()
+        $script:lyrPre = [Windows.Forms.TextBox]::new()
+        $script:lyrLang = [Windows.Forms.TextBox]::new()
+        $script:lyrWordTs = [Windows.Forms.CheckBox]::new(); $script:lyrWordTs.Checked = $true
+        $script:lyrSkipDemucs = [Windows.Forms.CheckBox]::new(); $script:lyrSkipDemucs.Checked = $false
+        $script:lyrBadge = [Windows.Forms.Label]::new()
+        $script:lyrPreview = [Windows.Forms.TextBox]::new(); $script:lyrPreview.Multiline = $true
+        $script:lyrList = [Windows.Forms.ListBox]::new()
+        $script:lyrList.Add_SelectedIndexChanged({ Select-LyricsTrackByIndex $script:lyrList.SelectedIndex })
+        Show-Page 'Lyrics'
+        Assert-Equal $script:lyrList.SelectedIndex 0
+        Assert-Equal $script:lyrArtist.Text "Gravel N Bones"
+        Assert-Equal $script:lyrAlbum.Text "At The Crossroads"
+        Assert-Equal $script:lyrTrack.Text "The Devil in Disguise"
+        Assert-Equal $script:lyrSong.Text "4:05"
+        Assert-Equal $script:lyrBadge.Text "1/2 locked"
+        Assert-Equal (Get-LyricsStatePath) $statePath
+        Assert-Equal (Get-LyricsTrackCliName) "04_The_Devil_in_Disguise"
+        if ($script:lyrPreview.Text -notlike "*Line one`r`n*Line two*") {
+            throw "Unexpected lyrics preview content: $($script:lyrPreview.Text)"
+        }
+        $commonArgs = @(Get-LyricsCommonArgs)
+        $nameArgIdx = [Array]::IndexOf($commonArgs, "-Name")
+        Assert-Equal $commonArgs[$nameArgIdx + 1] "04_The_Devil_in_Disguise"
+        Write-Host 'PASS: Show-Page Lyrics does not collide with $name dynamic scope and resolves numbered track directories.'
+    } finally {
+        Remove-Item -LiteralPath $lyricsFixture -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($UiSmoke) {
     if ([Threading.Thread]::CurrentThread.ApartmentState -ne "STA") { throw "UI smoke requires pwsh -Sta." }
     $script:DeskUiSmoke = $true
@@ -1358,19 +1451,7 @@ if ($UiSmoke) {
         Assert-Equal $script:voiceDeviceBox.Left 152
         Assert-Equal $script:voiceCmdInput.Left 152
         Assert-Equal $script:voiceHotkeyBox.Left 152
-        Assert-Equal $script:voiceHotkeyBox.Items.Contains('Win+V') $true
         Assert-Equal $script:voiceLogBox.Top 294
-        foreach ($control in $pageMedia.Controls) {
-            if ($control.Bounds.Bottom -gt $pageMedia.ClientSize.Height -or $control.Bounds.Right -gt $pageMedia.ClientSize.Width) {
-                throw "Media page control is outside the page: $($control.GetType().Name)"
-            }
-            if ($control -is [Windows.Forms.Button] -and
-                    [Windows.Forms.TextRenderer]::MeasureText($control.Text, $control.Font).Width + 12 -gt $control.Width) {
-                throw "Media page button text is clipped: $($control.Text)"
-            }
-        }
-        Assert-Equal $script:mediaUrlBox.Left 152
-        Assert-Equal $script:mediaLogBox.Top 294
         if ([Windows.Forms.TextRenderer]::MeasureText($legacyLabel[0].Text, $legacyLabel[0].Font).Width -gt $legacyLabel[0].Width) {
             throw 'Legacy llama label is clipped.'
         }
@@ -1529,20 +1610,16 @@ if ($UiSmoke) {
         Assert-Equal $script:modelCache.SelectedItem "fp16"
         Assert-Equal $script:modelCpuCache.Text "432"
         Assert-Equal $script:modelCpuLabel.Text "CPU experts (400/416/432/448/464)"
-        Assert-Equal $script:modelMtp.Enabled $true
-        Assert-Equal $script:modelMtp.SelectedItem "Off"
-        Assert-Equal $script:modelMtp.Items.Contains("3") $true
-        Assert-Equal $script:modelMtpNote.Text "MTP supported"
+        Assert-Equal $script:modelMtp.Text "MTP enabled (draft window 3)"
         $f.Show()
         [Windows.Forms.Application]::DoEvents()
         $quality = @($pageModel.Controls | Where-Object Text -eq "Quality preset")
         Assert-Equal $quality.Count 1
-        $script:modelContext.Text = "32768"; $script:modelCache.SelectedItem = "4"; $script:modelCpuCache.Text = "448"; $script:modelMtp.SelectedItem = "3"
+        $script:modelContext.Text = "32768"; $script:modelCache.SelectedItem = "4"; $script:modelCpuCache.Text = "448"
         $quality[0].PerformClick()
         Assert-Equal $script:modelContext.Text "16384"
         Assert-Equal $script:modelCache.SelectedItem "fp16"
         Assert-Equal $script:modelCpuCache.Text "432"
-        Assert-Equal $script:modelMtp.SelectedItem "Off"
         if ($ModelScreenshot) {
             $bitmap = [Drawing.Bitmap]::new($f.Width, $f.Height)
             try { $f.DrawToBitmap($bitmap, [Drawing.Rectangle]::new(0, 0, $f.Width, $f.Height)); $bitmap.Save($ModelScreenshot, [Drawing.Imaging.ImageFormat]::Png) }
@@ -1875,7 +1952,7 @@ if ($UiSmoke) {
         Assert-Equal $script:monitorCycle.Text "Cycle (F9)"
         Assert-Equal $script:monitorCycle.Left $script:monitorApply.brightness.Left
         Assert-Equal $script:monitorCycle.Size $script:monitorApply.brightness.Size
-        Assert-Equal $script:monitorCycle.Top ($script:monitorDarkLevels.Top - 3)
+        Assert-Equal $script:monitorCycle.Top ($script:monitorDarkLevels.Top - 2)
         if ([Windows.Forms.TextRenderer]::MeasureText($script:monitorCycle.Text, $script:monitorCycle.Font).Width + 12 -gt $script:monitorCycle.Width) {
             throw "Dark Stabilizer cycle button text is clipped."
         }

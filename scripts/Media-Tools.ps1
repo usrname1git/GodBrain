@@ -74,7 +74,10 @@ function Save-WebVideo {
         '--paths', $Directory, '--output', '%(title).150B [%(id)s].%(ext)s',
         '--print', 'after_move:filepath')
     if ($Format -in @('mp3', 'wav')) {
-        $arguments += @('--extract-audio', '--audio-format', $Format)
+        $arguments += @('--format', 'ba/b', '--extract-audio', '--audio-format', $Format)
+        if ($Format -eq 'mp3') {
+            $arguments += @('--audio-quality', '320K')
+        }
     } else {
         $arguments += @('--format', 'bv*+ba/b', '--merge-output-format', $Format)
     }

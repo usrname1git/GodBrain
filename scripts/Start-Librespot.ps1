@@ -1,0 +1,83 @@
+# Native Rust Spotify Connect receiver (zero Electron/CEF, 320 kbps Ogg Vorbis).
+# Appears as "GodBrain" in your iPhone Spotify app -> Devices menu.
+# Isolates audio inside librespot.exe for glitch-free per-process WASAPI capture.
+[CmdletBinding()]
+param(
+    [string]$Name = "GodBrain",
+    [ValidateSet("96", "160", "320")][string]$Bitrate = "320",
+    [string]$CacheDir = "C:\nvme\librespot-cache",
+    [string]$ExePath = "C:\Tools\librespot\bin\librespot.exe",
+    [int]$InitialVolume = 100,
+    [int]$ZeroconfPort = 57621,
+    [switch]$DisableGapless,
+    [switch]$OAuth,
+    [switch]$Background,
+    [switch]$Restart,
+    [switch]$Stop
+)
+$ErrorActionPreference = "Stop"
+if (-not (Test-Path -LiteralPath $ExePath)) {
+    throw "librespot.exe not found at $ExePath"
+}
+
+$existing = @(Get-CimInstance Win32_Process -Filter "Name='librespot.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -ieq $ExePath })
+
+if ($Stop) {
+    if ($existing.Count -eq 0) {
+        Write-Host "librespot is not running."
+        return
+    }
+    foreach ($p in $existing) {
+        Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+        Write-Host "Stopped librespot (PID $($p.ProcessId))."
+    }
+    return
+}
+
+if ($existing.Count -gt 0) {
+    if (-not $Restart -and -not $OAuth) {
+        $pids = ($existing | ForEach-Object { $_.ProcessId }) -join ", "
+        Write-Host "Spotify Connect speaker '$Name' is ALREADY running (PID $pids, port $ZeroconfPort)."
+        Write-Host "Open Spotify on your iPhone -> Devices -> select '$Name'."
+        Write-Host "Tips: 'spotify -Restart' to relaunch, 'spotify -OAuth' for cloud login, 'spotify -Stop' to stop."
+        return
+    }
+    foreach ($p in $existing) {
+        Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 300
+}
+[void][IO.Directory]::CreateDirectory($CacheDir)
+$py = (Get-Command python -ErrorAction SilentlyContinue).Source
+$eventScript = Join-Path $PSScriptRoot "librespot_event.py"
+$args = @(
+    "--name", $Name,
+    "--device-type", "computer",
+    "--bitrate", $Bitrate,
+    "--backend", "rodio",
+    "--cache", $CacheDir,
+    "--cache-size-limit", "2G",
+    "--zeroconf-backend", "libmdns",
+    "--zeroconf-port", "$ZeroconfPort",
+    "--autoplay", "off",
+    "--enable-volume-normalisation",
+    "--initial-volume", "$InitialVolume"
+)
+if ($DisableGapless) { $args += "--disable-gapless" }
+if ($OAuth) { $args += "--enable-oauth" }
+$eventCmd = Join-Path (Split-Path -Parent $ExePath) "librespot-event.cmd"
+if (Test-Path -LiteralPath $eventCmd) {
+    $args += @("--onevent", $eventCmd)
+}
+
+if ($Background) {
+    $log = Join-Path $CacheDir "librespot.log"
+    $err = Join-Path $CacheDir "librespot.err.log"
+    $p = Start-Process -FilePath $ExePath -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+    Write-Host "librespot started in background: PID=$($p.Id) name='$Name' bitrate=${Bitrate}kbps log=$log"
+} else {
+    Write-Host "Starting Spotify Connect speaker '$Name' (${Bitrate}kbps, native Rust WASAPI)..."
+    Write-Host "Open Spotify on your iPhone -> Devices -> select '$Name'."
+    & $ExePath @args
+}

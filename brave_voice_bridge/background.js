@@ -3,10 +3,13 @@ import {
   DEFAULT_TASTE_PROFILE,
   FORBIDDEN_PAYMENT_REGEX,
   MARKET_DEAL_LINE_REGEX,
+  NON_VENDOR_NAME_LINE_REGEX,
   SAFE_CHECKOUT_ENTRY_REGEX,
   clampQuantity,
   extractDiscountSlab,
   isForbiddenPaymentText,
+  isOutOfAreaStockholmVendor,
+  isStockholmLocationText,
   parseFoodQuery,
   parseMarketQuery,
   rankFoodoraDeals,
@@ -126,18 +129,34 @@ async function runFoodoraSearchDeals(payload) {
 
   const injected = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [terms, discoverMode],
-    func: async (searchTerms, isDiscover) => {
+    args: [terms, discoverMode, NON_VENDOR_NAME_LINE_REGEX.source],
+    func: async (searchTerms, isDiscover, nonVendorLineSource) => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const nonVendorRe = new RegExp(nonVendorLineSource, 'i');
 
-      // Dismiss "Din adress är för långt borta" modal if it ever popped up
-      const modalBtns = Array.from(document.querySelectorAll('[role="dialog"] button, button'));
-      const continueLocalBtn = modalBtns.find((b) => /^fortsätt\s+i\s+/i.test(norm(b.innerText)));
-      if (continueLocalBtn) {
-        continueLocalBtn.click();
-        await sleep(1600);
+      // NEVER click "Fortsätt i Stockholm" on Foodora's IP-geo distance modal — that
+      // overwrites the operator's saved delivery address with Stockholm Central!
+      // Only dismiss/close the dialog to preserve the saved address.
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog) {
+        const dlgBtns = Array.from(dialog.querySelectorAll('button'));
+        const safeDismiss = dlgBtns.find((b) => {
+          const t = norm(b.innerText || b.getAttribute('aria-label'));
+          if (/^fortsätt\s+i\s+/i.test(t)) return false;
+          return /^(stäng|close|avbryt|cancel|behåll|nej|×|x)$/i.test(t) || /behåll\s+.*adress/i.test(t);
+        });
+        if (safeDismiss) {
+          safeDismiss.click();
+          await sleep(800);
+        }
       }
+
+      // Read Foodora's active delivery address header so we can fail closed if IP-geo snapped to Stockholm
+      const locEl = document.querySelector(
+        '[data-testid*="location"], [data-testid*="address"], header button[aria-label*="adress"], header button[aria-label*="address"], [class*="location-search"]'
+      );
+      const activeAddress = String(locEl?.innerText || locEl?.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
 
       if (isDiscover) {
         // In discovery mode, try clicking Foodora's Deals / Erbjudanden chip if visible so active promos bubble up
@@ -205,9 +224,8 @@ async function runFoodoraSearchDeals(payload) {
         const etaMatch = raw.match(/(\d+\s*[-–]\s*\d+\s*min|\b\d+\s*min\b)/i);
         const feeMatch = raw.match(/(\d+\s*kr\b|fri\s+leverans|free\s+delivery)/i);
         const nameLine =
-          lines.find((l) => l !== dealLine && !/^(from\s+\d|från\s+\d|\d+[.,]\d$|\(\d+)/i.test(l) && l.length >= 2) ||
-          lines[0] ||
-          '';
+          lines.find((l) => l !== dealLine && !nonVendorRe.test(l) && l.length >= 2) || '';
+        if (!nameLine) continue;
         candidates.push({
           name: nameLine.slice(0, 80),
           deal: dealLine.slice(0, 80),
@@ -218,16 +236,27 @@ async function runFoodoraSearchDeals(payload) {
           raw: raw.slice(0, 240),
         });
       }
-      return { url: location.href, candidates };
+      return { url: location.href, activeAddress, candidates };
     },
   });
 
-  const scraped = injected?.[0]?.result || { candidates: [] };
-  const ranked = rankFoodoraDeals(scraped.candidates || [], terms, limit, {
+  const scraped = injected?.[0]?.result || { candidates: [], activeAddress: '' };
+  const allCandidates = scraped.candidates || [];
+  const stockholmCount = allCandidates.filter((c) => isOutOfAreaStockholmVendor(c)).length;
+  const ranked = rankFoodoraDeals(allCandidates, terms, limit, {
     excludes: parsed.excludes,
     tasteLikes: parsed.likes,
     discoverMode,
+    allowStockholm: false,
   }).map((item) => ({ ...item, slab: extractDiscountSlab(item.deal, item.raw) }));
+  if (
+    ranked.length === 0 &&
+    (isStockholmLocationText(scraped.activeAddress) || (allCandidates.length > 0 && stockholmCount > 0))
+  ) {
+    throw new Error(
+      'Foodora location fell back to Stockholm — select your saved delivery address in the foodora.se tab and click Find again.'
+    );
+  }
   return {
     vertical: 'restaurants',
     mode: parsed.mode,
