@@ -105,11 +105,15 @@ test('extractDiscountSlab builds left-edge discount slabs cleanly for percentage
   assert.deepEqual(extractDiscountSlab('', '', '63,99 kr'), { main: '63,99', sub: 'KR', hot: false });
 });
 
-test('Presentkort and out-of-town /city/ links are hard-blocked', () => {
+test('Presentkort, out-of-town Stockholm vendors, and Sponsrad badge labels are hard-blocked', () => {
   const ranked = rankFoodoraDeals(
     [
       { name: 'Presentkort', deal: '50% rabatt', url: 'https://www.foodora.se/restaurant/gift' },
       { name: 'Stockholm Sushi', deal: '40% rabatt', url: 'https://www.foodora.se/city/stockholm' },
+      { name: 'Max Stockholm City Vasagatan', deal: 'foodora PRO', rating: '3.9', url: 'https://www.foodora.se/restaurant/max-sthlm' },
+      { name: 'Mister York Stockholm Sveavägen', deal: 'foodora PRO', rating: '3.3', url: 'https://www.foodora.se/restaurant/my-sthlm' },
+      { name: 'Östermalm Burger Bar', deal: '25% rabatt', rating: '4.5', url: 'https://www.foodora.se/restaurant/ostermalm-bb' },
+      { name: 'Sponsrad', deal: 'foodora PRO', rating: '3.7', url: 'https://www.foodora.se/restaurant/sponsored-badge' },
       { name: 'Tugg Burgers', deal: '25% rabatt', rating: '4.3', tags: 'Burgare', url: 'https://www.foodora.se/restaurant/uppsala-tugg' },
     ],
     [],

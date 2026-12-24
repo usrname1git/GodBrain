@@ -89,7 +89,57 @@ def write_wav_f32(path: Path, data: np.ndarray, sr: int) -> None:
         w.writeframes(pcm.tobytes())
 
 
-def record_loopback(out_wav: Path, seconds: float) -> None:
+def _register_cuda12_dll_dirs() -> list[Path]:
+    """Expose pip-installed nvidia-cublas-cu12 / nvidia-cudnn-cu12 DLLs to ctranslate2 on Windows."""
+    import importlib.util
+
+    added: list[Path] = []
+    cur_path = os.environ.get("PATH", "")
+    path_parts = [p for p in cur_path.split(os.pathsep) if p]
+    for pkg in ("nvidia.cublas", "nvidia.cudnn", "nvidia.cuda_runtime"):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except Exception:
+            spec = None
+        if not spec or not spec.submodule_search_locations:
+            continue
+        for loc in spec.submodule_search_locations:
+            bdir = Path(loc) / "bin"
+            if not bdir.is_dir():
+                continue
+            bstr = str(bdir)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(bstr)
+                except OSError:
+                    pass
+            if bstr not in path_parts:
+                path_parts.insert(0, bstr)
+            added.append(bdir)
+    if added:
+        os.environ["PATH"] = os.pathsep.join(path_parts)
+    return added
+
+
+def find_wasapi_loopback_exe() -> Path | None:
+    repo_root = Path(__file__).resolve().parent.parent
+    candidate = repo_root / "godbrain_core" / "cpp_tools" / "wasapi-loopback.exe"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def record_loopback(out_wav: Path, seconds: float, process: str = "", pid: int = 0) -> None:
+    native = find_wasapi_loopback_exe()
+    if native is not None:
+        cmd = [str(native), "--out", str(out_wav), "--seconds", f"{seconds:.3f}"]
+        if pid > 0:
+            cmd += ["--pid", str(pid)]
+        elif process:
+            cmd += ["--process", process]
+        subprocess.check_call(cmd)
+        return
+
     import warnings
 
     import soundcard as sc
@@ -127,9 +177,12 @@ def record_loopback(out_wav: Path, seconds: float) -> None:
     write_wav_f32(out_wav, buf, sr)
 
 
-def separate_vocals(mix: Path, vocals_16k: Path) -> Path:
-    """htdemucs on CPU so the 4080 stays with VL. First run downloads the model."""
+def separate_vocals(mix: Path, vocals_16k: Path, device: str = "cpu") -> Path:
+    """htdemucs vocal separation (CPU by default so the 4080 stays free for EXL3)."""
     out_root = mix.parent / "demucs"
+    use_cuda = str(device or "cpu").lower().startswith("cuda")
+    demucs_dev = "cuda" if use_cuda else "cpu"
+    shifts = "1" if use_cuda else "0"
     cmd = [
         "python",
         "-m",
@@ -139,14 +192,14 @@ def separate_vocals(mix: Path, vocals_16k: Path) -> Path:
         "-n",
         "htdemucs",
         "-d",
-        "cpu",
+        demucs_dev,
         "--shifts",
-        "0",
+        shifts,
         "-o",
         str(out_root),
         str(mix),
     ]
-    print("htdemucs cpu (first run may download weights)", flush=True)
+    print(f"htdemucs {demucs_dev} shifts={shifts} (first run may download weights)", flush=True)
     t0 = time.time()
     subprocess.check_call(cmd)
     found = list(out_root.rglob("vocals.wav"))
@@ -224,9 +277,27 @@ def transcribe(
         word_timestamps=word_timestamps,
     )
     ignore_re = re.compile(ignore_pattern, re.I) if ignore_pattern else None
+    t_start = time.time()
+    last_emit = t_start
+    tok_total = 0
+    last_audio_end = 0.0
     segs, info = model.transcribe(str(wav), **kw)
     out = []
     for s in segs:
+        seg_toks = getattr(s, "tokens", None)
+        tok_total += len(seg_toks) if seg_toks else max(1, len((s.text or "").split()))
+        try:
+            last_audio_end = max(last_audio_end, float(getattr(s, "end", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            pass
+        now_t = time.time()
+        elapsed = max(0.05, now_t - t_start)
+        if now_t - last_emit >= 0.35:
+            last_emit = now_t
+            print(
+                f"LYRICS_RATE tok_per_sec={tok_total / elapsed:.1f} tokens={tok_total} audio_sec={last_audio_end:.1f} rt_x={last_audio_end / elapsed:.1f}",
+                flush=True,
+            )
         text = (s.text or "").strip()
         if not text:
             continue
@@ -260,6 +331,12 @@ def transcribe(
         if is_hallucination(row):
             continue
         out.append(row)
+    if tok_total > 0:
+        elapsed = max(0.05, time.time() - t_start)
+        print(
+            f"LYRICS_RATE tok_per_sec={tok_total / elapsed:.1f} tokens={tok_total} audio_sec={last_audio_end:.1f} rt_x={last_audio_end / elapsed:.1f}",
+            flush=True,
+        )
     return out, info
 
 
@@ -1172,6 +1249,10 @@ def main():
     ap.add_argument("--compute-type", default=os.environ.get("LYRICS_COMPUTE_TYPE", "int8"))
     ap.add_argument("--ignore-pattern", default="", help="Optional regex for prompt-leak lines to ignore")
     ap.add_argument("--no-word-timestamps", action="store_true", help="Disable Whisper word-level timestamps")
+    ap.add_argument("--track-dir", default="", help="Target an exact track folder without deriving path from --name")
+    ap.add_argument("--sync-words", action="store_true", help="Upgrade existing track lyrics with fresh word-level timestamps while preserving locked lines")
+    ap.add_argument("--capture-process", default="", help="Isolate WASAPI loopback capture to this process name (e.g. ShairportQt.exe)")
+    ap.add_argument("--capture-pid", type=int, default=0, help="Isolate WASAPI loopback capture to this PID")
     args = ap.parse_args()
 
     if args.ffmpeg:
@@ -1182,7 +1263,7 @@ def main():
         ROOT = Path(args.root)
     use_word_ts = not args.no_word_timestamps
 
-    work = work_dir(args.artist, args.album, args.name, root=ROOT)
+    work = Path(args.track_dir) if args.track_dir else work_dir(args.artist, args.album, args.name, root=ROOT)
     work.mkdir(parents=True, exist_ok=True)
     mix = work / "mix.wav"
     wav = work / "vocals.wav"
@@ -1194,24 +1275,26 @@ def main():
         raise SystemExit(blocked)
 
     if rec > 0:
-        record_loopback(mix, rec)
+        record_loopback(mix, rec, process=args.capture_process, pid=args.capture_pid)
     elif args.path:
-        subprocess.check_call(
-            [
-                FFMPEG,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(Path(args.path)),
-                "-ar",
-                "48000",
-                "-c:a",
-                "pcm_s16le",
-                str(mix),
-            ]
-        )
+        src_p = Path(args.path)
+        if not mix.exists() or src_p.resolve() != mix.resolve():
+            subprocess.check_call(
+                [
+                    FFMPEG,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(src_p),
+                    "-ar",
+                    "48000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(mix),
+                ]
+            )
     has_edit = bool(
         args.lock
         or args.unlock
@@ -1232,6 +1315,7 @@ def main():
         and not args.path
         and not args.force
         and not args.redo_unlocked
+        and not args.sync_words
         and stpath.exists()
     )
     if not (wav.exists() or mix.exists()) and not pure_edit:
@@ -1244,7 +1328,7 @@ def main():
             print("skip demucs, whisper on mix->16k", flush=True)
         elif mix.exists() and (rec > 0 or args.path or not wav.exists()):
             try:
-                separate_vocals(mix, wav)
+                separate_vocals(mix, wav, device=args.device)
             except Exception as e:
                 print(f"htdemucs failed ({e}); falling back to mix", flush=True)
                 to_16k_wav(mix, wav)
@@ -1329,6 +1413,7 @@ def main():
         and not args.force
         and not args.redo_unlocked
         and not args.check_times
+        and not args.sync_words
     ):
         state = load_state(stpath)
         if state.get("pass_a") and state.get("pass_b"):
@@ -1350,6 +1435,8 @@ def main():
 
     os.environ["OMP_NUM_THREADS"] = str(args.threads)
     os.environ["MKL_NUM_THREADS"] = str(args.threads)
+    if str(args.device or "").lower().startswith("cuda"):
+        _register_cuda12_dll_dirs()
     from faster_whisper import WhisperModel
 
     print(f"load faster-whisper {args.device} {args.compute_type}", flush=True)
@@ -1363,6 +1450,39 @@ def main():
     print(f"loaded {time.time()-t0:.1f}s", flush=True)
 
     hint = args.hint or ""
+
+    if args.sync_words and stpath.exists():
+        state = load_state(stpath)
+        prev_segs = state.get("segments") or []
+        if prev_segs:
+            if not wav.exists() and mix.exists():
+                to_16k_wav(mix, wav)
+            if not wav.exists():
+                raise SystemExit("no vocals.wav or mix.wav for --sync-words")
+            t_sw = time.time()
+            print(f"sync-words pass ({args.device} {args.compute_type})", flush=True)
+            fresh, _info = transcribe(
+                model, wav, args.language, hint, 5, 0.0, False,
+                word_timestamps=True, ignore_pattern=args.ignore_pattern,
+            )
+            print(f"  word pass {len(fresh)} lines in {time.time() - t_sw:.1f}s", flush=True)
+            known_text = "\n".join(str(s.get("text") or "").strip() for s in prev_segs if str(s.get("text") or "").strip())
+            aligned = align_known_lyrics(known_text, fresh)
+            if len(aligned) == len(prev_segs):
+                for idx, seg in enumerate(aligned):
+                    seg["locked"] = bool(prev_segs[idx].get("locked", True))
+                    if prev_segs[idx].get("asr_text") is not None:
+                        seg["asr_text"] = prev_segs[idx]["asr_text"]
+                    if prev_segs[idx].get("edited"):
+                        seg["edited"] = True
+            state["pass_a"] = fresh
+            state["segments"] = aligned
+            if "preroll_seconds" not in state and mix.exists():
+                state["preroll_seconds"] = detect_preroll(mix)
+            save_state(stpath, state)
+            nwords = sum(len(s.get("words") or []) for s in aligned)
+            print(f"DONE sync-words lines={len(aligned)} words={nwords} -> {work / 'lyrics.elrc'}", flush=True)
+            return
 
     if args.check_times:
         if not wav.exists() and mix.exists():

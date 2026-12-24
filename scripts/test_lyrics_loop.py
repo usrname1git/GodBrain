@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -361,9 +362,177 @@ class LyricsStudioServerTests(unittest.TestCase):
         self.assertEqual(len(aligned_state["segments"]), 2)
         self.assertEqual(aligned_state["segments"][1]["text"], "I've come to talk with you again")
 
+        # POST /meta renames track/artist/album and updates exported headers
+        c_meta_bad, _, _ = self._req("/api/track/autismo/demo_track/meta", method="POST", body={"name": "  "}, auth=True)
+        self.assertEqual(c_meta_bad, 400)
+        c_meta, b_meta, _ = self._req(
+            "/api/track/autismo/demo_track/meta",
+            method="POST",
+            body={"name": "Forty Dollars and a Six-String", "artist": "Gravel N Bones", "album": "At The Crossroads"},
+            auth=True,
+        )
+        self.assertEqual(c_meta, 200)
+        self.assertEqual(json.loads(b_meta)["state"]["name"], "Forty Dollars and a Six-String")
+        c_lrc2, b_lrc2, _ = self._req("/api/track/autismo/demo_track/export?fmt=lrc", auth=True)
+        self.assertEqual(c_lrc2, 200)
+        self.assertIn("[ti:Forty Dollars and a Six-String]", b_lrc2)
+
+        # POST /split losslessly splits WAV + shifts word timestamps, then POST /delete removes Part 2
+        long_dir = self.root / "autismo" / "glued_take"
+        long_dir.mkdir(parents=True)
+        ll.write_wav_f32(long_dir / "mix.wav", np.zeros(16000 * 10, dtype=np.float32), 16000)
+        ll.save_state(
+            long_dir / "state.json",
+            {
+                "name": "Glued Take",
+                "artist": "Autismo",
+                "album": "Studio Test",
+                "language": "en",
+                "segments": [
+                    {"t0": 1.0, "t1": 3.0, "text": "First half", "locked": True, "agree": 1.0, "words": [{"t0": 1.0, "t1": 2.0, "w": "First"}, {"t0": 2.1, "t1": 3.0, "w": "half"}]},
+                    {"t0": 6.0, "t1": 8.0, "text": "Second half", "locked": True, "agree": 1.0, "words": [{"t0": 6.0, "t1": 7.0, "w": "Second"}, {"t0": 7.1, "t1": 8.0, "w": "half"}]},
+                ],
+            },
+        )
+        c_sp, b_sp, _ = self._req(
+            "/api/track/autismo/glued_take/split",
+            method="POST",
+            body={"split_sec": 5.0, "first_name": "Song One", "second_name": "Song Two"},
+            auth=True,
+        )
+        self.assertEqual(c_sp, 200)
+        sp_obj = json.loads(b_sp)
+        self.assertEqual(sp_obj["first_state"]["name"], "Song One")
+        self.assertEqual(len(sp_obj["first_state"]["segments"]), 1)
+        self.assertEqual(sp_obj["second_state"]["name"], "Song Two")
+        self.assertEqual(len(sp_obj["second_state"]["segments"]), 1)
+        self.assertAlmostEqual(sp_obj["second_state"]["segments"][0]["t0"], 1.0, places=2)
+        self.assertAlmostEqual(sp_obj["second_state"]["segments"][0]["words"][0]["t0"], 1.0, places=2)
+
+        c_del, b_del, _ = self._req(f"/api/track/{sp_obj['second_id']}/delete", method="POST", body={}, auth=True)
+        self.assertEqual(c_del, 200)
+        self.assertFalse((self.root / sp_obj["second_id"]).exists())
+
+        # POST /api/tracks/reorder persists track_number order and album move
+        c_ro, b_ro, _ = self._req(
+            "/api/tracks/reorder",
+            method="POST",
+            body={"track_ids": ["autismo/save", "autismo/demo_track"], "album": "Reordered Album"},
+            auth=True,
+        )
+        self.assertEqual(c_ro, 200)
+        self.assertEqual(json.loads(b_ro)["updated"], 2)
+        c_tr, b_tr, _ = self._req("/api/tracks", auth=True)
+        self.assertEqual(c_tr, 200)
+        reordered = [t for t in json.loads(b_tr)["tracks"] if t["album"] == "Reordered Album"]
+        self.assertEqual([t["id"] for t in reordered], ["autismo/save", "autismo/demo_track"])
+        self.assertEqual([t["track_number"] for t in reordered], [1, 2])
+
+        # Anti-duplicate matcher finds existing track by normalized (artist, album, name)
+        found = ls.find_existing_track_dir(self.root, "Gravel N Bones", "Reordered Album", "forty dollars and a six-string")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.resolve(), (self.root / "autismo" / "demo_track").resolve())
+
         # Path traversal is rejected
         c_trav, _, _ = self._req("/api/track/..%2F..%2FWindows/export?fmt=lrc", auth=True)
         self.assertIn(c_trav, (400, 404))
+
+    def test_stage_mode_html_served_on_root_and_stage(self):
+        for route in ("/", "/stage"):
+            code, body, hdrs = self._req(route)
+            self.assertEqual(code, 200, route)
+            self.assertIn("text/html", hdrs.get("Content-Type", ""))
+            for marker in (
+                'id="stageView"',
+                'id="btnModeStage"',
+                'id="btnModeEditor"',
+                'id="lyricsFlow"',
+                'id="scrubTrack"',
+                'id="folderModal"',
+                'id="captureModal"',
+                'id="magicBanner"',
+            ):
+                self.assertIn(marker, body, f"{route} missing {marker}")
+            # Guard against Python triple-quoted unescaping breaking JS esc()
+            self.assertNotIn('""":"&quot;"', body)
+
+    def test_magic_gpu_guard_serial_queue_and_auth(self):
+        # Magic & capture routes require bearer auth when token configured
+        for protected in ("/api/magic/status", "/api/capture/status", "/api/capture/processes"):
+            c_u, _, _ = self._req(protected)
+            self.assertEqual(c_u, 401, protected)
+
+        # Dedicated server with deterministic gpu_probe & fake runner (no Whisper run)
+        gpu_free = [False]
+        seen_cmds = []
+
+        def fake_probe():
+            return (True, "") if gpu_free[0] else (False, "GPU slot busy: EXL3 on :8888")
+
+        def fake_runner(item):
+            seen_cmds.append(dict(item))
+            return [sys.executable, "-c", "print('LYRICS_RATE tok_per_sec=148.5 tokens=512 audio_sec=84.2 rt_x=24.1'); print('DONE')"]
+
+        srv2 = ls.create_server("127.0.0.1", 0, self.root, token=self.token, gpu_probe=fake_probe, runner_cmd_builder=fake_runner)
+        port2 = srv2.server_address[1]
+        th = threading.Thread(target=srv2.serve_forever, daemon=True)
+        th.start()
+        try:
+            def req2(path, method="GET", body=None):
+                url = f"http://127.0.0.1:{port2}{path}"
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Authorization": f"Bearer {self.token}"}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(url, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+            # GPU busy -> fast=True must fail closed with 409 Conflict
+            c409, b409 = req2("/api/magic/album", method="POST", body={"album": "Studio Test", "track_ids": ["autismo/demo_track"], "fast": True})
+            self.assertEqual(c409, 409)
+            self.assertIn("8888", b409["error"])
+            self.assertEqual(len(seen_cmds), 0)
+
+            # GPU busy -> CPU Make Magic (fast=False) succeeds and completes cleanly
+            c_ok, b_ok = req2("/api/magic/album", method="POST", body={"album": "Studio Test", "track_ids": ["autismo/demo_track"], "fast": False})
+            self.assertEqual(c_ok, 200)
+            self.assertEqual(b_ok["queued"], 1)
+            deadline = time.time() + 5.0
+            st = {}
+            while time.time() < deadline:
+                _, st = req2("/api/magic/status")
+                if st.get("status") in ("done", "error"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st.get("status"), "done")
+            self.assertEqual(st.get("completed"), 1)
+            self.assertAlmostEqual(st.get("tok_per_sec"), 148.5, places=1)
+            self.assertEqual(st.get("tokens"), 512)
+            self.assertAlmostEqual(st.get("rt_x"), 24.1, places=1)
+            self.assertEqual(seen_cmds[-1]["device"], "cpu")
+            self.assertTrue(seen_cmds[-1]["sync_words"])
+
+            # GPU free -> fast=True succeeds with cuda + float16
+            gpu_free[0] = True
+            c_gpu, _ = req2("/api/magic/album", method="POST", body={"album": "Studio Test", "track_ids": ["autismo/demo_track"], "fast": True})
+            self.assertEqual(c_gpu, 200)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                _, st = req2("/api/magic/status")
+                if st.get("status") in ("done", "error"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st.get("status"), "done")
+            self.assertEqual(seen_cmds[-1]["device"], "cuda")
+            self.assertEqual(seen_cmds[-1]["compute_type"], "float16")
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            th.join(timeout=3)
 
     def test_non_loopback_without_token_refuses(self):
         with self.assertRaises(SystemExit):

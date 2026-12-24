@@ -12,7 +12,7 @@ param(
     [switch]$Status,
     [switch]$ControlPanelHost,
     [switch]$NewInstance,
-    [ValidateSet('Status', 'Model', 'Ask', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay', 'Voice')]
+    [ValidateSet('Status', 'Model', 'Ask', 'Lyrics', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay', 'Voice')]
     [string]$CaptureView,
     [string]$CapturePng,
     [switch]$StatusSnapshot,
@@ -110,12 +110,34 @@ function Get-ImageRateLine {
     }
 }
 
+function Get-LyricsRateLine {
+    if (-not (Test-Port 8765)) { return $null }
+    try { $m = Invoke-RestMethod -TimeoutSec 1 http://127.0.0.1:8765/api/magic/status } catch { return $null }
+    if (-not $m -or [string]$m.status -ne "running") { return $null }
+    $dev = if ($m.device) { [string]$m.device } else { "cpu" }
+    $tps = 0.0
+    if ($null -ne $m.tok_per_sec) { [void][double]::TryParse([string]$m.tok_per_sec, [Globalization.CultureInfo]::InvariantCulture, [ref]$tps) }
+    if ($tps -gt 0) {
+        $rtx = 0.0
+        if ($null -ne $m.rt_x) { [void][double]::TryParse([string]$m.rt_x, [Globalization.CultureInfo]::InvariantCulture, [ref]$rtx) }
+        if ($rtx -gt 0) { return ("lyrics: {0:N0} T/s ({1:0.0}x, {2})" -f $tps, $rtx, $dev) }
+        return ("lyrics: {0:N0} T/s ({1})" -f $tps, $dev)
+    }
+    $step = if ($m.current_step) { [string]$m.current_step } else { "syncing" }
+    return ("lyrics: {0}" -f $step)
+}
+
 function Get-TokLine {
     if ((Test-Port 8871) -and -not (Test-Port 8888)) {
         $script:tokSample = $null
         return Get-ImageRateLine
     }
-    if (-not (Test-Port 8888)) { $script:tokSample = $null; return "idle" }
+    if (-not (Test-Port 8888)) {
+        $script:tokSample = $null
+        $lyrRate = Get-LyricsRateLine
+        if ($lyrRate) { return $lyrRate }
+        return "idle"
+    }
     try { $h = Invoke-RestMethod -TimeoutSec 1 http://127.0.0.1:8888/health } catch { return "unread" }
     $total = [int64]$h.prompt_tokens_total + [int64]$h.completion_tokens_total
     $now = [datetime]::UtcNow
@@ -130,6 +152,10 @@ function Get-TokLine {
         } else { $text = [string]$script:tokSample.Text }
     }
     $script:tokSample = @{ At = $now; Total = $total; Text = $text }
+    if ($text -eq "idle") {
+        $lyrRate = Get-LyricsRateLine
+        if ($lyrRate) { return $lyrRate }
+    }
     return $text
 }
 
@@ -174,6 +200,20 @@ function Get-ModelLine {
         $n = $r.data[0].max_model_len
         return "$id  ctx=$n"
     } catch { return "8888 up, models unread" }
+}
+
+function Get-LibrespotLine {
+    $exe = "C:\Tools\librespot\bin\librespot.exe"
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='librespot.exe'" -ErrorAction SilentlyContinue)
+        if ($procs.Count -gt 0) {
+            $pidStr = [string]$procs[0].ProcessId
+            if (Test-Port 57621) { return "up :57621 (PID $pidStr)" }
+            return "up (PID $pidStr)"
+        }
+    } catch { return "status unread" }
+    if (-not (Test-Path -LiteralPath $exe)) { return "not installed" }
+    return "down"
 }
 
 function Get-WhisperLine {
@@ -730,16 +770,61 @@ function ConvertTo-LyricSlug([string]$Text) {
     return $t.Trim("_-".ToCharArray())
 }
 
+function Get-LyricsSelectedTrack {
+    if (-not $script:lyrList -or -not $script:LyricsTracks) { return $null }
+    $idx = $script:lyrList.SelectedIndex
+    if ($idx -lt 0 -or $idx -ge $script:LyricsTracks.Count) { return $null }
+    $t = $script:LyricsTracks[$idx]
+    $curArtist = if ($script:lyrArtist) { [string]$script:lyrArtist.Text } else { "" }
+    $curAlbum = if ($script:lyrAlbum) { [string]$script:lyrAlbum.Text } else { "" }
+    $curTrack = if ($script:lyrTrack) { [string]$script:lyrTrack.Text } else { "" }
+    if ($curArtist -eq $t.Artist -and $curAlbum -eq $t.Album -and ($curTrack -eq $t.Name -or $curTrack -eq $t.DirName)) {
+        return $t
+    }
+    return $null
+}
+
 function Get-LyricsStatePath {
+    $root = if ($script:LyricsRoot) { $script:LyricsRoot } else { "C:\nvme\stt\lyrics" }
     $parts = @()
-    foreach ($bit in @($artist.Text, $album.Text, $name.Text)) {
+    foreach ($bit in @($script:lyrArtist.Text, $script:lyrAlbum.Text, $script:lyrTrack.Text)) {
         $s = ConvertTo-LyricSlug $bit
         if ($s) { $parts += $s }
     }
-    if ($parts.Count -eq 0) { return $null }
-    $dir = "C:\nvme\stt\lyrics"
-    foreach ($p in $parts) { $dir = Join-Path $dir $p }
-    return (Join-Path $dir "state.json")
+    $computed = $null
+    if ($parts.Count -gt 0) {
+        $dir = $root
+        foreach ($p in $parts) { $dir = Join-Path $dir $p }
+        $computed = Join-Path $dir "state.json"
+        if (Test-Path -LiteralPath $computed) { return $computed }
+    }
+    $selected = Get-LyricsSelectedTrack
+    if ($selected -and $selected.StatePath -and (Test-Path -LiteralPath $selected.StatePath)) {
+        return $selected.StatePath
+    }
+    return $computed
+}
+
+function Get-LyricsTrackCliName {
+    $selected = Get-LyricsSelectedTrack
+    if ($selected -and $selected.DirName -and $selected.StatePath -and (Test-Path -LiteralPath $selected.StatePath)) {
+        $root = if ($script:LyricsRoot) { $script:LyricsRoot } else { "C:\nvme\stt\lyrics" }
+        $parts = @()
+        foreach ($bit in @($script:lyrArtist.Text, $script:lyrAlbum.Text, $script:lyrTrack.Text)) {
+            $s = ConvertTo-LyricSlug $bit
+            if ($s) { $parts += $s }
+        }
+        $computed = $null
+        if ($parts.Count -gt 0) {
+            $dir = $root
+            foreach ($p in $parts) { $dir = Join-Path $dir $p }
+            $computed = Join-Path $dir "state.json"
+        }
+        if (-not $computed -or -not (Test-Path -LiteralPath $computed)) {
+            return [string]$selected.DirName
+        }
+    }
+    return [string]$script:lyrTrack.Text
 }
 
 function Get-DeskStatus {
@@ -794,6 +879,7 @@ function Get-DeskSnapshot {
             Serve = Get-TailscaleServeLine
             Watch = Get-WatchLine
             Web = Get-HttpLine
+            Librespot = Get-LibrespotLine
             Whisper = Get-WhisperLine
             VoiceBridge = Get-VoiceBridgeLine
             AirPlay = Get-GodBrainAirPlayLine
@@ -1525,6 +1611,42 @@ function Start-SelectedModel {
     Update-Status
 }
 
+function Start-LibrespotDesk {
+    $scriptPath = Join-Path $Repo "scripts\Start-Librespot.ps1"
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        [System.Windows.Forms.MessageBox]::Show("Missing $scriptPath", "librespot")
+        return
+    }
+    if ((Get-LibrespotLine) -like "up*") {
+        [System.Windows.Forms.MessageBox]::Show("librespot is already running.", "librespot")
+        return
+    }
+    $rowLibrespot.Text = "Starting..."
+    $p = Start-Process -FilePath $Pwsh -ArgumentList @("-NoProfile", "-File", $scriptPath, "-Background") -WindowStyle Hidden -Wait -PassThru
+    if ($p.ExitCode -ne 0) {
+        [System.Windows.Forms.MessageBox]::Show("Start-Librespot.ps1 exited $($p.ExitCode).", "librespot")
+    }
+    Update-Status
+}
+
+function Stop-LibrespotDesk {
+    $scriptPath = Join-Path $Repo "scripts\Start-Librespot.ps1"
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        [System.Windows.Forms.MessageBox]::Show("Missing $scriptPath", "librespot")
+        return
+    }
+    if ((Get-LibrespotLine) -notlike "up*") {
+        [System.Windows.Forms.MessageBox]::Show("librespot is already down.", "librespot")
+        return
+    }
+    $rowLibrespot.Text = "Stopping..."
+    $p = Start-Process -FilePath $Pwsh -ArgumentList @("-NoProfile", "-File", $scriptPath, "-Stop") -WindowStyle Hidden -Wait -PassThru
+    if ($p.ExitCode -ne 0) {
+        [System.Windows.Forms.MessageBox]::Show("Start-Librespot.ps1 -Stop exited $($p.ExitCode).", "librespot")
+    }
+    Update-Status
+}
+
 function Start-VoiceDoor {
     $line = Get-WhisperLine
     if ($line -like "CPU up*") {
@@ -2002,6 +2124,7 @@ function Show-Page([string]$name) {
     if ($name -eq "Model" -and $script:modelReasoning) { Show-DeskReasoningPreference }
     if ($script:micMark) { $script:micMark.Visible = ($name -eq "Voice") }
     if (-not $CaptureView -and $name -eq "Voice") { Refresh-VoicePageState }
+    if (-not $CaptureView -and $name -eq "Lyrics" -and (Get-Command Refresh-LyricsLibrary -ErrorAction SilentlyContinue)) { Refresh-LyricsLibrary }
     if (-not $CaptureView -and $name -eq "Monitor" -and -not $script:monitorSnapshot -and -not $script:monitorJob) {
         if ($script:monitorPrewarmJob) {
             $script:monitorMessage.Text = "Reading Dell S2522HG... DDC/CI discovery can take several seconds."
@@ -2225,7 +2348,13 @@ Add-Button $pageStatus "Palette" ($script:pageW - 212) 10 94 {
 ($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Palette" }).Anchor = "Top, Right"
 Add-Button $pageStatus "Workspace" ($script:pageW - 110) 10 94 { Start-Process "http://127.0.0.1:8083/workspace" } $false 26
 ($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq "Workspace" }).Anchor = "Top, Right"
-$rowModel = Add-Pair $pageStatus "Model" 44 { Start-SelectedModel } {
+$rowWatch = Add-Pair $pageStatus "AFK Watch" 42 {
+    Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "ENABLE"; Title = "AFK Watch" }) $rowWatch "Starting..."
+} {
+    if (-not (Confirm-Stop "Stop AFK Watch? Automatic host/gym recovery stays off until you enable it again. A Heal already running may finish; running services/models are left alone." "Watch")) { return }
+    Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "DISABLE"; Title = "AFK Watch" }) $rowWatch "Stopping..."
+}
+$rowModel = Add-Pair $pageStatus "Model" 69 { Start-SelectedModel } {
     if (Test-Port 8871) {
         if (-not (Confirm-Stop "Stop Qwen-Image-2.1 on :8871?" "Model")) { return }
         Start-DeskAction ([pscustomobject]@{ Kind = "stop_image_8871"; Title = "Model" }) $rowModel "Stopping..."
@@ -2238,71 +2367,62 @@ $rowModel = Add-Pair $pageStatus "Model" 44 { Start-SelectedModel } {
     }
     Start-DeskAction ([pscustomobject]@{ Kind = "check_stop_model_8888"; Title = "Model" }) $rowModel "Checking..."
 }
-$rowGpu = Add-Row $pageStatus "GPU" 73
-$rowTok = Add-Row $pageStatus "Rate" 102
-$rowKernel = Add-Pair $pageStatus "Kernel" 131 { Start-DeskListener "kernel" } {
+$rowGpu = Add-Row $pageStatus "GPU" 96
+$rowTok = Add-Row $pageStatus "Rate" 123
+$rowKernel = Add-Pair $pageStatus "Kernel" 150 { Start-DeskListener "kernel" } {
     if (-not (Confirm-Stop "Stop the kernel on :8083 so the exe can be rebuilt? Watch leaves it down until you press Start." "Kernel")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8083; Needle = "godbrain-kernel.exe"; Label = "Kernel"; Title = "Kernel" }) $rowKernel "Stopping..."
 }
-$rowRag = Add-Pair $pageStatus "RAG" 160 { Start-DeskListener "rag" } {
+$rowRag = Add-Pair $pageStatus "RAG" 177 { Start-DeskListener "rag" } {
     if (-not (Confirm-Stop "Stop rag-service on :8084 so the exe can be rebuilt? Watch leaves it down until you press Start." "RAG")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8084; Needle = "rag-service.exe"; Label = "RAG"; Title = "RAG" }) $rowRag "Stopping..."
 }
-$rowMongo = Add-Pair $pageStatus "Mongo" 189 {
+$rowMongo = Add-Pair $pageStatus "Mongo" 204 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "start"; Title = "Mongo" }) $rowMongo "Starting..."
 } {
     if (-not (Confirm-Stop "Stop the MongoDB service? RAG and the kernel lose the database until you start it again." "Mongo")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "stop"; Title = "Mongo" }) $rowMongo "Stopping..."
 }
-$rowGym = Add-Pair $pageStatus "Gym" 218 { Start-GymDashboard } {
-    if (-not (Confirm-Stop "Stop the gym on :4177? The practice loop and the dashboard both go down." "Gym")) { return }
-    Start-DeskAction ([pscustomobject]@{ Kind = "stop_gym"; Title = "Gym" }) $rowGym "Stopping..."
-}
-$rowCs2 = Add-Pair $pageStatus "CS2" 247 { Start-Cs2Desk } { Stop-Cs2Desk }
-$rowMouth = Add-Pair $pageStatus "Llama :8000" 276 { Show-MouthHoldInfo } {
+$rowWeb = Add-Pair $pageStatus "Web" 231 { Start-WebDoor } { Stop-WebDoor }
+$rowCs2 = Add-Pair $pageStatus "CS2" 258 { Start-Cs2Desk } { Stop-Cs2Desk }
+$rowMouth = Add-Pair $pageStatus "Llama :8000" 285 { Show-MouthHoldInfo } {
     if (-not (Confirm-Stop "Hold legacy llama-server startup and stop its :8000 process? Qwen (:8888) and Qwen-Image (:8871) are unchanged." "Legacy llama :8000")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_mouth_hold"; Title = "Legacy llama :8000" }) $rowMouth "Holding..."
 } -startText "Info" -stopText "Hold"
-$rowRust = Add-Pair $pageStatus "RustDesk" 305 {
+$rowRust = Add-Pair $pageStatus "RustDesk" 312 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "start"; Title = "RustDesk" }) $rowRust "Starting..."
 } {
     if (-not (Confirm-Stop "Stop RustDesk (service or installed app)? Remote desktop will drop; AFK recovery leaves it paused until Start." "RustDesk")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "stop"; Title = "RustDesk" }) $rowRust "Stopping..."
 }
-$rowSsh = Add-Pair $pageStatus "SSH" 334 {
+$rowSsh = Add-Pair $pageStatus "SSH" 339 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "start"; Title = "SSH" }) $rowSsh "Starting..."
 } {
     if (-not (Confirm-Stop "Stop sshd? Remote shells on :2222 drop." "SSH")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "stop"; Title = "SSH" }) $rowSsh "Stopping..."
 }
-$rowTail = Add-Pair $pageStatus "Tailscale" 363 {
+$rowTail = Add-Pair $pageStatus "Tailscale" 366 {
     Start-DeskAction ([pscustomobject]@{ Kind = "tailscale_start"; Title = "Tailscale" }) $rowTail "Starting..."
 } {
     if (-not (Confirm-Stop "Stop the Tailscale service? This machine leaves the tailnet until you start the service again. This does not log out or reset Tailscale." "Tailscale")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "Tailscale"; Action = "stop"; Title = "Tailscale" }) $rowTail "Stopping..."
 }
-$rowServe = Add-Row $pageStatus "Serve" 392
-$rowWatch = Add-Pair $pageStatus "AFK Watch" 421 {
-    Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "ENABLE"; Title = "AFK Watch" }) $rowWatch "Starting..."
-} {
-    if (-not (Confirm-Stop "Stop AFK Watch? Automatic host/gym recovery stays off until you enable it again. A Heal already running may finish; running services/models are left alone." "Watch")) { return }
-    Start-DeskAction ([pscustomobject]@{ Kind = "watch"; Action = "DISABLE"; Title = "AFK Watch" }) $rowWatch "Stopping..."
-}
-$rowWeb = Add-Pair $pageStatus "Web" 450 { Start-WebDoor } { Stop-WebDoor }
-$rowWhisper = Add-Pair $pageStatus "Speech/OCR" 479 { Start-VoiceDoor } { Stop-VoiceDoor }
-$rowVoiceBridge = Add-Pair $pageStatus "Voice Bridge" 508 { Start-VoiceBridgeServer } { Stop-VoiceBridgeServer }
+$rowServe = Add-Row $pageStatus "Serve" 393
+$rowLibrespot = Add-Pair $pageStatus "librespot" 420 { Start-LibrespotDesk } { Stop-LibrespotDesk }
+$rowWhisper = Add-Pair $pageStatus "Speech/OCR" 447 { Start-VoiceDoor } { Stop-VoiceDoor }
+$rowVoiceBridge = Add-Pair $pageStatus "Voice Bridge" 474 { Start-VoiceBridgeServer } { Stop-VoiceBridgeServer }
 $script:airPlayWorker = [PowerShell]::Create()
 $script:airPlayJob = $null
 $script:airPlayButtons = [ordered]@{}
-$rowAirPlay = Add-Pair $pageStatus "AirPlay" 537 { Start-AirPlayOperation 'Start' } { Start-AirPlayOperation 'Stop' }
+$rowAirPlay = Add-Pair $pageStatus "AirPlay" 501 { Start-AirPlayOperation 'Start' } { Start-AirPlayOperation 'Stop' }
 $rowAirPlay.Width = 246
-foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 535 })) {
+foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 499 })) {
     $script:airPlayButtons[$button.Text] = $button
 }
 $airPlayOpen = New-Object System.Windows.Forms.Button
 $airPlayOpen.Text = 'Open'
 $airPlayOpen.Font = New-Object System.Drawing.Font('Segoe UI', 8)
-$airPlayOpen.Location = [Drawing.Point]::new(354, 535)
+$airPlayOpen.Location = [Drawing.Point]::new(354, 499)
 $airPlayOpen.Size = [Drawing.Size]::new(70, 24)
 $airPlayOpen.Anchor = "Top, Right"
 Paint-Button $airPlayOpen $false
@@ -2312,14 +2432,18 @@ $script:airPlayButtons.Open = $airPlayOpen
 $script:clipShareWorker = [PowerShell]::Create()
 $script:clipShareJob = $null
 $script:clipShareButtons = @()
-$rowClipShare = Add-Pair $pageStatus "ClipShare" 566 { Start-ClipShareOperation 'Start' } { Start-ClipShareOperation 'Stop' }
-foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 564 })) {
+$rowClipShare = Add-Pair $pageStatus "ClipShare" 528 { Start-ClipShareOperation 'Start' } { Start-ClipShareOperation 'Stop' }
+foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 526 })) {
     $script:clipShareButtons += $button
 }
-$rowCsda = Add-Row $pageStatus "CSDA" 595
+$rowGym = Add-Pair $pageStatus "Gym" 555 { Start-GymDashboard } {
+    if (-not (Confirm-Stop "Stop the gym on :4177? The practice loop and the dashboard both go down." "Gym")) { return }
+    Start-DeskAction ([pscustomobject]@{ Kind = "stop_gym"; Title = "Gym" }) $rowGym "Stopping..."
+}
+$rowCsda = Add-Row $pageStatus "CSDA" 582
 $afkGym = New-Object System.Windows.Forms.CheckBox
 $afkGym.Text = "Recover Qwen + gym while AFK (opt-in)"
-$afkGym.Location = New-Object System.Drawing.Point(16, 619)
+$afkGym.Location = New-Object System.Drawing.Point(16, 612)
 $afkGym.Size = New-Object System.Drawing.Size(($script:pageW - 32), 24)
 $afkGym.Anchor = "Top, Left, Right"
 $afkGym.ForeColor = $ink
@@ -2335,10 +2459,11 @@ $pageStatus.Controls.Add($afkGym)
 
 $script:statusTip = New-Object System.Windows.Forms.ToolTip
 $script:statusRows = [ordered]@{
-    Model = $rowModel; Tok = $rowTok; Kernel = $rowKernel; Rag = $rowRag
-    Mongo = $rowMongo; Gym = $rowGym; Cs2 = $rowCs2; Mouth = $rowMouth
-    Gpu = $rowGpu; Rust = $rowRust; Ssh = $rowSsh; Tail = $rowTail
-    Serve = $rowServe; Watch = $rowWatch; Web = $rowWeb; Whisper = $rowWhisper; VoiceBridge = $rowVoiceBridge; AirPlay = $rowAirPlay; ClipShare = $rowClipShare; Csda = $rowCsda
+    Watch = $rowWatch; Model = $rowModel; Gpu = $rowGpu; Tok = $rowTok; Kernel = $rowKernel; Rag = $rowRag
+    Mongo = $rowMongo; Web = $rowWeb; Cs2 = $rowCs2; Mouth = $rowMouth
+    Rust = $rowRust; Ssh = $rowSsh; Tail = $rowTail; Serve = $rowServe
+    Librespot = $rowLibrespot; Whisper = $rowWhisper; VoiceBridge = $rowVoiceBridge
+    AirPlay = $rowAirPlay; ClipShare = $rowClipShare; Gym = $rowGym; Csda = $rowCsda
 }
 $script:statusWorker = [PowerShell]::Create()
 $script:statusJob = $null
@@ -3616,122 +3741,437 @@ $prompt.Anchor = "Top, Bottom, Left, Right"
 $reviewFile.Anchor = "Bottom, Left, Right"
 $send.Anchor = "Top, Right"
 
-Add-Head $pageLyrics "Lyrics" 16
-function Add-Field([string]$label, [string]$value, [int]$x, [int]$y, [int]$w) {
+Add-Head $pageLyrics "Lyrics Sync Studio" 14
+$script:LyricsRoot = "C:\nvme\stt\lyrics"
+$script:LyricsStudioPy = Join-Path $Repo "scripts\lyrics_studio.py"
+$script:LyricsTracks = @()
+$script:LyricsPreviewFmt = "elrc"
+
+function Add-LyricsField([System.Windows.Forms.Control]$parent, [string]$label, [string]$value, [int]$x, [int]$y, [int]$w) {
     $l = New-Object System.Windows.Forms.Label
     $l.Text = $label
     $l.ForeColor = $mute
+    $l.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
     $l.Location = New-Object System.Drawing.Point($x, $y)
     $l.AutoSize = $true
-    $pageLyrics.Controls.Add($l)
+    $parent.Controls.Add($l)
     $t = New-Object System.Windows.Forms.TextBox
     $t.Text = $value
-    $t.Location = New-Object System.Drawing.Point($x, ($y + 18))
+    $t.Location = New-Object System.Drawing.Point($x, ($y + 16))
     $t.Size = New-Object System.Drawing.Size($w, 24)
     Style-Box $t
-    $pageLyrics.Controls.Add($t)
+    $parent.Controls.Add($t)
     return $t
 }
-$artist = Add-Field "Artist" "Gravel_N_Bones" 20 56 170
-$album = Add-Field "Album" "" 204 56 180
-$name = Add-Field "Track" "" 20 108 170
-$song = Add-Field "Length" "4:00" 204 108 80
-$pre = Add-Field "Preroll" "1" 296 108 88
 
-$hint = New-Object System.Windows.Forms.Label
-$hint.Text = "Record needs ncspot paused. Whisper again redoes drafts. Lock in crowns the draft."
-$hint.ForeColor = $mute
-$hint.Location = New-Object System.Drawing.Point(20, 160)
-$hint.Size = New-Object System.Drawing.Size(($script:pageW - 40), 48)
-$pageLyrics.Controls.Add($hint)
+Add-Button $pageLyrics "Open Studio :8765" 360 12 140 {
+    if (-not (Test-Path -LiteralPath $script:LyricsStudioPy)) {
+        [System.Windows.Forms.MessageBox]::Show("Missing $script:LyricsStudioPy", "Lyrics Studio")
+        return
+    }
+    if (-not (Test-Port 8765)) {
+        $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+        if (-not $py) { [System.Windows.Forms.MessageBox]::Show("python not found on PATH", "Lyrics Studio"); return }
+        Start-Process -FilePath $py -ArgumentList @($script:LyricsStudioPy, "--host", "127.0.0.1", "--port", "8765", "--root", $script:LyricsRoot) -WindowStyle Hidden | Out-Null
+        $deadline = (Get-Date).AddSeconds(4)
+        while ((Get-Date) -lt $deadline -and -not (Test-Port 8765)) { Start-Sleep -Milliseconds 150 }
+    }
+    Start-Process "http://127.0.0.1:8765/" | Out-Null
+} $true 28
+Add-Button $pageLyrics "Refresh" 506 12 70 { Refresh-LyricsLibrary } $false 28
 
-$go = New-Object System.Windows.Forms.Button
-$go.Text = "Record and play"
-$go.Location = New-Object System.Drawing.Point(20, 220)
-$go.Size = New-Object System.Drawing.Size(180, 34)
-Paint-Button $go $true
-$go.Add_Click({
-    $nc = Get-Process -Name ncspot -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $nc) { [System.Windows.Forms.MessageBox]::Show("ncspot is not running"); return }
-    if (-not $name.Text -or -not $song.Text) { [System.Windows.Forms.MessageBox]::Show("Track and length are required"); return }
-    $force = @()
+$lyrCard = New-Object System.Windows.Forms.Panel
+$lyrCard.Location = New-Object System.Drawing.Point(20, 48)
+$lyrCard.Size = New-Object System.Drawing.Size(($script:pageW - 40), 112)
+$lyrCard.Anchor = "Top, Left, Right"
+$lyrCard.BackColor = $card
+$pageLyrics.Controls.Add($lyrCard)
+
+$script:lyrArtist = Add-LyricsField $lyrCard "Artist" "Gravel_N_Bones" 12 8 166
+$script:lyrAlbum = Add-LyricsField $lyrCard "Album" "" 186 8 150
+$script:lyrTrack = Add-LyricsField $lyrCard "Track" "" 344 8 200
+$script:lyrSong = Add-LyricsField $lyrCard "Length" "4:00" 12 58 68
+$script:lyrPre = Add-LyricsField $lyrCard "Preroll" "1" 88 58 58
+$script:lyrLang = Add-LyricsField $lyrCard "Lang" "en" 154 58 48
+$script:lyrAudioPath = Add-LyricsField $lyrCard "Audio file (optional - bypasses ncspot)" "" 210 58 278
+$lyrBrowse = New-Object System.Windows.Forms.Button
+$lyrBrowse.Text = "Browse"
+$lyrBrowse.Location = New-Object System.Drawing.Point(492, 74)
+$lyrBrowse.Size = New-Object System.Drawing.Size(54, 24)
+$lyrBrowse.Font = New-Object System.Drawing.Font("Segoe UI", 8.2, [System.Drawing.FontStyle]::Bold)
+Paint-Button $lyrBrowse $false
+$lyrBrowse.BackColor = $fieldBg
+$lyrBrowse.FlatAppearance.BorderSize = 1
+$lyrBrowse.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(43, 73, 125)
+$lyrBrowse.Add_Click({
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = "Select Audio Track"
+    $dlg.Filter = "Audio files (*.wav;*.mp3;*.flac;*.m4a;*.ogg)|*.wav;*.mp3;*.flac;*.m4a;*.ogg|All files (*.*)|*.*"
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $script:lyrAudioPath.Text = $dlg.FileName
+        if ([string]::IsNullOrWhiteSpace($script:lyrTrack.Text)) {
+            $script:lyrTrack.Text = [System.IO.Path]::GetFileNameWithoutExtension($dlg.FileName)
+        }
+    }
+})
+$lyrCard.Controls.Add($lyrBrowse)
+
+$script:lyrWordTs = New-Object System.Windows.Forms.CheckBox
+$script:lyrWordTs.Text = "Word timestamps (eLRC / TTML)"
+$script:lyrWordTs.Checked = $true
+$script:lyrWordTs.ForeColor = $ink
+$script:lyrWordTs.Font = New-Object System.Drawing.Font("Segoe UI", 8.8)
+$script:lyrWordTs.Location = New-Object System.Drawing.Point(20, 166)
+$script:lyrWordTs.AutoSize = $true
+$pageLyrics.Controls.Add($script:lyrWordTs)
+
+$script:lyrSkipDemucs = New-Object System.Windows.Forms.CheckBox
+$script:lyrSkipDemucs.Text = "Skip Demucs (mix only)"
+$script:lyrSkipDemucs.Checked = $false
+$script:lyrSkipDemucs.ForeColor = $mute
+$script:lyrSkipDemucs.Font = New-Object System.Drawing.Font("Segoe UI", 8.8)
+$script:lyrSkipDemucs.Location = New-Object System.Drawing.Point(244, 166)
+$script:lyrSkipDemucs.AutoSize = $true
+$pageLyrics.Controls.Add($script:lyrSkipDemucs)
+
+$script:lyrBadge = New-Object System.Windows.Forms.Label
+$script:lyrBadge.Text = "0 tracks"
+$script:lyrBadge.ForeColor = [System.Drawing.Color]::FromArgb(96, 165, 250)
+$script:lyrBadge.Font = New-Object System.Drawing.Font("Segoe UI", 8.8, [System.Drawing.FontStyle]::Bold)
+$script:lyrBadge.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+$script:lyrBadge.Location = New-Object System.Drawing.Point(412, 166)
+$script:lyrBadge.Size = New-Object System.Drawing.Size(164, 20)
+$script:lyrBadge.Anchor = "Top, Right"
+$pageLyrics.Controls.Add($script:lyrBadge)
+
+function Format-DeskProcessArgs([string[]]$ArgArray) {
+    $parts = foreach ($v in $ArgArray) {
+        if ([string]::IsNullOrEmpty($v) -or $v -match '[\s"]') {
+            $escaped = ($v -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            "`"$escaped`""
+        } else {
+            $v
+        }
+    }
+    return ($parts -join ' ')
+}
+
+function Get-LyricsCommonArgs {
+    $trackArg = Get-LyricsTrackCliName
+    $a = @("-NoProfile", "-File", $Lyrics, "-Name", $trackArg, "-Language", $(if ($script:lyrLang.Text) { $script:lyrLang.Text.Trim() } else { "en" }))
+    if ($script:lyrArtist.Text) { $a += @("-Artist", $script:lyrArtist.Text) }
+    if ($script:lyrAlbum.Text) { $a += @("-Album", $script:lyrAlbum.Text) }
+    if (-not $script:lyrWordTs.Checked) { $a += "-NoWordTimestamps" }
+    if ($script:lyrSkipDemucs.Checked) { $a += "-SkipDemucs" }
+    return $a
+}
+
+function Confirm-LyricsOverwrite {
     $st = Get-LyricsStatePath
     if ($st -and (Test-Path -LiteralPath $st)) {
         $locked = 0
         try {
             $state = Get-Content -LiteralPath $st -Raw | ConvertFrom-Json
             $locked = @($state.segments | Where-Object { $_.locked }).Count
-        } catch {
-            $locked = -1
-        }
+        } catch { $locked = -1 }
         if ($locked -ne 0) {
             $n = if ($locked -lt 0) { "an unreadable" } else { "$locked locked" }
             $ask = [System.Windows.Forms.MessageBox]::Show(
-                "This track has $n take. Recording again overwrites the mix and does not keep the old locked lines. Continue?",
-                "Record",
+                "This track has $n take. Overwriting replaces the mix and does not keep old locked lines. Continue?",
+                "Overwrite Track",
                 [System.Windows.Forms.MessageBoxButtons]::YesNo)
-            if ($ask -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-            $force = @("-Force")
+            if ($ask -ne [System.Windows.Forms.DialogResult]::Yes) { return $null }
+            return @("-Force")
         }
     }
+    return @()
+}
+
+$go = New-Object System.Windows.Forms.Button
+$go.Text = "Record && Play (ncspot)"
+$go.Location = New-Object System.Drawing.Point(20, 194)
+$go.Size = New-Object System.Drawing.Size(180, 32)
+Paint-Button $go $true
+$go.Add_Click({
+    $nc = Get-Process -Name ncspot -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $nc) { [System.Windows.Forms.MessageBox]::Show("ncspot is not running"); return }
+    if (-not $script:lyrTrack.Text -or -not $script:lyrSong.Text) { [System.Windows.Forms.MessageBox]::Show("Track and length are required"); return }
+    $force = Confirm-LyricsOverwrite
+    if ($null -eq $force) { return }
     $log = Join-Path $env:TEMP "desk-lyrics.log"
     $err = Join-Path $env:TEMP "desk-lyrics.err.log"
     Remove-Item $log, $err -ErrorAction SilentlyContinue
-    $args = @(
-        "-NoProfile", "-File", $Lyrics,
-        "-Name", $name.Text,
-        "-RecordSeconds", $song.Text,
-        "-Song", $song.Text
-    )
-    if ($artist.Text) { $args += @("-Artist", $artist.Text) }
-    if ($album.Text) { $args += @("-Album", $album.Text) }
-    if ($force.Count -gt 0) { $args += $force }
-    Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
+    $args = @(Get-LyricsCommonArgs) + @("-RecordSeconds", $script:lyrSong.Text, "-Song", $script:lyrSong.Text) + $force
+    Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
     $deadline = (Get-Date).AddSeconds(45)
     $saw = $false
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 200
-        $hit = $false
         foreach ($file in @($log, $err)) {
-            if ((Test-Path $file) -and (Select-String -Path $file -Pattern "record loopback" -Quiet)) { $hit = $true }
+            if ((Test-Path $file) -and (Select-String -Path $file -Pattern "record loopback" -Quiet)) { $saw = $true }
         }
-        if ($hit) { $saw = $true; break }
+        if ($saw) { break }
     }
     if (-not $saw) { [System.Windows.Forms.MessageBox]::Show("Capture did not print record loopback. ncspot was not touched. See $log"); return }
     $sec = 1.0
-    [void][double]::TryParse($pre.Text, [ref]$sec)
+    [void][double]::TryParse($script:lyrPre.Text, [ref]$sec)
     if ($sec -lt 0) { $sec = 0 }
     Start-Sleep -Seconds $sec
     $ok = [NcIn]::ShiftP([uint32]$nc.Id)
     if (-not $ok) { [System.Windows.Forms.MessageBox]::Show("Capture is running. Shift+P did not reach ncspot.") }
 })
 $pageLyrics.Controls.Add($go)
-Add-Button $pageLyrics "Whisper again" 210 220 174 {
-    if (-not $name.Text) { [System.Windows.Forms.MessageBox]::Show("Track is required"); return }
+
+Add-Button $pageLyrics "Transcribe Audio File" 208 194 180 {
+    $audio = $script:lyrAudioPath.Text.Trim()
+    if (-not $audio -or -not (Test-Path -LiteralPath $audio)) {
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = "Select Audio File to Transcribe"
+        $dlg.Filter = "Audio files (*.wav;*.mp3;*.flac;*.m4a;*.ogg)|*.wav;*.mp3;*.flac;*.m4a;*.ogg|All files (*.*)|*.*"
+        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $audio = $dlg.FileName
+        $script:lyrAudioPath.Text = $audio
+        if ([string]::IsNullOrWhiteSpace($script:lyrTrack.Text)) {
+            $script:lyrTrack.Text = [System.IO.Path]::GetFileNameWithoutExtension($audio)
+        }
+    }
+    if (-not $script:lyrTrack.Text) { [System.Windows.Forms.MessageBox]::Show("Track name is required"); return }
+    $force = Confirm-LyricsOverwrite
+    if ($null -eq $force) { return }
+    $log = Join-Path $env:TEMP "desk-lyrics-file.log"
+    $err = Join-Path $env:TEMP "desk-lyrics-file.err.log"
+    Remove-Item $log, $err -ErrorAction SilentlyContinue
+    $args = @(Get-LyricsCommonArgs) + @("-Path", $audio) + $force
+    if ($script:lyrSong.Text) { $args += @("-Song", $script:lyrSong.Text) }
+    Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
+    [System.Windows.Forms.MessageBox]::Show("Transcription started (htdemucs + 2-pass Whisper + LRC/eLRC/TTML/SRT).`nLog: $log", "Transcribe Audio File")
+} $true 32
+
+Add-Button $pageLyrics "Whisper Again" 396 194 180 {
+    if (-not $script:lyrTrack.Text) { [System.Windows.Forms.MessageBox]::Show("Track is required"); return }
     $log = Join-Path $env:TEMP "desk-lyrics-recheck.log"
     $err = Join-Path $env:TEMP "desk-lyrics-recheck.err.log"
     Remove-Item $log, $err -ErrorAction SilentlyContinue
-    $args = @(
-        "-NoProfile", "-File", $Lyrics,
-        "-Name", $name.Text,
-        "-Recheck"
-    )
-    if ($artist.Text) { $args += @("-Artist", $artist.Text) }
-    if ($album.Text) { $args += @("-Album", $album.Text) }
-    Start-Process -FilePath $Pwsh -ArgumentList $args -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
-    [System.Windows.Forms.MessageBox]::Show("Whisper again started for this track. Draft lines get a new pass. If every line is locked, DRAFT only gets notes like: line 4 should be at 0:32 not 0:38. Locked words stay. Log: $log")
-} $false
-Add-Button $pageLyrics "Lock in" 20 262 180 {
-    if (-not $name.Text) { [System.Windows.Forms.MessageBox]::Show("Track is required"); return }
+    $args = @(Get-LyricsCommonArgs) + @("-Recheck")
+    Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Normal | Out-Null
+    [System.Windows.Forms.MessageBox]::Show("Whisper again started for $($script:lyrTrack.Text). Draft lines get a fresh pass; locked words stay. Log: $log", "Whisper Again")
+} $false 32
+
+Add-Button $pageLyrics "Lock In Drafts" 20 232 133 {
+    if (-not $script:lyrTrack.Text) { [System.Windows.Forms.MessageBox]::Show("Track is required"); return }
     $ask = [System.Windows.Forms.MessageBox]::Show(
-        "Lock every draft line for $($name.Text)? A later Whisper pass will not change those words.",
+        "Lock every draft line for $($script:lyrTrack.Text)? A later Whisper pass will not change those words.",
         "Lock in",
         [System.Windows.Forms.MessageBoxButtons]::YesNo)
     if ($ask -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     Start-DeskAction ([pscustomobject]@{
-        Kind = "lyrics_lock"; Name = [string]$name.Text; Artist = [string]$artist.Text; Album = [string]$album.Text; Title = "Lock in"
+        Kind = "lyrics_lock"; Name = (Get-LyricsTrackCliName); Artist = [string]$script:lyrArtist.Text; Album = [string]$script:lyrAlbum.Text; Title = "Lock in"
     })
-} $true
+} $false 30
+
+Add-Button $pageLyrics "Forced Align" 161 232 133 {
+    if (-not $script:lyrTrack.Text) { [System.Windows.Forms.MessageBox]::Show("Select or enter a Track first"); return }
+    $st = Get-LyricsStatePath
+    if (-not $st -or -not (Test-Path -LiteralPath $st)) {
+        [System.Windows.Forms.MessageBox]::Show("Transcribe or record this track first so vocal timestamps exist.", "Forced Align")
+        return
+    }
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = "Select Artist Lyrics (.txt) for Forced Alignment"
+    $dlg.Filter = "Text files (*.txt;*.md)|*.txt;*.md|All files (*.*)|*.*"
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $log = Join-Path $env:TEMP "desk-lyrics-align.log"
+    $err = Join-Path $env:TEMP "desk-lyrics-align.err.log"
+    Remove-Item $log, $err -ErrorAction SilentlyContinue
+    $args = @(Get-LyricsCommonArgs) + @("-AlignLyrics", $dlg.FileName)
+    $proc = Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
+    $out = if ($proc.ExitCode -eq 0 -and (Test-Path $log)) { Get-Content -LiteralPath $log -Raw } elseif (Test-Path $err) { Get-Content -LiteralPath $err -Raw } else { "Done." }
+    Refresh-LyricsLibrary
+    [System.Windows.Forms.MessageBox]::Show($out.Trim(), "Forced Align")
+} $false 30
+
+Add-Button $pageLyrics "Export Diffs" 302 232 133 {
+    if (-not $script:lyrTrack.Text) { [System.Windows.Forms.MessageBox]::Show("Select or enter a Track first"); return }
+    $st = Get-LyricsStatePath
+    if (-not $st -or -not (Test-Path -LiteralPath $st)) {
+        [System.Windows.Forms.MessageBox]::Show("No state.json found for this track yet.", "Export Diffs")
+        return
+    }
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    $dlg.Title = "Export Opt-In Correction Diffs (JSONL)"
+    $dlg.Filter = "JSONL dataset (*.jsonl)|*.jsonl"
+    $dlg.FileName = ("{0}-diffs.jsonl" -f (ConvertTo-LyricSlug $script:lyrTrack.Text))
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $log = Join-Path $env:TEMP "desk-lyrics-diffs.log"
+    $err = Join-Path $env:TEMP "desk-lyrics-diffs.err.log"
+    Remove-Item $log, $err -ErrorAction SilentlyContinue
+    $args = @(Get-LyricsCommonArgs) + @("-ExportDiffs", $dlg.FileName, "-ConsentId", "desk-menu-opt-in")
+    $proc = Start-Process -FilePath $Pwsh -ArgumentList (Format-DeskProcessArgs $args) -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -Wait -PassThru
+    $out = if ($proc.ExitCode -eq 0 -and (Test-Path $log)) { Get-Content -LiteralPath $log -Raw } elseif (Test-Path $err) { Get-Content -LiteralPath $err -Raw } else { "Export finished." }
+    [System.Windows.Forms.MessageBox]::Show($out.Trim(), "Opt-In Diff Export")
+} $false 30
+
+Add-Button $pageLyrics "Open Folder" 443 232 133 {
+    $st = Get-LyricsStatePath
+    $dir = if ($st -and (Test-Path -LiteralPath (Split-Path -Parent $st))) { Split-Path -Parent $st } else { $script:LyricsRoot }
+    if (Test-Path -LiteralPath $dir) { Start-Process explorer.exe $dir | Out-Null }
+    else { [System.Windows.Forms.MessageBox]::Show("Directory does not exist yet: $dir", "Lyrics") }
+} $false 30
+
+$lyrListLbl = New-Object System.Windows.Forms.Label
+$lyrListLbl.Text = "SAVED TRACKS"
+$lyrListLbl.ForeColor = $mute
+$lyrListLbl.Font = New-Object System.Drawing.Font("Segoe UI", 8.2, [System.Drawing.FontStyle]::Bold)
+$lyrListLbl.Location = New-Object System.Drawing.Point(20, 274)
+$lyrListLbl.AutoSize = $true
+$pageLyrics.Controls.Add($lyrListLbl)
+
+$script:lyrList = New-Object System.Windows.Forms.ListBox
+$script:lyrList.Location = New-Object System.Drawing.Point(20, 294)
+$script:lyrList.Size = New-Object System.Drawing.Size(204, 336)
+$script:lyrList.Anchor = "Top, Bottom, Left"
+$script:lyrList.BackColor = $fieldBg
+$script:lyrList.ForeColor = $ink
+$script:lyrList.BorderStyle = "FixedSingle"
+$script:lyrList.Font = New-Object System.Drawing.Font("Segoe UI", 9.2)
+$pageLyrics.Controls.Add($script:lyrList)
+
+$lyrPrevLbl = New-Object System.Windows.Forms.Label
+$lyrPrevLbl.Text = "PREVIEW"
+$lyrPrevLbl.ForeColor = $mute
+$lyrPrevLbl.Font = New-Object System.Drawing.Font("Segoe UI", 8.2, [System.Drawing.FontStyle]::Bold)
+$lyrPrevLbl.Location = New-Object System.Drawing.Point(234, 274)
+$lyrPrevLbl.AutoSize = $true
+$pageLyrics.Controls.Add($lyrPrevLbl)
+
+$script:LyricsFmtButtons = @{}
+$fmtX = 312
+foreach ($fmtSpec in @(
+    @{ k = "elrc"; lbl = "eLRC"; w = 50 },
+    @{ k = "lrc";  lbl = "LRC";  w = 46 },
+    @{ k = "ttml"; lbl = "TTML"; w = 54 },
+    @{ k = "srt";  lbl = "SRT";  w = 46 },
+    @{ k = "md";   lbl = "MD";   w = 44 }
+)) {
+    $k = $fmtSpec.k
+    $fb = New-Object System.Windows.Forms.Button
+    $fb.Text = $fmtSpec.lbl
+    $fb.Location = New-Object System.Drawing.Point($fmtX, 269)
+    $fb.Size = New-Object System.Drawing.Size($fmtSpec.w, 22)
+    $fb.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+    Paint-Button $fb ($k -eq $script:LyricsPreviewFmt)
+    $fb.Add_Click({
+        $script:LyricsPreviewFmt = $k
+        foreach ($ek in $script:LyricsFmtButtons.Keys) {
+            Paint-Button $script:LyricsFmtButtons[$ek] ($ek -eq $script:LyricsPreviewFmt)
+        }
+        Show-LyricsPreview
+    }.GetNewClosure())
+    $pageLyrics.Controls.Add($fb)
+    $script:LyricsFmtButtons[$k] = $fb
+    $fmtX += $fmtSpec.w + 4
+}
+
+$script:lyrPreview = New-Object System.Windows.Forms.TextBox
+$script:lyrPreview.Multiline = $true
+$script:lyrPreview.ReadOnly = $true
+$script:lyrPreview.ScrollBars = "Vertical"
+$script:lyrPreview.WordWrap = $true
+$script:lyrPreview.Location = New-Object System.Drawing.Point(234, 294)
+$script:lyrPreview.Size = New-Object System.Drawing.Size(342, 336)
+$script:lyrPreview.Anchor = "Top, Bottom, Left, Right"
+$script:lyrPreview.Font = New-Object System.Drawing.Font("Consolas", 9)
+Style-Box $script:lyrPreview
+$pageLyrics.Controls.Add($script:lyrPreview)
+
+function Show-LyricsPreview {
+    $st = Get-LyricsStatePath
+    if (-not $st -or -not (Test-Path -LiteralPath $st)) {
+        $script:lyrPreview.Text = "Select a track on the left, drop an audio file above, or click Record & Play.`r`n`r`nOutputs generated automatically:`r`n- lyrics.elrc (word-level karaoke)`r`n- lyrics.lrc  (Spotify / Musixmatch synced)`r`n- lyrics.ttml (Apple / W3C XML)`r`n- lyrics.srt  (YouTube subtitles)`r`n- lyrics.md / lyrics.txt`r`n`r`nClick 'Open Studio :8765' for the browser karaoke editor & waveform scrubber."
+        return
+    }
+    $dir = Split-Path -Parent $st
+    $target = Join-Path $dir ("lyrics." + $script:LyricsPreviewFmt)
+    if (Test-Path -LiteralPath $target) {
+        $raw = Get-Content -LiteralPath $target -Raw -Encoding UTF8
+        $script:lyrPreview.Text = if ($null -ne $raw) { $raw.Replace("`r`n", "`n").Replace("`n", "`r`n") } else { "" }
+    } else {
+        $fallback = Join-Path $dir "lyrics.md"
+        if (Test-Path -LiteralPath $fallback) {
+            $raw = Get-Content -LiteralPath $fallback -Raw -Encoding UTF8
+            $norm = if ($null -ne $raw) { $raw.Replace("`r`n", "`n").Replace("`n", "`r`n") } else { "" }
+            $script:lyrPreview.Text = "[lyrics.$($script:LyricsPreviewFmt) not generated yet - click Lock In or Open Studio to rebuild]`r`n`r`n" + $norm
+        } else {
+            $script:lyrPreview.Text = "state.json present, no exported lyrics file yet."
+        }
+    }
+}
+
+function Select-LyricsTrackByIndex([int]$idx) {
+    if ($idx -lt 0 -or $idx -ge $script:LyricsTracks.Count) { return }
+    $t = $script:LyricsTracks[$idx]
+    $script:lyrArtist.Text = $t.Artist
+    $script:lyrAlbum.Text = $t.Album
+    $script:lyrTrack.Text = $t.Name
+    if ($t.Song) { $script:lyrSong.Text = $t.Song }
+    if ($t.Preroll) { $script:lyrPre.Text = $t.Preroll }
+    if ($t.Lang) { $script:lyrLang.Text = $t.Lang }
+    $script:lyrBadge.Text = ("{0}/{1} locked" -f $t.Locked, $t.Total)
+    Show-LyricsPreview
+}
+
+function Refresh-LyricsLibrary {
+    $prevStatePath = $null
+    if ($script:lyrList.SelectedIndex -ge 0 -and $script:lyrList.SelectedIndex -lt $script:LyricsTracks.Count) {
+        $prevStatePath = $script:LyricsTracks[$script:lyrList.SelectedIndex].StatePath
+    }
+    $script:LyricsTracks = @()
+    $script:lyrList.Items.Clear()
+    if (Test-Path -LiteralPath $script:LyricsRoot) {
+        foreach ($stFile in @(Get-ChildItem -LiteralPath $script:LyricsRoot -Recurse -Filter "state.json" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+            try {
+                $d = Get-Content -LiteralPath $stFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                $segs = @($d.segments)
+                $locked = @($segs | Where-Object { $_.locked }).Count
+                $tName = if ($d.PSObject.Properties["name"] -and $d.name) { [string]$d.name } else { $stFile.Directory.Name }
+                $tArt = if ($d.PSObject.Properties["artist"] -and $d.artist) { [string]$d.artist } else { "" }
+                $tAlb = if ($d.PSObject.Properties["album"] -and $d.album) { [string]$d.album } else { "" }
+                $tSong = if ($d.PSObject.Properties["song_seconds"] -and $d.song_seconds) {
+                    $sec = [int][math]::Round([double]$d.song_seconds)
+                    ("{0}:{1:D2}" -f [math]::Floor($sec / 60), ($sec % 60))
+                } else { "" }
+                $tPre = if ($d.PSObject.Properties["preroll_seconds"] -and $null -ne $d.preroll_seconds) { [string]$d.preroll_seconds } else { "1" }
+                $tLang = if ($d.PSObject.Properties["language"] -and $d.language) { [string]$d.language } else { "en" }
+                $item = [pscustomobject]@{
+                    Name = $tName; DirName = $stFile.Directory.Name; Artist = $tArt; Album = $tAlb; Song = $tSong; Preroll = $tPre; Lang = $tLang
+                    Locked = $locked; Total = $segs.Count; StatePath = $stFile.FullName
+                }
+                $script:LyricsTracks += $item
+                $label = if ($tArt) { "$tName ($tArt) [$locked/$($segs.Count)]" } else { "$tName [$locked/$($segs.Count)]" }
+                [void]$script:lyrList.Items.Add($label)
+            } catch { continue }
+        }
+    }
+    $script:lyrBadge.Text = ("{0} track(s)" -f $script:LyricsTracks.Count)
+    $restoreIdx = -1
+    if ($prevStatePath) {
+        for ($i = 0; $i -lt $script:LyricsTracks.Count; $i++) {
+            if ($script:LyricsTracks[$i].StatePath -eq $prevStatePath) { $restoreIdx = $i; break }
+        }
+    }
+    if ($restoreIdx -ge 0) {
+        $script:lyrList.SelectedIndex = $restoreIdx
+    } elseif ($script:LyricsTracks.Count -gt 0 -and [string]::IsNullOrWhiteSpace($script:lyrTrack.Text)) {
+        $script:lyrList.SelectedIndex = 0
+    } else {
+        Show-LyricsPreview
+    }
+}
+
+$script:lyrList.Add_SelectedIndexChanged({
+    Select-LyricsTrackByIndex $script:lyrList.SelectedIndex
+})
+if (-not $CaptureView) { Show-LyricsPreview }
 
 Add-Head $pageClips "Clips" 16
 $clipHint = New-Object System.Windows.Forms.Label
