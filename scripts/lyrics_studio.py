@@ -1300,11 +1300,12 @@ STUDIO_HTML = """<!DOCTYPE html>
   .karaoke .kw{color:var(--muted);transition:color .08s}
   .karaoke .kw.on{color:#FFFFFF;text-shadow:0 0 12px rgba(96,165,250,.8);border-bottom:2px solid var(--crimson-hi)}
   .seg-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:4px}
-  .seg{display:grid;grid-template-columns:150px 1fr 180px;gap:8px;align-items:center;background:var(--panel);border:1px solid #1F355C;border-radius:6px;padding:8px 10px}
+  .seg{display:grid;grid-template-columns:256px 1fr 180px;gap:8px;align-items:center;background:var(--panel);border:1px solid #1F355C;border-radius:6px;padding:8px 10px}
   .seg.now{border-color:var(--blue);background:#132340}
   .seg.locked{border-left:3px solid var(--ok)}
   .times{display:flex;gap:4px;align-items:center;font-family:Consolas,monospace;font-size:12px}
-  .times input{width:62px;background:#060D19;color:var(--ink);border:1px solid #2B497D;border-radius:4px;padding:3px 5px;font-family:Consolas,monospace;font-size:12px}
+  .times input{width:76px;background:#060D19;color:var(--ink);border:1px solid #2B497D;border-radius:4px;padding:3px 5px;font-family:Consolas,monospace;font-size:12px}
+  .times button.nudge{padding:3px 6px;font-size:11px;font-family:Consolas,monospace;min-width:34px}
   .seg input.txt{width:100%;background:#060D19;color:var(--ink);border:1px solid #2B497D;border-radius:4px;padding:6px 8px;font-size:13px}
   .seg .ops{display:flex;gap:4px;justify-content:flex-end}
   .drawer{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px;display:none;flex-direction:column;gap:8px}
@@ -2425,9 +2426,11 @@ function renderSegments(){
     row.dataset.idx = idx;
     row.innerHTML = `
       <div class="times">
+        <button class="nudge" type="button" data-nudge="-0.2" title="Shift line -0.2s">-0.2</button>
         <input type="number" step="0.05" value="${Number(s.t0).toFixed(2)}" data-f="t0">
         <span>&ndash;</span>
         <input type="number" step="0.05" value="${Number(s.t1).toFixed(2)}" data-f="t1">
+        <button class="nudge" type="button" data-nudge="0.2" title="Shift line +0.2s">+0.2</button>
       </div>
       <input class="txt" type="text" value="${esc(s.text)}">
       <div class="ops">
@@ -2435,22 +2438,68 @@ function renderSegments(){
         <button data-op="lock">${s.locked ? "Locked" : "Draft"}</button>
         <button data-op="del">&times;</button>
       </div>`;
-    row.querySelector('[data-f="t0"]').onchange = e => { pushUndoSnapshot(); s.t0 = parseFloat(e.target.value)||0; remapWordsToSpan(s); renderStageLyrics(); updateSyncFrame(); scheduleAutoSave(); };
-    row.querySelector('[data-f="t1"]').onchange = e => { pushUndoSnapshot(); s.t1 = parseFloat(e.target.value)||0; remapWordsToSpan(s); renderStageLyrics(); updateSyncFrame(); scheduleAutoSave(); };
-    row.querySelector('.txt').onchange = e => {
+    const t0Inp = row.querySelector('[data-f="t0"]');
+    const t1Inp = row.querySelector('[data-f="t1"]');
+    const getSeg = () => (currentState && currentState.segments && currentState.segments[idx]) || null;
+    const applyShift = (delta) => {
+      const seg = getSeg();
+      if(!seg) return;
       pushUndoSnapshot();
-      if(s.asr_text === undefined) s.asr_text = s.text;
-      if(s.text !== e.target.value) delete s.words;
-      s.text = e.target.value;
-      s.edited = true;
-      s.locked = true;
+      const span = Math.max(0.1, Number(seg.t1) - Number(seg.t0));
+      seg.t0 = Number(Math.max(0, Number(seg.t0) + delta).toFixed(2));
+      seg.t1 = Number((seg.t0 + span).toFixed(2));
+      t0Inp.value = seg.t0.toFixed(2);
+      t1Inp.value = seg.t1.toFixed(2);
+      remapWordsToSpan(seg);
+      renderStageLyrics();
+      updateSyncFrame();
+      scheduleAutoSave();
+    };
+    row.querySelectorAll('button.nudge').forEach(btn => {
+      btn.onclick = () => applyShift(parseFloat(btn.dataset.nudge) || 0);
+    });
+    t0Inp.onchange = e => {
+      const seg = getSeg();
+      if(!seg) return;
+      pushUndoSnapshot();
+      const prevDur = Math.max(0.5, Number(seg.t1) - Number(seg.t0));
+      seg.t0 = Math.max(0, parseFloat(e.target.value) || 0);
+      if(Number(seg.t1) <= seg.t0 + 0.05){
+        seg.t1 = Number((seg.t0 + prevDur).toFixed(2));
+        t1Inp.value = seg.t1.toFixed(2);
+      }
+      remapWordsToSpan(seg);
+      renderStageLyrics();
+      updateSyncFrame();
+      scheduleAutoSave();
+    };
+    t1Inp.onchange = e => {
+      const seg = getSeg();
+      if(!seg) return;
+      pushUndoSnapshot();
+      seg.t1 = Math.max(Number(seg.t0) + 0.05, parseFloat(e.target.value) || (Number(seg.t0) + 0.5));
+      t1Inp.value = seg.t1.toFixed(2);
+      remapWordsToSpan(seg);
+      renderStageLyrics();
+      updateSyncFrame();
+      scheduleAutoSave();
+    };
+    row.querySelector('.txt').onchange = e => {
+      const seg = getSeg();
+      if(!seg) return;
+      pushUndoSnapshot();
+      if(seg.asr_text === undefined) seg.asr_text = seg.text;
+      if(seg.text !== e.target.value) delete seg.words;
+      seg.text = e.target.value;
+      seg.edited = true;
+      seg.locked = true;
       renderSegments();
       renderStageLyrics();
       scheduleAutoSave();
     };
-    row.querySelector('[data-op="play"]').onclick = () => { seekAndPlay(Number(s.t0)); };
-    row.querySelector('[data-op="lock"]').onclick = () => { pushUndoSnapshot(); s.locked = !s.locked; renderSegments(); scheduleAutoSave(); };
-    row.querySelector('[data-op="del"]').onclick = () => { pushUndoSnapshot(); currentState.segments.splice(idx, 1); renderSegments(); renderStageLyrics(); scheduleAutoSave(); };
+    row.querySelector('[data-op="play"]').onclick = () => { const seg = getSeg(); if(seg) seekAndPlay(Number(seg.t0)); };
+    row.querySelector('[data-op="lock"]').onclick = () => { const seg = getSeg(); if(!seg) return; pushUndoSnapshot(); seg.locked = !seg.locked; renderSegments(); scheduleAutoSave(); };
+    row.querySelector('[data-op="del"]').onclick = () => { if(!getSeg()) return; pushUndoSnapshot(); currentState.segments.splice(idx, 1); renderSegments(); renderStageLyrics(); scheduleAutoSave(); };
     segListEl.appendChild(row);
   });
 }
@@ -3076,7 +3125,7 @@ def make_handler(
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
-            if path == "/" or path == "/index.html" or path == "/stage":
+            if path in ("/", "/index.html", "/stage", "/lyrics"):
                 self._send_text(HTTPStatus.OK, STUDIO_HTML, "text/html; charset=utf-8")
                 return
             if path == "/api/health":
