@@ -438,7 +438,7 @@ class LyricsStudioServerTests(unittest.TestCase):
         self.assertIn(c_trav, (400, 404))
 
     def test_stage_mode_html_served_on_root_and_stage(self):
-        for route in ("/", "/stage"):
+        for route in ("/", "/stage", "/lyrics"):
             code, body, hdrs = self._req(route)
             self.assertEqual(code, 200, route)
             self.assertIn("text/html", hdrs.get("Content-Type", ""))
