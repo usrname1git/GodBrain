@@ -1216,6 +1216,61 @@ function Invoke-DeskAsk($Request) {
     throw "Kernel returned no chat response."
 }
 
+function Invoke-LibrespotCore([string]$Action) {
+    $exe = "C:\Tools\librespot\bin\librespot.exe"
+    $cacheDir = "C:\nvme\librespot-cache"
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='librespot.exe'" -ErrorAction SilentlyContinue)
+    if ($Action -eq "stop") {
+        if ($existing.Count -eq 0) {
+            return [pscustomobject]@{ Succeeded = $true; Message = "librespot is already down."; Title = "librespot" }
+        }
+        $failed = @()
+        foreach ($p in $existing) {
+            $targetPid = [int]$p.ProcessId
+            try { Stop-Process -Id $targetPid -Force -ErrorAction Stop }
+            catch { $failed += "PID $targetPid ($($_.Exception.Message))" }
+        }
+        if ($failed.Count -gt 0) {
+            throw ("Failed to stop librespot: " + ($failed -join "; ") + ". If started from an elevated shell, run 'spotify -Stop' from an elevated terminal first.")
+        }
+        Start-Sleep -Milliseconds 250
+        return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = "librespot" }
+    }
+    if (-not (Test-Path -LiteralPath $exe)) {
+        throw "librespot.exe not found at $exe"
+    }
+    if ($existing.Count -gt 0) {
+        return [pscustomobject]@{ Succeeded = $true; Message = "librespot is already running (PID $($existing[0].ProcessId))."; Title = "librespot" }
+    }
+    [void][IO.Directory]::CreateDirectory($cacheDir)
+    $lsArgs = @(
+        "--name", "GodBrain",
+        "--device-type", "computer",
+        "--bitrate", "320",
+        "--backend", "rodio",
+        "--cache", $cacheDir,
+        "--cache-size-limit", "2G",
+        "--zeroconf-backend", "libmdns",
+        "--zeroconf-port", "57621",
+        "--autoplay", "off",
+        "--enable-volume-normalisation",
+        "--initial-volume", "100"
+    )
+    $eventCmd = Join-Path (Split-Path -Parent $exe) "librespot-event.cmd"
+    if (Test-Path -LiteralPath $eventCmd) {
+        $lsArgs += @("--onevent", $eventCmd)
+    }
+    $log = Join-Path $cacheDir "librespot.log"
+    $err = Join-Path $cacheDir "librespot.err.log"
+    $p = Start-Process -FilePath $exe -ArgumentList $lsArgs -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+    Start-Sleep -Milliseconds 400
+    if ($p.HasExited -and $p.ExitCode -ne 0) {
+        $detail = if (Test-Path -LiteralPath $err) { (Get-Content -LiteralPath $err -Tail 5 | Out-String).Trim() } else { "exit $($p.ExitCode)" }
+        throw "librespot exited early: $detail"
+    }
+    return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = "librespot" }
+}
+
 function Invoke-DeskActionRequest($Request) {
     $kind = [string]$Request.Kind
     $title = if ($Request.Title) { [string]$Request.Title } else { "Command Center" }
@@ -1250,6 +1305,9 @@ function Invoke-DeskActionRequest($Request) {
         }
         "lyrics_lock" {
             return Invoke-LyricsLockCore ([string]$Request.Name) ([string]$Request.Artist) ([string]$Request.Album)
+        }
+        "librespot" {
+            return Invoke-LibrespotCore ([string]$Request.Action)
         }
         default { throw "Unsupported desk action: $kind" }
     }
@@ -1612,39 +1670,11 @@ function Start-SelectedModel {
 }
 
 function Start-LibrespotDesk {
-    $scriptPath = Join-Path $Repo "scripts\Start-Librespot.ps1"
-    if (-not (Test-Path -LiteralPath $scriptPath)) {
-        [System.Windows.Forms.MessageBox]::Show("Missing $scriptPath", "librespot")
-        return
-    }
-    if ((Get-LibrespotLine) -like "up*") {
-        [System.Windows.Forms.MessageBox]::Show("librespot is already running.", "librespot")
-        return
-    }
-    $rowLibrespot.Text = "Starting..."
-    $p = Start-Process -FilePath $Pwsh -ArgumentList @("-NoProfile", "-File", $scriptPath, "-Background") -WindowStyle Hidden -Wait -PassThru
-    if ($p.ExitCode -ne 0) {
-        [System.Windows.Forms.MessageBox]::Show("Start-Librespot.ps1 exited $($p.ExitCode).", "librespot")
-    }
-    Update-Status
+    Start-DeskAction ([pscustomobject]@{ Kind = "librespot"; Action = "start"; Title = "librespot" }) $rowLibrespot "Starting..."
 }
 
 function Stop-LibrespotDesk {
-    $scriptPath = Join-Path $Repo "scripts\Start-Librespot.ps1"
-    if (-not (Test-Path -LiteralPath $scriptPath)) {
-        [System.Windows.Forms.MessageBox]::Show("Missing $scriptPath", "librespot")
-        return
-    }
-    if ((Get-LibrespotLine) -notlike "up*") {
-        [System.Windows.Forms.MessageBox]::Show("librespot is already down.", "librespot")
-        return
-    }
-    $rowLibrespot.Text = "Stopping..."
-    $p = Start-Process -FilePath $Pwsh -ArgumentList @("-NoProfile", "-File", $scriptPath, "-Stop") -WindowStyle Hidden -Wait -PassThru
-    if ($p.ExitCode -ne 0) {
-        [System.Windows.Forms.MessageBox]::Show("Start-Librespot.ps1 -Stop exited $($p.ExitCode).", "librespot")
-    }
-    Update-Status
+    Start-DeskAction ([pscustomobject]@{ Kind = "librespot"; Action = "stop"; Title = "librespot" }) $rowLibrespot "Stopping..."
 }
 
 function Start-VoiceDoor {
@@ -4369,46 +4399,48 @@ function Set-MonitorEnabled {
     Paint-Button $script:monitorCycle $script:monitorCycle.Enabled
     if (Get-Command Set-SamsungMonitorEnabled -ErrorAction SilentlyContinue) { Set-SamsungMonitorEnabled }
 }
-function Show-MonitorNotice([string]$Text, [bool]$Failed = $false) {
+function Show-MonitorNotice([string]$Text, [bool]$Failed = $false, [string]$Title = "Dell S2522HG") {
     $script:monitorMessage.Text = $Text
-    if ($script:ni -and ($Failed -or -not $pageMonitor.Visible)) {
+    $script:lastMonitorNoticeTitle = $Title
+    if ($script:ni -and -not $CaptureView -and -not $script:DeskUiSmoke -and ($Failed -or -not $pageMonitor.Visible)) {
         $icon = if ($Failed) { [Windows.Forms.ToolTipIcon]::Warning } else { [Windows.Forms.ToolTipIcon]::Info }
-        $script:ni.ShowBalloonTip(3000, "Dark Stabilizer", $Text, $icon)
+        $script:ni.ShowBalloonTip(3000, $Title, $Text, $icon)
     }
 }
 function Register-MonitorHotkey {
     if ($script:monitorHotkey.Register()) {
         $script:monitorHotkeyHint.Text = "F9 ready, including while Command Center is hidden. Each press advances one step; current level is unavailable."
         if ($script:monitorMessage.Text -like "F9 unavailable*") {
-            Show-MonitorNotice "F9 registered. Each press sends one cycle command; current level is unavailable."
+            Show-MonitorNotice "F9 registered. Each press sends one cycle command; current level is unavailable." $false "Dark Stabilizer"
         }
     } else {
         $script:monitorHotkeyHint.Text = "F9 unavailable (Windows error $($script:monitorHotkey.RegistrationError)). Exit DDM/other F9 owner, then Claim F9."
-        Show-MonitorNotice $script:monitorHotkeyHint.Text $true
+        Show-MonitorNotice $script:monitorHotkeyHint.Text $true "Dark Stabilizer"
     }
     $script:monitorClaimHotkey.Enabled = -not $script:monitorHotkey.Registered
 }
 function Start-MonitorOperation([string]$Control, [string]$Value) {
+    $noticeTitle = if ($Control -eq "dark_stabilizer_cycle") { "Dark Stabilizer" } else { "Dell S2522HG" }
     if ($script:displayJob) {
-        Show-MonitorNotice "Display layout operation is busy; no monitor command sent or queued." $true
+        Show-MonitorNotice "Display layout operation is busy; no monitor command sent or queued." $true $noticeTitle
         return
     }
     if ($Control -eq "contrast") {
         try { Assert-DeskMonitorContrast $Value }
         catch {
-            Show-MonitorNotice "$($_.Exception.Message) No command sent." $true
+            Show-MonitorNotice "$($_.Exception.Message) No command sent." $true "Dell S2522HG"
             return
         }
     }
     if ($script:monitorJob) {
         if ($Control -eq "dark_stabilizer_cycle") {
-            Show-MonitorNotice "Monitor busy. This cycle press was not sent or queued; wait for the current operation." $true
+            Show-MonitorNotice "Monitor busy. This cycle press was not sent or queued; wait for the current operation." $true "Dark Stabilizer"
         }
         return
     }
     if ($Control -eq "dark_stabilizer_cycle" -and $script:monitorSnapshot -and
             -not $script:monitorSnapshot.dark_stabilizer_cycle.supported) {
-        Show-MonitorNotice "Dark Stabilizer cycling is not advertised by this monitor; no command sent." $true
+        Show-MonitorNotice "Dark Stabilizer cycling is not advertised by this monitor; no command sent." $true "Dark Stabilizer"
         return
     }
     $script:monitorMessage.Text = if ($Control -eq "read") {
@@ -4426,7 +4458,7 @@ function Start-MonitorOperation([string]$Control, [string]$Value) {
         [void]$script:monitorWorker.AddCommand($PSCommandPath).AddParameter("MonitorRequest", $request)
         $script:monitorJob = $script:monitorWorker.BeginInvoke()
     } catch {
-        Show-MonitorNotice "Monitor operation could not start: $($_.Exception.Message)" $true
+        Show-MonitorNotice "Monitor operation could not start: $($_.Exception.Message)" $true $noticeTitle
         $script:monitorOperation = $null
     }
     Set-MonitorEnabled
@@ -4552,7 +4584,8 @@ function Update-Monitor {
         }
         Apply-DellMonitorSnapshot $result[0]
         if ($script:monitorSnapshot.action) {
-            Show-MonitorNotice $script:monitorMessage.Text
+            $actionTitle = if ($script:monitorSnapshot.action.control -eq "dark_stabilizer_cycle") { "Dark Stabilizer" } else { "Dell S2522HG" }
+            Show-MonitorNotice $script:monitorMessage.Text $false $actionTitle
         }
     } catch {
         if ($target -eq "samsung") {
@@ -4561,7 +4594,8 @@ function Update-Monitor {
         } else {
             $script:monitorSnapshot = $null
             $script:monitorControls.preset.SelectedIndex = -1
-            Show-MonitorNotice "Monitor error: $($_.Exception.Message)" ($script:monitorOperation -eq "dark_stabilizer_cycle")
+            $isDarkCycle = ($script:monitorOperation -eq "dark_stabilizer_cycle")
+            Show-MonitorNotice "Monitor error: $($_.Exception.Message)" $isDarkCycle $(if ($isDarkCycle) { "Dark Stabilizer" } else { "Dell S2522HG" })
         }
     } finally {
         $script:monitorJob = $null
@@ -5151,7 +5185,7 @@ function Show-DeskFromTray {
 $script:ni = New-Object System.Windows.Forms.NotifyIcon
 $script:ni.Icon = $deskIcon
 $script:ni.Text = "GodBrain Command Center"
-$script:ni.Visible = $true
+$script:ni.Visible = -not [bool]$script:DeskUiSmoke
 $script:ni.Add_MouseUp({
     param($sender, $e)
     if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -or

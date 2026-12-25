@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import io
 import json
 import math
 import os
@@ -27,6 +28,7 @@ import threading
 import time
 import urllib.parse
 import wave
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,7 +88,7 @@ def check_gpu_slot_free(repo_root: Path | None = None) -> tuple[bool, str]:
 
 
 def _norm_key(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+    return re.sub(r"[\W_]+", "", (s or "").casefold(), flags=re.UNICODE)
 
 
 def find_existing_track_dir(root: Path, artist: str, album: str, name: str) -> Path | None:
@@ -1067,14 +1069,31 @@ STUDIO_HTML = """<!DOCTYPE html>
     display:flex;align-items:center;justify-content:space-between;
     color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em;margin-bottom:10px;
   }
-  .album-group{margin-bottom:14px}
-  .album-title{
-    font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
-    color:var(--blue);padding:4px 2px 6px;display:flex;align-items:center;justify-content:space-between;gap:6px;
+  .aside-filters{display:flex;flex-direction:column;gap:6px;margin-bottom:10px;flex-shrink:0}
+  .aside-filters select,.aside-filters input{
+    width:100%;background:#060D19;color:var(--ink);border:1px solid #233D6B;
+    border-radius:6px;padding:5px 8px;font-size:12px;font-family:inherit;outline:none;
   }
-  .album-acts{display:inline-flex;gap:4px;flex-shrink:0}
+  .aside-filters select:focus,.aside-filters input:focus{border-color:var(--blue)}
+  .album-group{margin-bottom:10px}
+  .album-title{
+    font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+    color:var(--blue);padding:6px 6px;border-radius:7px;background:rgba(16,32,60,.55);
+    border:1px solid rgba(35,61,107,.55);margin-bottom:6px;cursor:pointer;
+    display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none;
+  }
+  .album-title:hover{border-color:rgba(96,165,250,.75);background:rgba(19,38,72,.8)}
+  .album-title-left{display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden}
+  .album-title-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .album-done-dot{
+    display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;
+    padding:1px 5px;border-radius:4px;font-size:9px;font-weight:800;
+    background:rgba(46,204,113,.2);color:#6EE7B7;border:1px solid rgba(46,204,113,.45);
+  }
+  .album-group.collapsed .album-tracks{display:none}
+  .album-acts{display:inline-flex;gap:3px;flex-shrink:0}
   .album-acts button{
-    padding:2px 7px;font-size:10px;border-radius:5px;font-weight:700;
+    padding:2px 6px;font-size:10px;border-radius:5px;font-weight:700;
     background:#10203C;border:1px solid #2B4B82;color:#D6E6FF;
   }
   .album-acts button.fast-btn{
@@ -1399,7 +1418,7 @@ STUDIO_HTML = """<!DOCTYPE html>
   <div class="toolbar">
     <button id="btnAuth" style="display:none">Set Token</button>
     <button id="btnOpenFolder" title="Batch-sync a local folder of audio files">+ Folder</button>
-    <button id="btnOpenCapture" title="Per-process WASAPI album capture (no ShareX/system bleed)">&#127897; Listen Album</button>
+    <button id="btnOpenCapture" title="Per-process WASAPI album capture (no ShareX/system bleed)">&#127897; Listen to Album</button>
     <button id="btnAlignDrawer" class="editor-only">Forced Align Lyrics</button>
     <button id="btnUndo" class="editor-only" disabled title="Undo last edit on this track">&#8617; Undo</button>
     <span id="savePill" class="save-pill">&#10003; Saved</span>
@@ -1425,8 +1444,12 @@ STUDIO_HTML = """<!DOCTYPE html>
 <div class="workspace">
   <aside id="sidebar">
     <div class="aside-head">
-      <span>LIBRARY &amp; QUEUE</span>
+      <span>LIBRARY &amp; PROJECTS</span>
       <span id="trackCount">0</span>
+    </div>
+    <div class="aside-filters">
+      <select id="artistFilter" aria-label="Filter by Artist"><option value="">All Artists</option></select>
+      <input id="trackSearch" type="search" placeholder="Filter albums or tracks..." aria-label="Filter albums or tracks">
     </div>
     <div id="trackList"></div>
     <div id="gtfoBin" class="gtfo-bin" title="Drag any track here to delete it from disk">&#128465; GTFO &middot; Drop Track to Delete</div>
@@ -1596,7 +1619,7 @@ STUDIO_HTML = """<!DOCTYPE html>
 
 <div id="captureModal" class="modal-bg" role="dialog" aria-modal="true">
   <div class="modal">
-    <h3><span>&#127897; Listen Album (Per-Process WASAPI)</span><button id="closeCaptureModal">&times;</button></h3>
+    <h3><span>&#127897; Listen to Album (Per-Process WASAPI)</span><button id="closeCaptureModal">&times;</button></h3>
     <div class="field">
       <label>Target Audio Process (isolates player — zero ShareX / Discord bleed)</label>
       <div style="display:flex;gap:6px">
@@ -1841,24 +1864,107 @@ async function commitTrackReorder(orderedIds, targetAlbum){
   showStageToast("Track order saved");
 }
 
+let selectedArtistFilter = "";
+let trackSearchQuery = "";
+let expandedAlbumKeys = new Set();
+let didAutoExpandFirst = false;
+const artistFilterEl = document.getElementById("artistFilter");
+const trackSearchEl = document.getElementById("trackSearch");
+if(artistFilterEl){
+  artistFilterEl.onchange = () => { selectedArtistFilter = artistFilterEl.value; renderTrackList(); };
+}
+if(trackSearchEl){
+  trackSearchEl.oninput = () => { trackSearchQuery = trackSearchEl.value.trim().toLowerCase(); renderTrackList(); };
+}
+
+function albumGroupKeyOf(t){
+  return (prettyLabel(t.album) || prettyLabel(t.artist) || "Singles & Drafts").toLowerCase();
+}
+
+async function downloadAlbumZip(albumLabel, artistLabel){
+  const qs = new URLSearchParams({ album: albumLabel || "" });
+  if(artistLabel) qs.set("artist", artistLabel);
+  const res = await apiFetch("/api/album/export?" + qs.toString());
+  if(!res.ok){
+    let msg = String(res.status);
+    try { const j = await res.json(); if(j.error) msg = j.error; } catch(_){}
+    window.alert("Album export failed: " + msg);
+    return;
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = (albumLabel || "album").replace(/[^\\w\\-]+/g, "_") + "-lyrics.zip";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showStageToast("Exported " + albumLabel + " ZIP");
+}
+
 function renderTrackList(){
   const list = document.getElementById("trackList");
   list.innerHTML = "";
-  document.getElementById("trackCount").textContent = allTracks.length + " track" + (allTracks.length === 1 ? "" : "s");
+
+  // Populate Artist filter dropdown cleanly
+  if(artistFilterEl){
+    const artistMap = new Map();
+    for(const t of allTracks){
+      const a = prettyLabel(t.artist) || "Unknown Artist";
+      const k = a.toLowerCase();
+      if(!artistMap.has(k)) artistMap.set(k, { label: a, count: 0 });
+      artistMap.get(k).count++;
+    }
+    const prev = selectedArtistFilter;
+    artistFilterEl.innerHTML = `<option value="">All Artists (${artistMap.size})</option>`;
+    for(const [k, info] of artistMap.entries()){
+      const opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = info.label + " (" + info.count + ")";
+      artistFilterEl.appendChild(opt);
+    }
+    artistFilterEl.value = artistMap.has(prev) ? prev : "";
+    selectedArtistFilter = artistFilterEl.value;
+  }
+
+  const filtered = allTracks.filter(t => {
+    if(selectedArtistFilter){
+      const ak = (prettyLabel(t.artist) || "Unknown Artist").toLowerCase();
+      if(ak !== selectedArtistFilter) return false;
+    }
+    if(trackSearchQuery){
+      const hay = (prettyLabel(t.name) + " " + prettyLabel(t.artist) + " " + prettyLabel(t.album)).toLowerCase();
+      if(!hay.includes(trackSearchQuery)) return false;
+    }
+    return true;
+  });
+
+  document.getElementById("trackCount").textContent = filtered.length + "/" + allTracks.length;
   const groups = new Map();
-  for(const t of allTracks){
+  for(const t of filtered){
     const rawKey = prettyLabel(t.album) || prettyLabel(t.artist) || "Singles & Drafts";
     const normKey = rawKey.toLowerCase();
-    if(!groups.has(normKey)) groups.set(normKey, { label: rawKey, rawAlbum: t.album || "", items: [] });
+    if(!groups.has(normKey)) groups.set(normKey, { key: normKey, label: rawKey, rawAlbum: t.album || "", artistLabel: prettyLabel(t.artist) || "", items: [] });
     groups.get(normKey).items.push(t);
   }
+  // Auto-expand first album only once on initial load (never re-expand after manual collapse)
+  if(!didAutoExpandFirst && groups.size > 0){
+    const curRow = allTracks.find(x => x.id === currentId);
+    expandedAlbumKeys.add(curRow ? albumGroupKeyOf(curRow) : groups.keys().next().value);
+    didAutoExpandFirst = true;
+  }
+
   const dl = document.getElementById("albumSuggestions");
   if(dl){
     dl.innerHTML = "";
-    for(const grp of groups.values()){
-      if(grp.rawAlbum){
+    const seenAlb = new Set();
+    for(const t of allTracks){
+      const al = prettyLabel(t.album);
+      if(al && !seenAlb.has(al.toLowerCase())){
+        seenAlb.add(al.toLowerCase());
         const opt = document.createElement("option");
-        opt.value = prettyLabel(grp.rawAlbum);
+        opt.value = al;
         dl.appendChild(opt);
       }
     }
@@ -1870,8 +1976,10 @@ function renderTrackList(){
       if(na !== nb) return na - nb;
       return String(a.id).localeCompare(String(b.id));
     });
+    const isExpanded = Boolean(trackSearchQuery) || groups.size === 1 || expandedAlbumKeys.has(grp.key);
+    const isComplete = items.length > 0 && items.every(t => t.has_words && t.segments_total > 0 && t.segments_locked >= t.segments_total);
     const g = document.createElement("div");
-    g.className = "album-group";
+    g.className = "album-group" + (isExpanded ? "" : " collapsed");
     g.ondragover = ev => { if(draggedTrackId){ ev.preventDefault(); g.classList.add("drag-over-album"); } };
     g.ondragleave = () => g.classList.remove("drag-over-album");
     g.ondrop = ev => {
@@ -1880,33 +1988,65 @@ function renderTrackList(){
       ev.preventDefault();
       const ids = items.map(x => x.id).filter(id => id !== draggedTrackId);
       ids.push(draggedTrackId);
-      const tid = draggedTrackId;
       draggedTrackId = null;
+      expandedAlbumKeys.add(grp.key);
       commitTrackReorder(ids, grp.label === "Singles & Drafts" ? "" : grp.label);
     };
     const h = document.createElement("div");
     h.className = "album-title";
+    h.title = "Click to expand/collapse album project";
+    h.onclick = () => {
+      if(expandedAlbumKeys.has(grp.key)) expandedAlbumKeys.delete(grp.key);
+      else expandedAlbumKeys.add(grp.key);
+      renderTrackList();
+    };
+    const left = document.createElement("span");
+    left.className = "album-title-left";
+    const caret = document.createElement("span");
+    caret.textContent = isExpanded ? "▾" : "▸";
     const titleSpan = document.createElement("span");
+    titleSpan.className = "album-title-name";
     titleSpan.textContent = grp.label + " (" + items.length + ")";
-    h.appendChild(titleSpan);
+    left.appendChild(caret);
+    left.appendChild(titleSpan);
+    if(isComplete){
+      const doneBadge = document.createElement("span");
+      doneBadge.className = "album-done-dot";
+      doneBadge.textContent = "✓";
+      doneBadge.title = "All tracks word-synced & locked";
+      left.appendChild(doneBadge);
+    }
+    h.appendChild(left);
     const playableIds = items.filter(t => t.has_mix || t.has_vocals).map(t => t.id);
+    const acts = document.createElement("span");
+    acts.className = "album-acts";
     if(playableIds.length){
-      const acts = document.createElement("span");
-      acts.className = "album-acts";
       const bCpu = document.createElement("button");
-      bCpu.textContent = "✨ Magic";
-      bCpu.title = "Word-sync all tracks in " + grp.label + " on CPU (leaves 4080 free)";
+      bCpu.textContent = "✨";
+      bCpu.title = "Make Magic (CPU): word-sync all tracks in " + grp.label;
       bCpu.onclick = ev => { ev.stopPropagation(); triggerAlbumMagic(grp.label, playableIds, false); };
       const bGpu = document.createElement("button");
       bGpu.className = "fast-btn";
-      bGpu.textContent = "⚡ Fast";
-      bGpu.title = "Word-sync all tracks in " + grp.label + " on 4080 GPU (requires :8888 stopped)";
+      bGpu.textContent = "⚡";
+      bGpu.title = "Make Magic FAST (4080 GPU): word-sync all tracks in " + grp.label;
       bGpu.onclick = ev => { ev.stopPropagation(); triggerAlbumMagic(grp.label, playableIds, true); };
       acts.appendChild(bCpu);
       acts.appendChild(bGpu);
-      h.appendChild(acts);
     }
+    const bZip = document.createElement("button");
+    bZip.textContent = "⬇";
+    bZip.title = "Export Album ZIP (.elrc / .lrc / .ttml / .srt / .txt)";
+    bZip.onclick = ev => {
+      ev.stopPropagation();
+      const artistParam = selectedArtistFilter ? grp.artistLabel : "";
+      downloadAlbumZip(grp.rawAlbum || grp.label, artistParam);
+    };
+    acts.appendChild(bZip);
+    h.appendChild(acts);
     g.appendChild(h);
+
+    const tracksWrap = document.createElement("div");
+    tracksWrap.className = "album-tracks";
     items.forEach((t, idx) => {
       const div = document.createElement("div");
       div.className = "track" + (t.id === currentId ? " active" : "");
@@ -1962,8 +2102,9 @@ function renderTrackList(){
         draggedTrackId = null;
         commitTrackReorder(ids, grp.label === "Singles & Drafts" ? "" : grp.label);
       };
-      g.appendChild(div);
+      tracksWrap.appendChild(div);
     });
+    g.appendChild(tracksWrap);
     list.appendChild(g);
   }
 }
@@ -2226,6 +2367,8 @@ async function selectTrack(id, autoplay){
   if(btnUndo) btnUndo.disabled = true;
   setSavePill("saved", "✓ Saved");
   currentId = id;
+  const selRow = allTracks.find(x => x.id === id);
+  if(selRow){ expandedAlbumKeys.add(albumGroupKeyOf(selRow)); didAutoExpandFirst = true; }
   const res = await apiFetch(`/api/track/${encId(id)}`);
   if(!res.ok) return;
   currentState = await res.json();
@@ -2272,9 +2415,20 @@ async function setAudioSource(kind, autoplay){
 
 function stepTrack(delta){
   if(!allTracks.length) return;
-  const idx = allTracks.findIndex(t => t.id === currentId);
-  const next = (idx < 0 ? 0 : (idx + delta + allTracks.length) % allTracks.length);
-  selectTrack(allTracks[next].id, true);
+  const cur = allTracks.find(t => t.id === currentId);
+  let pool = allTracks;
+  if(cur){
+    const wantKey = albumGroupKeyOf(cur);
+    const sameAlbum = allTracks.filter(t => albumGroupKeyOf(t) === wantKey).sort((a, b) => {
+      const na = (a.track_number != null) ? a.track_number : 9999;
+      const nb = (b.track_number != null) ? b.track_number : 9999;
+      return (na !== nb) ? (na - nb) : String(a.id).localeCompare(String(b.id));
+    });
+    if(sameAlbum.length) pool = sameAlbum;
+  }
+  const idx = pool.findIndex(t => t.id === currentId);
+  const next = (idx < 0 ? 0 : (idx + delta + pool.length) % pool.length);
+  selectTrack(pool[next].id, true);
 }
 document.getElementById("tpPrev").onclick = () => stepTrack(-1);
 document.getElementById("tpNext").onclick = () => stepTrack(1);
@@ -3152,6 +3306,70 @@ def make_handler(
                 return
             if path == "/api/tracks":
                 self._send_json(HTTPStatus.OK, {"tracks": list_tracks(root)})
+                return
+            if path == "/api/album/export":
+                want_album = _norm_key((qs.get("album") or [""])[0])
+                want_artist = _norm_key((qs.get("artist") or [""])[0])
+                if not want_album:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "album query parameter required"})
+                    return
+                tracks = list_tracks(root)
+                matched = []
+                for t in tracks:
+                    alb_key = _norm_key(t["album"] or t["artist"] or "Singles & Drafts")
+                    if alb_key != want_album:
+                        continue
+                    if want_artist and _norm_key(t["artist"]) and _norm_key(t["artist"]) != want_artist:
+                        continue
+                    matched.append(t)
+                if not matched:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "no tracks matched album"})
+                    return
+                buf = io.BytesIO()
+                seen_prefixes: set[str] = set()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for pos, t in enumerate(matched, 1):
+                        try:
+                            tdir = resolve_track_dir(root, t["id"])
+                        except (ValueError, FileNotFoundError):
+                            continue
+                        st = ll.load_state(tdir / "state.json")
+                        segs = st.get("segments") or []
+                        song = st.get("song_seconds")
+                        pr = float(st.get("preroll_seconds") or 0.0)
+                        title = st.get("name") or tdir.name
+                        art = st.get("artist") or ""
+                        alb = st.get("album") or ""
+                        lang = st.get("language") or "en"
+                        num = t["track_number"] if t["track_number"] is not None else pos
+                        base_prefix = f"{num:02d}_{ll.slug_part(title) or 'track'}"
+                        prefix = base_prefix
+                        dup_n = 2
+                        while prefix.casefold() in seen_prefixes:
+                            prefix = f"{base_prefix}_{dup_n}"
+                            dup_n += 1
+                        seen_prefixes.add(prefix.casefold())
+                        zf.writestr(f"{prefix}.elrc", ll.render_lrc(segs, title=title, artist=art, album=alb, song=song, preroll=pr, enhanced=True))
+                        zf.writestr(f"{prefix}.lrc", ll.render_lrc(segs, title=title, artist=art, album=alb, song=song, preroll=pr, enhanced=False))
+                        zf.writestr(f"{prefix}.ttml", ll.render_ttml(segs, title=title, artist=art, language=lang, song=song, preroll=pr))
+                        zf.writestr(f"{prefix}.srt", ll.render_srt(segs, song=song, preroll=pr))
+                        zf.writestr(f"{prefix}.txt", "\n".join(str(s.get("text") or "").strip() for s in segs if str(s.get("text") or "").strip()) + "\n")
+                raw_zip = buf.getvalue()
+                raw_alb = (qs.get("album") or ["album"])[0]
+                ascii_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_alb).strip("._-") or "album"
+                utf8_slug = urllib.parse.quote(f"{ll.slug_part(raw_alb) or 'album'}-lyrics.zip")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header(
+                    "Content-Disposition",
+                    f"attachment; filename=\"{ascii_slug}-lyrics.zip\"; filename*=UTF-8''{utf8_slug}",
+                )
+                self.send_header("Content-Length", str(len(raw_zip)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw_zip)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    pass
                 return
             if path == "/api/magic/status":
                 self._send_json(HTTPStatus.OK, magic_mgr.snapshot())

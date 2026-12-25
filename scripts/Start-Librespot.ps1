@@ -21,16 +21,25 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 
 $existing = @(Get-CimInstance Win32_Process -Filter "Name='librespot.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -ieq $ExePath })
+    Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath -ieq $ExePath })
 
 if ($Stop) {
     if ($existing.Count -eq 0) {
         Write-Host "librespot is not running."
         return
     }
+    $failed = @()
     foreach ($p in $existing) {
-        Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
-        Write-Host "Stopped librespot (PID $($p.ProcessId))."
+        $targetPid = [int]$p.ProcessId
+        try {
+            Stop-Process -Id $targetPid -Force -ErrorAction Stop
+            Write-Host "Stopped librespot (PID $targetPid)."
+        } catch {
+            $failed += "PID $targetPid ($($_.Exception.Message))"
+        }
+    }
+    if ($failed.Count -gt 0) {
+        throw ("Failed to stop librespot: " + ($failed -join "; ") + ". If it was launched from an elevated shell, run 'spotify -Stop' from an elevated terminal, then start it from Command Center.")
     }
     return
 }
@@ -44,7 +53,7 @@ if ($existing.Count -gt 0) {
         return
     }
     foreach ($p in $existing) {
-        Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+        Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop
     }
     Start-Sleep -Milliseconds 300
 }
