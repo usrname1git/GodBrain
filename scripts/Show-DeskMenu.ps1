@@ -1216,6 +1216,61 @@ function Invoke-DeskAsk($Request) {
     throw "Kernel returned no chat response."
 }
 
+function Invoke-LibrespotCore([string]$Action) {
+    $exe = "C:\Tools\librespot\bin\librespot.exe"
+    $cacheDir = "C:\nvme\librespot-cache"
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='librespot.exe'" -ErrorAction SilentlyContinue)
+    if ($Action -eq "stop") {
+        if ($existing.Count -eq 0) {
+            return [pscustomobject]@{ Succeeded = $true; Message = "librespot is already down."; Title = "librespot" }
+        }
+        $failed = @()
+        foreach ($p in $existing) {
+            $targetPid = [int]$p.ProcessId
+            try { Stop-Process -Id $targetPid -Force -ErrorAction Stop }
+            catch { $failed += "PID $targetPid ($($_.Exception.Message))" }
+        }
+        if ($failed.Count -gt 0) {
+            throw ("Failed to stop librespot: " + ($failed -join "; ") + ". If started from an elevated shell, run 'spotify -Stop' from an elevated terminal first.")
+        }
+        Start-Sleep -Milliseconds 250
+        return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = "librespot" }
+    }
+    if (-not (Test-Path -LiteralPath $exe)) {
+        throw "librespot.exe not found at $exe"
+    }
+    if ($existing.Count -gt 0) {
+        return [pscustomobject]@{ Succeeded = $true; Message = "librespot is already running (PID $($existing[0].ProcessId))."; Title = "librespot" }
+    }
+    [void][IO.Directory]::CreateDirectory($cacheDir)
+    $lsArgs = @(
+        "--name", "GodBrain",
+        "--device-type", "computer",
+        "--bitrate", "320",
+        "--backend", "rodio",
+        "--cache", $cacheDir,
+        "--cache-size-limit", "2G",
+        "--zeroconf-backend", "libmdns",
+        "--zeroconf-port", "57621",
+        "--autoplay", "off",
+        "--enable-volume-normalisation",
+        "--initial-volume", "100"
+    )
+    $eventCmd = Join-Path (Split-Path -Parent $exe) "librespot-event.cmd"
+    if (Test-Path -LiteralPath $eventCmd) {
+        $lsArgs += @("--onevent", $eventCmd)
+    }
+    $log = Join-Path $cacheDir "librespot.log"
+    $err = Join-Path $cacheDir "librespot.err.log"
+    $p = Start-Process -FilePath $exe -ArgumentList $lsArgs -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+    Start-Sleep -Milliseconds 400
+    if ($p.HasExited -and $p.ExitCode -ne 0) {
+        $detail = if (Test-Path -LiteralPath $err) { (Get-Content -LiteralPath $err -Tail 5 | Out-String).Trim() } else { "exit $($p.ExitCode)" }
+        throw "librespot exited early: $detail"
+    }
+    return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = "librespot" }
+}
+
 function Invoke-DeskActionRequest($Request) {
     $kind = [string]$Request.Kind
     $title = if ($Request.Title) { [string]$Request.Title } else { "Command Center" }
@@ -1250,6 +1305,9 @@ function Invoke-DeskActionRequest($Request) {
         }
         "lyrics_lock" {
             return Invoke-LyricsLockCore ([string]$Request.Name) ([string]$Request.Artist) ([string]$Request.Album)
+        }
+        "librespot" {
+            return Invoke-LibrespotCore ([string]$Request.Action)
         }
         default { throw "Unsupported desk action: $kind" }
     }
@@ -1612,39 +1670,11 @@ function Start-SelectedModel {
 }
 
 function Start-LibrespotDesk {
-    $scriptPath = Join-Path $Repo "scripts\Start-Librespot.ps1"
-    if (-not (Test-Path -LiteralPath $scriptPath)) {
-        [System.Windows.Forms.MessageBox]::Show("Missing $scriptPath", "librespot")
-        return
-    }
-    if ((Get-LibrespotLine) -like "up*") {
-        [System.Windows.Forms.MessageBox]::Show("librespot is already running.", "librespot")
-        return
-    }
-    $rowLibrespot.Text = "Starting..."
-    $p = Start-Process -FilePath $Pwsh -ArgumentList @("-NoProfile", "-File", $scriptPath, "-Background") -WindowStyle Hidden -Wait -PassThru
-    if ($p.ExitCode -ne 0) {
-        [System.Windows.Forms.MessageBox]::Show("Start-Librespot.ps1 exited $($p.ExitCode).", "librespot")
-    }
-    Update-Status
+    Start-DeskAction ([pscustomobject]@{ Kind = "librespot"; Action = "start"; Title = "librespot" }) $rowLibrespot "Starting..."
 }
 
 function Stop-LibrespotDesk {
-    $scriptPath = Join-Path $Repo "scripts\Start-Librespot.ps1"
-    if (-not (Test-Path -LiteralPath $scriptPath)) {
-        [System.Windows.Forms.MessageBox]::Show("Missing $scriptPath", "librespot")
-        return
-    }
-    if ((Get-LibrespotLine) -notlike "up*") {
-        [System.Windows.Forms.MessageBox]::Show("librespot is already down.", "librespot")
-        return
-    }
-    $rowLibrespot.Text = "Stopping..."
-    $p = Start-Process -FilePath $Pwsh -ArgumentList @("-NoProfile", "-File", $scriptPath, "-Stop") -WindowStyle Hidden -Wait -PassThru
-    if ($p.ExitCode -ne 0) {
-        [System.Windows.Forms.MessageBox]::Show("Start-Librespot.ps1 -Stop exited $($p.ExitCode).", "librespot")
-    }
-    Update-Status
+    Start-DeskAction ([pscustomobject]@{ Kind = "librespot"; Action = "stop"; Title = "librespot" }) $rowLibrespot "Stopping..."
 }
 
 function Start-VoiceDoor {

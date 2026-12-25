@@ -1,6 +1,7 @@
 """Offline unit & HTTP integration tests for lyrics_loop.py and lyrics_studio.py."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 import wave
+import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -433,6 +435,21 @@ class LyricsStudioServerTests(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found.resolve(), (self.root / "autismo" / "demo_track").resolve())
 
+        # Album ZIP export requires auth and bundles all 5 formats for every track in the album
+        c_zip_u, _, _ = self._req("/api/album/export?album=Reordered%20Album")
+        self.assertEqual(c_zip_u, 401)
+        url_zip = f"http://127.0.0.1:{self.port}/api/album/export?album=Reordered%20Album"
+        req_zip = urllib.request.Request(url_zip, headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req_zip, timeout=5) as resp_zip:
+            self.assertEqual(resp_zip.status, 200)
+            self.assertIn("application/zip", resp_zip.headers.get("Content-Type", ""))
+            raw_zip = resp_zip.read()
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(len(names), 10)  # 2 tracks x 5 formats
+            self.assertTrue(any(n.startswith("01_") and n.endswith(".elrc") for n in names))
+            self.assertTrue(any(n.startswith("02_") and n.endswith(".ttml") for n in names))
+
         # Path traversal is rejected
         c_trav, _, _ = self._req("/api/track/..%2F..%2FWindows/export?fmt=lrc", auth=True)
         self.assertIn(c_trav, (400, 404))
@@ -451,6 +468,9 @@ class LyricsStudioServerTests(unittest.TestCase):
                 'id="folderModal"',
                 'id="captureModal"',
                 'id="magicBanner"',
+                'id="artistFilter"',
+                'id="trackSearch"',
+                'Listen to Album',
             ):
                 self.assertIn(marker, body, f"{route} missing {marker}")
             # Guard against Python triple-quoted unescaping breaking JS esc()
