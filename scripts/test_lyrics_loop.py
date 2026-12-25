@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 import zipfile
@@ -449,6 +450,25 @@ class LyricsStudioServerTests(unittest.TestCase):
             self.assertEqual(len(names), 10)  # 2 tracks x 5 formats
             self.assertTrue(any(n.startswith("01_") and n.endswith(".elrc") for n in names))
             self.assertTrue(any(n.startswith("02_") and n.endswith(".ttml") for n in names))
+
+        # Non-Latin-1 album + colliding track prefixes export cleanly without UnicodeEncodeError or duplicate ZIP names
+        for slug, title, artist in (("jp_a", "Intro", "Artist A"), ("jp_b", "Intro!", "Artist A feat. B")):
+            d_jp = self.root / "jp" / slug
+            d_jp.mkdir(parents=True)
+            ll.save_state(
+                d_jp / "state.json",
+                {"name": title, "artist": artist, "album": "東京 Album", "track_number": 1, "segments": _sample_segments()},
+            )
+        url_jp = f"http://127.0.0.1:{self.port}/api/album/export?album=" + urllib.parse.quote("東京 Album")
+        req_jp = urllib.request.Request(url_jp, headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req_jp, timeout=5) as resp_jp:
+            self.assertEqual(resp_jp.status, 200)
+            raw_jp = resp_jp.read()
+        with zipfile.ZipFile(io.BytesIO(raw_jp), "r") as zf:
+            jp_names = zf.namelist()
+            self.assertEqual(len(jp_names), 10)
+            self.assertEqual(len(set(jp_names)), 10)
+            self.assertTrue(any(n.startswith("01_Intro_2.") for n in jp_names))
 
         # Path traversal is rejected
         c_trav, _, _ = self._req("/api/track/..%2F..%2FWindows/export?fmt=lrc", auth=True)

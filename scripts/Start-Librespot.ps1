@@ -21,7 +21,7 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 
 $existing = @(Get-CimInstance Win32_Process -Filter "Name='librespot.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -ieq $ExePath })
+    Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath -ieq $ExePath })
 
 if ($Stop) {
     if ($existing.Count -eq 0) {

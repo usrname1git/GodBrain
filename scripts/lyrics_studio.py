@@ -88,7 +88,7 @@ def check_gpu_slot_free(repo_root: Path | None = None) -> tuple[bool, str]:
 
 
 def _norm_key(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+    return re.sub(r"[\W_]+", "", (s or "").casefold(), flags=re.UNICODE)
 
 
 def find_existing_track_dir(root: Path, artist: str, album: str, name: str) -> Path | None:
@@ -1867,6 +1867,7 @@ async function commitTrackReorder(orderedIds, targetAlbum){
 let selectedArtistFilter = "";
 let trackSearchQuery = "";
 let expandedAlbumKeys = new Set();
+let didAutoExpandFirst = false;
 const artistFilterEl = document.getElementById("artistFilter");
 const trackSearchEl = document.getElementById("trackSearch");
 if(artistFilterEl){
@@ -1947,11 +1948,11 @@ function renderTrackList(){
     if(!groups.has(normKey)) groups.set(normKey, { key: normKey, label: rawKey, rawAlbum: t.album || "", artistLabel: prettyLabel(t.artist) || "", items: [] });
     groups.get(normKey).items.push(t);
   }
-  // Ensure the active track's album (or first album if none) stays expanded
-  const curRow = allTracks.find(x => x.id === currentId);
-  if(curRow) expandedAlbumKeys.add(albumGroupKeyOf(curRow));
-  if(expandedAlbumKeys.size === 0 && groups.size > 0){
-    expandedAlbumKeys.add(groups.keys().next().value);
+  // Auto-expand first album only once on initial load (never re-expand after manual collapse)
+  if(!didAutoExpandFirst && groups.size > 0){
+    const curRow = allTracks.find(x => x.id === currentId);
+    expandedAlbumKeys.add(curRow ? albumGroupKeyOf(curRow) : groups.keys().next().value);
+    didAutoExpandFirst = true;
   }
 
   const dl = document.getElementById("albumSuggestions");
@@ -2035,7 +2036,11 @@ function renderTrackList(){
     const bZip = document.createElement("button");
     bZip.textContent = "⬇";
     bZip.title = "Export Album ZIP (.elrc / .lrc / .ttml / .srt / .txt)";
-    bZip.onclick = ev => { ev.stopPropagation(); downloadAlbumZip(grp.rawAlbum || grp.label, grp.artistLabel); };
+    bZip.onclick = ev => {
+      ev.stopPropagation();
+      const artistParam = selectedArtistFilter ? grp.artistLabel : "";
+      downloadAlbumZip(grp.rawAlbum || grp.label, artistParam);
+    };
     acts.appendChild(bZip);
     h.appendChild(acts);
     g.appendChild(h);
@@ -2362,6 +2367,8 @@ async function selectTrack(id, autoplay){
   if(btnUndo) btnUndo.disabled = true;
   setSavePill("saved", "✓ Saved");
   currentId = id;
+  const selRow = allTracks.find(x => x.id === id);
+  if(selRow){ expandedAlbumKeys.add(albumGroupKeyOf(selRow)); didAutoExpandFirst = true; }
   const res = await apiFetch(`/api/track/${encId(id)}`);
   if(!res.ok) return;
   currentState = await res.json();
@@ -3319,6 +3326,7 @@ def make_handler(
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "no tracks matched album"})
                     return
                 buf = io.BytesIO()
+                seen_prefixes: set[str] = set()
                 with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                     for pos, t in enumerate(matched, 1):
                         try:
@@ -3334,17 +3342,28 @@ def make_handler(
                         alb = st.get("album") or ""
                         lang = st.get("language") or "en"
                         num = t["track_number"] if t["track_number"] is not None else pos
-                        prefix = f"{num:02d}_{ll.slug_part(title) or 'track'}"
+                        base_prefix = f"{num:02d}_{ll.slug_part(title) or 'track'}"
+                        prefix = base_prefix
+                        dup_n = 2
+                        while prefix.casefold() in seen_prefixes:
+                            prefix = f"{base_prefix}_{dup_n}"
+                            dup_n += 1
+                        seen_prefixes.add(prefix.casefold())
                         zf.writestr(f"{prefix}.elrc", ll.render_lrc(segs, title=title, artist=art, album=alb, song=song, preroll=pr, enhanced=True))
                         zf.writestr(f"{prefix}.lrc", ll.render_lrc(segs, title=title, artist=art, album=alb, song=song, preroll=pr, enhanced=False))
                         zf.writestr(f"{prefix}.ttml", ll.render_ttml(segs, title=title, artist=art, language=lang, song=song, preroll=pr))
                         zf.writestr(f"{prefix}.srt", ll.render_srt(segs, song=song, preroll=pr))
                         zf.writestr(f"{prefix}.txt", "\n".join(str(s.get("text") or "").strip() for s in segs if str(s.get("text") or "").strip()) + "\n")
                 raw_zip = buf.getvalue()
-                fname = f"{ll.slug_part((qs.get('album') or ['album'])[0]) or 'album'}-lyrics.zip"
+                raw_alb = (qs.get("album") or ["album"])[0]
+                ascii_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_alb).strip("._-") or "album"
+                utf8_slug = urllib.parse.quote(f"{ll.slug_part(raw_alb) or 'album'}-lyrics.zip")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header(
+                    "Content-Disposition",
+                    f"attachment; filename=\"{ascii_slug}-lyrics.zip\"; filename*=UTF-8''{utf8_slug}",
+                )
                 self.send_header("Content-Length", str(len(raw_zip)))
                 self.end_headers()
                 try:
