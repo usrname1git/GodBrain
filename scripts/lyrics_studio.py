@@ -1300,7 +1300,7 @@ STUDIO_HTML = """<!DOCTYPE html>
   .karaoke .kw{color:var(--muted);transition:color .08s}
   .karaoke .kw.on{color:#FFFFFF;text-shadow:0 0 12px rgba(96,165,250,.8);border-bottom:2px solid var(--crimson-hi)}
   .seg-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:4px}
-  .seg{display:grid;grid-template-columns:256px 1fr 180px;gap:8px;align-items:center;background:var(--panel);border:1px solid #1F355C;border-radius:6px;padding:8px 10px}
+  .seg{display:grid;grid-template-columns:256px 1fr 212px;gap:8px;align-items:center;background:var(--panel);border:1px solid #1F355C;border-radius:6px;padding:8px 10px}
   .seg.now{border-color:var(--blue);background:#132340}
   .seg.locked{border-left:3px solid var(--ok)}
   .times{display:flex;gap:4px;align-items:center;font-family:Consolas,monospace;font-size:12px}
@@ -2434,9 +2434,10 @@ function renderSegments(){
       </div>
       <input class="txt" type="text" value="${esc(s.text)}">
       <div class="ops">
-        <button data-op="play">&#9654;</button>
+        <button data-op="play" title="Play from line start">&#9654;</button>
+        <button data-op="add" title="Insert a new lyric line below this one">+</button>
         <button data-op="lock">${s.locked ? "Locked" : "Draft"}</button>
-        <button data-op="del">&times;</button>
+        <button data-op="del" title="Delete line">&times;</button>
       </div>`;
     const t0Inp = row.querySelector('[data-f="t0"]');
     const t1Inp = row.querySelector('[data-f="t1"]');
@@ -2498,6 +2499,22 @@ function renderSegments(){
       scheduleAutoSave();
     };
     row.querySelector('[data-op="play"]').onclick = () => { const seg = getSeg(); if(seg) seekAndPlay(Number(seg.t0)); };
+    row.querySelector('[data-op="add"]').onclick = () => {
+      const seg = getSeg();
+      if(!seg) return;
+      pushUndoSnapshot();
+      const nextSeg = currentState.segments[idx + 1] || null;
+      const newT0 = Number(Number(seg.t1).toFixed(2));
+      const gapEnd = (nextSeg && Number(nextSeg.t0) > newT0 + 0.15) ? Number(nextSeg.t0) : (newT0 + 2.0);
+      const newSeg = { t0: newT0, t1: Number(gapEnd.toFixed(2)), text: "", locked: true, agree: 1.0, edited: true };
+      currentState.segments.splice(idx + 1, 0, newSeg);
+      renderSegments();
+      const inserted = segListEl.children[idx + 1];
+      if(inserted){
+        const inp = inserted.querySelector('.txt');
+        if(inp){ inp.placeholder = "Type missing lyric line, then press Enter..."; inp.focus(); }
+      }
+    };
     row.querySelector('[data-op="lock"]').onclick = () => { const seg = getSeg(); if(!seg) return; pushUndoSnapshot(); seg.locked = !seg.locked; renderSegments(); scheduleAutoSave(); };
     row.querySelector('[data-op="del"]').onclick = () => { if(!getSeg()) return; pushUndoSnapshot(); currentState.segments.splice(idx, 1); renderSegments(); renderStageLyrics(); scheduleAutoSave(); };
     segListEl.appendChild(row);
