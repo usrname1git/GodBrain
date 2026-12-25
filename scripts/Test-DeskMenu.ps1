@@ -1937,9 +1937,16 @@ if ($UiSmoke) {
         foreach ($value in @("0", "24", "101", "-1", "24.9", "25;exit", "4294967296")) {
             Start-MonitorOperation "contrast" $value
             Assert-Equal $script:monitorJob $null
+            Assert-Equal $script:lastMonitorNoticeTitle "Dell S2522HG"
             if ($script:monitorMessage.Text -notlike "*Contrast must be between 25 and 100*no command sent*") {
                 throw "Unsafe contrast was not rejected by the UI."
             }
+        }
+        if ($ast.Extent.Text -match 'ShowBalloonTip\(\s*3000,\s*"Dark Stabilizer"') {
+            throw "Show-MonitorNotice still hardcodes 'Dark Stabilizer' as the balloon title for all monitor notices."
+        }
+        if ($ast.Extent.Text -notmatch '-not \$script:DeskUiSmoke[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*ShowBalloonTip') {
+            throw "Show-MonitorNotice must suppress OS ShowBalloonTip calls during DeskUiSmoke."
         }
         $script:monitorWorker.Commands.Clear()
         $lowContrastFixture = $monitorFixture | ConvertFrom-Json
@@ -2133,6 +2140,7 @@ public static class DeskMonitorTestInput {
         Assert-Equal $script:monitorCycle.Enabled $false
         Start-MonitorOperation "dark_stabilizer_cycle"
         Assert-Equal $script:monitorJob $null
+        Assert-Equal $script:lastMonitorNoticeTitle "Dark Stabilizer"
         if ($script:monitorMessage.Text -notlike "*not advertised*no command sent*") { throw "Unsupported cycle was not reported." }
         $script:monitorHotkey.Dispose()
         $released = [DeskMonitorHotkey]::new(0x87)
