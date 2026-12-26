@@ -2,6 +2,7 @@
 #include "godbrain/memory_store/state_machine.hpp"
 #include "godbrain/memory_store/evidence.hpp"
 #include "godbrain/memory_store/shelf.hpp"
+#include "godbrain/memory_store/dependencies.hpp"
 
 #include <cctype>
 #include <algorithm>
@@ -87,8 +88,11 @@ std::string store_receipt_json(const StoreReceipt& r) {
       << ",\"schema_version\":\"" << json_escape(r.schema_version) << "\""
       << ",\"status\":\"" << json_escape(r.status) << "\""
       << ",\"insert_count\":" << r.insert_count
-      << ",\"update_count\":" << r.update_count
-      << ",\"timestamp\":\"" << json_escape(r.timestamp) << "\"}\n";
+      << ",\"update_count\":" << r.update_count;
+    if (r.contradictions_flagged > 0) {
+        o << ",\"contradictions_flagged\":" << r.contradictions_flagged;
+    }
+    o << ",\"timestamp\":\"" << json_escape(r.timestamp) << "\"}\n";
     return o.str();
 }
 
@@ -98,8 +102,11 @@ std::string judgment_receipt_json(const JudgmentReceiptOut& r) {
       << ",\"stable_id\":\"" << json_escape(r.stable_id) << "\""
       << ",\"from\":\"" << json_escape(r.from) << "\""
       << ",\"to\":\"" << json_escape(r.to) << "\""
-      << ",\"status\":\"" << json_escape(r.status) << "\""
-      << ",\"timestamp\":\"" << json_escape(r.timestamp) << "\"}\n";
+      << ",\"status\":\"" << json_escape(r.status) << "\"";
+    if (r.cascaded_stale > 0) {
+        o << ",\"cascaded_stale\":" << r.cascaded_stale;
+    }
+    o << ",\"timestamp\":\"" << json_escape(r.timestamp) << "\"}\n";
     return o.str();
 }
 
@@ -157,6 +164,10 @@ std::string query_skills_receipt_json(const QuerySkillsReceiptOut& r) {
 bool store_available() { return false; }
 struct StoreHandle {};
 bool store_shelf(StoreHandle*, const ShelfRequest&, std::string*, std::string* err) {
+    if (err) *err = "mongo-c-driver not linked";
+    return false;
+}
+bool store_dependency(StoreHandle*, const DependencyRequest&, std::string*, std::string* err) {
     if (err) *err = "mongo-c-driver not linked";
     return false;
 }
@@ -222,6 +233,15 @@ bool store_shelf(StoreHandle* h, const ShelfRequest& request,
         return false;
     }
     return shelf_command(h->client, h->db_name, request, output, error);
+}
+
+bool store_dependency(StoreHandle* h, const DependencyRequest& request,
+                      std::string* output, std::string* error) {
+    if (!h) {
+        if (error) *error = "memory store is not open";
+        return false;
+    }
+    return dependency_command(h->client, h->db_name, request, output, error);
 }
 
 bool store_evidence(StoreHandle* h, const EvidenceRequest& request,
@@ -768,6 +788,12 @@ bool store_ingest(
     const std::string used_lease = created ? lease : std::string();
     int inserts = 0;
     std::string status = "committed";
+    struct StagedClaimInfo {
+        std::string node_id;
+        std::string sector;
+        std::string content;
+    };
+    std::vector<StagedClaimInfo> staged_claims;
 
     if (!created && run_status == kRunCommitted) {
         status = "idempotent_noop";
@@ -999,6 +1025,12 @@ bool store_ingest(
                 return bson_ok(false, error, err, "stage claim");
             }
             spans_by_stable[kv.first] = claim.evidence_spans;
+            auto oid_it = node_oids.find(kv.first);
+            if (oid_it != node_oids.end()) {
+                char hex[25];
+                bson_oid_to_string(&oid_it->second, hex);
+                staged_claims.push_back(StagedClaimInfo{hex, claim.type, claim.content});
+            }
         }
         for (const std::string& concept_text : payload.core_concepts) {
             const std::string stable = kind_stable_id("concept_", concept_text);
@@ -1143,6 +1175,42 @@ bool store_ingest(
         return false;
     }
 
+    // On committed-run retries, recover claim OIDs so contradiction sweep still completes idempotently.
+    if (staged_claims.empty() && !payload.claims.empty()) {
+        mongoc_collection_t* nodes = coll(h, "knowledge_nodes");
+        for (const Claim& claim : payload.claims) {
+            const std::string stable = claim_stable_id(claim);
+            bson_t fq = BSON_INITIALIZER;
+            BSON_APPEND_UTF8(&fq, "stable_id", stable.c_str());
+            BSON_APPEND_UTF8(&fq, "version", "v1");
+            mongoc_cursor_t* cur = mongoc_collection_find_with_opts(nodes, &fq, nullptr, nullptr);
+            const bson_t* found = nullptr;
+            if (mongoc_cursor_next(cur, &found)) {
+                bson_iter_t nit;
+                if (bson_iter_init_find(&nit, found, "_id") && BSON_ITER_HOLDS_OID(&nit)) {
+                    char hex[25];
+                    bson_oid_to_string(bson_iter_oid(&nit), hex);
+                    staged_claims.push_back(StagedClaimInfo{hex, claim.type, claim.content});
+                }
+            }
+            mongoc_cursor_destroy(cur);
+            bson_destroy(&fq);
+        }
+        mongoc_collection_destroy(nodes);
+    }
+
+    int total_contradictions = 0;
+    for (const auto& sc : staged_claims) {
+        int flagged = 0;
+        std::string cerr;
+        if (!dependency_flag_ingest_contradictions(
+                h->client, h->db_name, sc.node_id, sc.sector, sc.content, &flagged, &cerr)) {
+            if (err) *err = std::string("Committed ingestion contradiction sweep failed: ") + cerr;
+            return false;
+        }
+        total_contradictions += flagged;
+    }
+
     receipt->run_id = run_id;
     receipt->record_id = record_id;
     receipt->version = payload.extractor_version;
@@ -1150,6 +1218,7 @@ bool store_ingest(
     receipt->status = status;
     receipt->insert_count = inserts;
     receipt->update_count = 0;
+    receipt->contradictions_flagged = total_contradictions;
     receipt->timestamp = utc_now();
     return true;
 }
@@ -1235,11 +1304,26 @@ bool store_set_status(
 
     char oidhex[25];
     bson_oid_to_string(&node_oid, oidhex);
+
+    int cascaded = 0;
+    if (judgment.status == kStatusStale || judgment.status == kStatusRejected) {
+        if (!dependency_cascade_stale(
+                h->client, h->db_name, oidhex,
+                "upstream transitioned to " + judgment.status, &cascaded, err)) {
+            return false;
+        }
+    } else if (judgment.status == kStatusVerified) {
+        if (!dependency_apply_supersedes(h->client, h->db_name, oidhex, &cascaded, err)) {
+            return false;
+        }
+    }
+
     receipt->node_id = oidhex;
     receipt->stable_id = stable;
     receipt->from = from;
     receipt->to = judgment.status;
     receipt->status = (from == judgment.status) ? "idempotent_noop" : "judged";
+    receipt->cascaded_stale = cascaded;
     receipt->timestamp = utc_now();
     return true;
 }

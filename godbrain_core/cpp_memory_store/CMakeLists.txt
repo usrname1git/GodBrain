@@ -21,6 +21,7 @@ add_library(cpp_memory_store_core
     src/json.cpp
     src/protocol.cpp
     src/shelf.cpp
+    src/dependencies.cpp
     src/state_machine.cpp
     src/store.cpp
     src/evidence.cpp
@@ -113,6 +114,16 @@ if(BUILD_TESTING)
         target_compile_options(cpp_shelf_tests PRIVATE /W4 /WX /permissive- /EHsc)
     endif()
     add_test(NAME cpp_working_shelves COMMAND cpp_shelf_tests)
+    add_executable(cpp_dependencies_tests tests/dependencies_tests.cpp)
+    target_link_libraries(cpp_dependencies_tests PRIVATE cpp_memory_store_core)
+    target_compile_definitions(cpp_dependencies_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+    if(mongoc-1.0_FOUND)
+        target_compile_definitions(cpp_dependencies_tests PRIVATE GODBRAIN_HAVE_MONGOC)
+    endif()
+    if(MSVC)
+        target_compile_options(cpp_dependencies_tests PRIVATE /W4 /WX /permissive- /EHsc)
+    endif()
+    add_test(NAME cpp_dependencies COMMAND cpp_dependencies_tests)
     add_executable(cpp_evidence_policy_tests tests/evidence_policy_tests.cpp)
     target_link_libraries(cpp_evidence_policy_tests PRIVATE cpp_memory_store_core)
     if(MSVC)

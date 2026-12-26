@@ -17,6 +17,7 @@ struct StoreReceipt {
     std::string status;
     int insert_count = 0;
     int update_count = 0;
+    int contradictions_flagged = 0;
     std::string timestamp;
 };
 
@@ -26,6 +27,7 @@ struct JudgmentReceiptOut {
     std::string from;
     std::string to;
     std::string status;
+    int cascaded_stale = 0;
     std::string timestamp;
 };
 
@@ -87,6 +89,8 @@ void store_close(StoreHandle* h);
 
 bool store_shelf(StoreHandle* h, const ShelfRequest& request,
                  std::string* json_out, std::string* err);
+bool store_dependency(StoreHandle* h, const DependencyRequest& request,
+                      std::string* json_out, std::string* err);
 
 bool store_ingest(
     StoreHandle* h, const DistillationPayload& payload, StoreReceipt* receipt, std::string* err);
