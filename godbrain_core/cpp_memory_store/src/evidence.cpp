@@ -1,4 +1,5 @@
 #include "godbrain/memory_store/evidence.hpp"
+#include "godbrain/memory_store/dependencies.hpp"
 #include "../../cpp_kernel/json.hpp"
 
 #include <algorithm>
@@ -610,9 +611,9 @@ bool evidence_search_pipeline(_mongoc_client_t* client, const std::string& db,
 #endif
 }
 
-bool evidence_current(_mongoc_client_t* client, const std::string& db, const std::string& node,
-                      const std::string& version, const std::string& content, bool* current,
-                      std::string* error) {
+bool evidence_self_current(_mongoc_client_t* client, const std::string& db, const std::string& node,
+                           const std::string& version, const std::string& content, bool* current,
+                           std::string* error) {
     *current = false;
 #if defined(GODBRAIN_HAVE_MONGOC)
     try {
@@ -666,5 +667,22 @@ bool evidence_current(_mongoc_client_t* client, const std::string& db, const std
     if (error) *error = "mongo-c-driver not linked";
     return false;
 #endif
+}
+
+bool evidence_current(_mongoc_client_t* client, const std::string& db, const std::string& node,
+                      const std::string& version, const std::string& content, bool* current,
+                      std::string* error) {
+    *current = false;
+    bool self_ok = false;
+    if (!evidence_self_current(client, db, node, version, content, &self_ok, error)) {
+        return false;
+    }
+    if (!self_ok) return true;
+    bool deps_ok = false;
+    if (!dependencies_current(client, db, node, &deps_ok, error)) {
+        return false;
+    }
+    *current = deps_ok;
+    return true;
 }
 } // namespace godbrain::memory
