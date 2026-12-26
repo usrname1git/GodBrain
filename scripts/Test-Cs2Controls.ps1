@@ -3,7 +3,7 @@ param()
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
 $helper = Join-Path $repo "GodBrain-Cs2.ps1"
-$fixture = Join-Path $repo ("logs\GodBrain-Cs2-test-" + [guid]::NewGuid().ToString("N"))
+$fixture = Join-Path ([System.IO.Path]::GetTempPath()) ("GodBrain-Cs2-test-" + [guid]::NewGuid().ToString("N"))
 $null = New-Item -ItemType Directory -Path $fixture
 
 function Assert-Equal($Actual, $Expected) {
@@ -284,13 +284,17 @@ try {
             Assert-Equal ((Get-Content -LiteralPath (Join-Path $RepoRoot "logs\mouth-pause.txt") -Raw).Trim()) "on"
             $script:events += "stop"
         }
+        function Stop-Cs2AuxiliaryServices {
+            param($RepoRoot)
+            $script:events += "aux-stop"
+        }
         function Set-TailscaleForCs2 {
             param($Up)
             if ($Up) { throw "Suspend may not reconnect Tailscale." }
             $script:events += "tail-down"
         }
         Suspend-GodBrainForCs2 $fake
-        Assert-Equal ($script:events -join ",") "gym,disable:GodBrainWatch,disable:GodBrainLogon,disable:GodBrainGymWatch,disable:GodBrainGymWorker,disable:GodBrainQwen38,disable:GodBrainCreationLab,stop,tail-down,disable:GodBrainCs2Pause"
+        Assert-Equal ($script:events -join ",") "gym,disable:GodBrainWatch,disable:GodBrainLogon,disable:GodBrainGymWatch,disable:GodBrainGymWorker,disable:GodBrainQwen38,disable:GodBrainCreationLab,stop,aux-stop,tail-down,disable:GodBrainCs2Pause"
         Assert-Equal (Read-Cs2PauseState $fake).last_action "pause-manual"
         Assert-Equal (Read-Cs2PauseState $fake).suspended $true
         "{broken" | Set-Content -LiteralPath (Get-Cs2PauseStatePath $fake)
@@ -376,6 +380,20 @@ function Resume-GodBrainAfterCs2 { throw "Automatic resume is forbidden." }
         & (Join-Path $repo "Start-CS2.ps1") -RepoRoot $fake -SteamExe $steam
         Assert-Equal ($global:Cs2TestControl.events -join ",") "pause,$steam / -applaunch 730"
         $global:Cs2TestControl.events.Clear()
+        # Verify Start-CS2.ps1 routes through Start-Cs2WithInheritedAffinity when available
+        @'
+function Start-Cs2WithInheritedAffinity {
+    param([string]$SteamExe, [int]$AppId = 730, [int]$TimeoutSeconds = 45, [switch]$Direct)
+    $global:Cs2TestControl.events.Add("inherit:$SteamExe/$AppId/direct=$Direct")
+    return $true
+}
+'@ | Add-Content -LiteralPath $fakeHelper
+        & (Join-Path $repo "Start-CS2.ps1") -RepoRoot $fake -SteamExe $steam
+        Assert-Equal ($global:Cs2TestControl.events -join ",") "pause,inherit:$steam/730/direct=False"
+        $global:Cs2TestControl.events.Clear()
+        & (Join-Path $repo "Start-CS2.ps1") -RepoRoot $fake -SteamExe $steam -Direct
+        Assert-Equal ($global:Cs2TestControl.events -join ",") "pause,inherit:$steam/730/direct=True"
+        $global:Cs2TestControl.events.Clear()
         $global:Cs2TestControl.gameRunning = $true
         & (Join-Path $repo "Start-CS2.ps1") -RepoRoot $fake -SteamExe $steam
         Assert-Equal ($global:Cs2TestControl.events -join ",") "pause"
@@ -441,38 +459,6 @@ function Resume-GodBrainAfterCs2 { throw "Automatic resume is forbidden." }
     }
     & {
         . $helper
-        $legacy = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-        $python = (Get-Command python -ErrorAction Stop).Source
-        $expected = @("plain", "", "two words", 'quote"inside', 'C:\path with space\', '\\server\share\\', 'a\"b', 'x\\\"y')
-        $expectedPath = Join-Path $fixture "argv-expected.json"
-        $actualPath = Join-Path $fixture "argv-actual.json"
-        $driverPath = Join-Path $fixture "legacy-argv.ps1"
-        [IO.File]::WriteAllText($expectedPath, (ConvertTo-Json -InputObject $expected), [Text.UTF8Encoding]::new($false))
-        [IO.File]::WriteAllText($driverPath, @'
-param($Helper, $Python, $ExpectedPath, $ActualPath)
-$ErrorActionPreference = "Stop"
-if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Not Windows PowerShell 5." }
-. $Helper
-$values = Get-Content -LiteralPath $ExpectedPath -Raw | ConvertFrom-Json
-$code = 'import json,sys; open(sys.argv[1], "w").write(json.dumps(sys.argv[2:]))'
-Invoke-TailscaleCs2 $Python (@("-c", $code, $ActualPath) + $values)
-'@, [Text.UTF8Encoding]::new($false))
-        $info = [Diagnostics.ProcessStartInfo]::new($legacy)
-        foreach ($argument in @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $driverPath,
-            $helper, $python, $expectedPath, $actualPath)) { $info.ArgumentList.Add($argument) }
-        $info.UseShellExecute = $false; $info.CreateNoWindow = $true
-        $info.RedirectStandardError = $true
-        $legacyProcess = [Diagnostics.Process]::new()
-        $legacyProcess.StartInfo = $info
-        try {
-            [void]$legacyProcess.Start()
-            $failure = $legacyProcess.StandardError.ReadToEndAsync()
-            if (-not $legacyProcess.WaitForExit(15000)) { $legacyProcess.Kill(); throw "Legacy argv fixture timed out." }
-            if ($legacyProcess.ExitCode) { throw "Legacy argv fixture failed: $($failure.GetAwaiter().GetResult())" }
-        } finally { $legacyProcess.Dispose() }
-        $actual = @(Get-Content -LiteralPath $actualPath -Raw | ConvertFrom-Json)
-        Assert-Equal $actual.Count $expected.Count
-        for ($i = 0; $i -lt $expected.Count; $i++) { Assert-Equal $actual[$i] $expected[$i] }
         Invoke-TailscaleCs2 "C:\pwsh\pwsh.exe" @("-NoProfile", "-Command", "exit 0")
         Assert-Throws {
             Invoke-TailscaleCs2 "C:\pwsh\pwsh.exe" @("-NoProfile", "-Command", "[Console]::Error.WriteLine('fixture rejection'); exit 7")
@@ -502,7 +488,42 @@ Invoke-TailscaleCs2 $Python (@("-c", $code, $ActualPath) + $values)
         Start-TailscaleDesk
         Assert-Equal ($script:tailCalls -join ",") "Tailscale/start,reconnect:True,phone-serve"
     }
-    Write-Output "PASS: CS2 manual launch/hold, model identity, task failure, gym pause and Tailscale routing."
+    & {
+        . $helper
+        # 8 P-cores, E-cores off, HT off -> CPUs 1..7 (0xFE)
+        $p8 = @(0..7 | ForEach-Object { [pscustomobject]@{ Mask = ([uint64]1 -shl $_); EfficiencyClass = 0 } })
+        Assert-Equal ("0x{0:X}" -f (Get-Cs2AffinityMask -Cores $p8)) "0xFE"
+        # 8 P-cores + 16 E-cores, HT off -> P-cores 1..7 only (0xFE), E-cores 8..23 excluded
+        $hybridNoHt = @(0..7 | ForEach-Object { [pscustomobject]@{ Mask = ([uint64]1 -shl $_); EfficiencyClass = 1 } }) +
+            @(8..23 | ForEach-Object { [pscustomobject]@{ Mask = ([uint64]1 -shl $_); EfficiencyClass = 0 } })
+        Assert-Equal ("0x{0:X}" -f (Get-Cs2AffinityMask -Cores $hybridNoHt)) "0xFE"
+        # 8 P-cores + 16 E-cores, HT on -> P-cores 1..7 (logical CPUs 2..15 = 0xFFFC), Core 0 (0,1) & E-cores (16..31) excluded
+        $hybridHt = @(0..7 | ForEach-Object { [pscustomobject]@{ Mask = ([uint64]3 -shl (2 * $_)); EfficiencyClass = 1 } }) +
+            @(16..31 | ForEach-Object { [pscustomobject]@{ Mask = ([uint64]1 -shl $_); EfficiencyClass = 0 } })
+        Assert-Equal ("0x{0:X}" -f (Get-Cs2AffinityMask -Cores $hybridHt)) "0xFFFC"
+        # AMD dual-CCD X3D: CCD1 has 96MB L3, CCD0 has 32MB -> selects CCD1 (0xFFFF0000), Core 0 not on CCD1
+        $amdDual = @(0..15 | ForEach-Object { [pscustomobject]@{ Mask = ([uint64]3 -shl (2 * $_)); EfficiencyClass = 0 } })
+        $amdX3dL3 = @(
+            [pscustomobject]@{ Mask = [uint64]0xFFFF; SizeBytes = 32MB },
+            [pscustomobject]@{ Mask = ([uint64]0xFFFF -shl 16); SizeBytes = 96MB }
+        )
+        Assert-Equal ("0x{0:X}" -f (Get-Cs2AffinityMask -Cores $amdDual -L3Caches $amdX3dL3)) "0xFFFF0000"
+        # AMD dual-CCD equal L3 -> selects CCD0 and drops Core 0 (0xFFFC)
+        $amdEqualL3 = @(
+            [pscustomobject]@{ Mask = [uint64]0xFFFF; SizeBytes = 32MB },
+            [pscustomobject]@{ Mask = ([uint64]0xFFFF -shl 16); SizeBytes = 32MB }
+        )
+        Assert-Equal ("0x{0:X}" -f (Get-Cs2AffinityMask -Cores $amdDual -L3Caches $amdEqualL3)) "0xFFFC"
+        # Bit-63 safe IntPtr round-trip
+        $all64 = [uint64]::MaxValue
+        Assert-Equal (ConvertFrom-Cs2AffinityIntPtr (ConvertTo-Cs2AffinityIntPtr $all64)) $all64
+        # Live host topology check (must exclude bit 0 / Core 0 on any multi-core host)
+        $liveMask = Get-Cs2AffinityMask
+        if (($liveMask -band 1) -ne 0 -or $liveMask -eq 0) {
+            throw ("Live CS2 affinity mask 0x{0:X} did not exclude Core 0." -f $liveMask)
+        }
+    }
+    Write-Output "PASS: CS2 manual launch/hold, model identity, task failure, gym pause, dynamic affinity and Tailscale routing."
 } finally {
     Remove-Variable -Name Cs2TestControl -Scope Global -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force

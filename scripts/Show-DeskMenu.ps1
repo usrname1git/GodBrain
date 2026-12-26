@@ -12,7 +12,7 @@ param(
     [switch]$Status,
     [switch]$ControlPanelHost,
     [switch]$NewInstance,
-    [ValidateSet('Status', 'Model', 'Ask', 'Lyrics', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay', 'Voice')]
+    [ValidateSet('Status', 'Model', 'Ask', 'Lyrics', 'Monitor', 'SamsungMonitor', 'Layouts', 'AirPlay', 'Voice', 'Gaming')]
     [string]$CaptureView,
     [string]$CapturePng,
     [switch]$StatusSnapshot,
@@ -50,6 +50,7 @@ $mouthHelper = Join-Path $PSScriptRoot "GodBrain-Mouth.ps1"
 if (Test-Path -LiteralPath $mouthHelper) { . $mouthHelper }
 . (Join-Path $PSScriptRoot "GodBrain-HostServices.ps1")
 . (Join-Path $PSScriptRoot "GodBrain-DeskModel.ps1")
+. (Join-Path $PSScriptRoot "GodBrain-DeskGames.ps1")
 . (Join-Path $PSScriptRoot "GodBrain-DeskMonitor.ps1")
 . (Join-Path $PSScriptRoot "GodBrain-DisplayProfiles.ps1")
 . (Join-Path $PSScriptRoot "GodBrain-AirPlay.ps1")
@@ -527,6 +528,10 @@ function Invoke-HostServiceCore([string]$Name, [string]$Action) {
             return [pscustomobject]@{ Succeeded = $false; Message = $_.Exception.Message; Title = "RustDesk" }
         }
     }
+    if ($Action -eq "start" -and $Name -ne "RustDesk" -and (Get-ServiceWord $Name) -eq "running") {
+        if ($hold) { Set-Content -LiteralPath (Join-Path $Repo "logs\$hold-pause.txt") -Value "off" }
+        return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = $Name }
+    }
     $wsudo = "C:\Tools\TeamM2\wsudo.exe"
     if (-not (Test-Path -LiteralPath $wsudo)) {
         return [pscustomobject]@{ Succeeded = $false; Message = "Need $wsudo to $Action $Name"; Title = $Name }
@@ -540,7 +545,11 @@ function Invoke-HostServiceCore([string]$Name, [string]$Action) {
         @("-A", "-w", "sc.exe", $Action, $Name)
     }
     $proc = Start-Process -FilePath $wsudo -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-    if ($proc.ExitCode -ne 0) {
+    $alreadyInTargetState = ($Name -ne "RustDesk") -and (
+        ($Action -eq "start" -and $proc.ExitCode -eq 1056) -or
+        ($Action -eq "stop" -and $proc.ExitCode -eq 1062)
+    )
+    if ($proc.ExitCode -ne 0 -and -not $alreadyInTargetState) {
         $message = "Could not $Action $Name (exit $($proc.ExitCode))."
         if ($Name -eq "RustDesk" -and $Action -eq "start") {
             $receiptPath = Join-Path $Repo "logs\last-rustdesk-start.json"
@@ -1243,11 +1252,19 @@ function Invoke-LibrespotCore([string]$Action) {
         return [pscustomobject]@{ Succeeded = $true; Message = "librespot is already running (PID $($existing[0].ProcessId))."; Title = "librespot" }
     }
     [void][IO.Directory]::CreateDirectory($cacheDir)
+    $wasapiSinkExe = Join-Path $Repo "godbrain_core\cpp_tools\wasapi-sink.exe"
     $lsArgs = @(
         "--name", "GodBrain",
         "--device-type", "computer",
-        "--bitrate", "320",
-        "--backend", "rodio",
+        "--bitrate", "320"
+    )
+    if (Test-Path -LiteralPath $wasapiSinkExe) {
+        $shellSink = "'" + ($wasapiSinkExe -replace "'", "'\''") + "' --format f32 --rate 44100 --channels 2"
+        $lsArgs += @("--backend", "subprocess", "--format", "F32", "--device", $shellSink)
+    } else {
+        $lsArgs += @("--backend", "rodio")
+    }
+    $lsArgs += @(
         "--cache", $cacheDir,
         "--cache-size-limit", "2G",
         "--zeroconf-backend", "libmdns",
@@ -1262,7 +1279,14 @@ function Invoke-LibrespotCore([string]$Action) {
     }
     $log = Join-Path $cacheDir "librespot.log"
     $err = Join-Path $cacheDir "librespot.err.log"
-    $p = Start-Process -FilePath $exe -ArgumentList $lsArgs -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+    $quotedLsArgs = ($lsArgs | ForEach-Object {
+        $v = [string]$_
+        if ([string]::IsNullOrEmpty($v) -or $v -match '[\s"]') {
+            $esc = ($v -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            "`"$esc`""
+        } else { $v }
+    }) -join ' '
+    $p = Start-Process -FilePath $exe -ArgumentList $quotedLsArgs -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
     Start-Sleep -Milliseconds 400
     if ($p.HasExited -and $p.ExitCode -ne 0) {
         $detail = if (Test-Path -LiteralPath $err) { (Get-Content -LiteralPath $err -Tail 5 | Out-String).Trim() } else { "exit $($p.ExitCode)" }
@@ -1308,6 +1332,23 @@ function Invoke-DeskActionRequest($Request) {
         }
         "librespot" {
             return Invoke-LibrespotCore ([string]$Request.Action)
+        }
+        "game_launch" {
+            $gameId = [string]$Request.GameId
+            $catalog = @(Read-DeskGameCatalog -RepoRoot $Repo)
+            $entry = $catalog | Where-Object { $_.id -ceq $gameId } | Select-Object -First 1
+            if (-not $entry) { throw "Game not found in catalog: $gameId" }
+            $settingsPath = Get-DeskGamesSettingsPath $Repo
+            $saved = Read-DeskGameSettings $settingsPath
+            $profile = Get-DeskGameEffectiveProfile -Game $entry -Profiles $saved.profiles
+            if ($null -ne $Request.PauseGodBrain) { $profile.pause_godbrain = [bool]$Request.PauseGodBrain }
+            if ($null -ne $Request.KeepTailscale) { $profile.keep_tailscale = [bool]$Request.KeepTailscale }
+            if ($null -ne $Request.ExcludeCore0) { $profile.exclude_core0 = [bool]$Request.ExcludeCore0 }
+            if ($Request.LaunchMode -in @("launcher", "direct")) { $profile.launch_mode = [string]$Request.LaunchMode }
+            return Start-DeskGame -RepoRoot $Repo -Game $entry -Profile $profile
+        }
+        "release_gaming_hold" {
+            return Invoke-EnableDeskAfterCs2Core
         }
         default { throw "Unsupported desk action: $kind" }
     }
@@ -2103,6 +2144,7 @@ $pageDisplayLayouts = New-Page
 $pageShare = New-Page
 $pageVoice = New-Page
 $pageMedia = New-Page
+$pageGames = New-Page
 $pages.Status = $pageStatus
 $pages.Model = $pageModel
 $pages.Ask = $pageAsk
@@ -2114,6 +2156,7 @@ $pages.Layouts = $pageDisplayLayouts
 $pages.Share = $pageShare
 $pages.Voice = $pageVoice
 $pages.Media = $pageMedia
+$pages.Gaming = $pageGames
 
 $script:railMarks = @()
 $script:railTip = New-Object System.Windows.Forms.ToolTip
@@ -2152,6 +2195,7 @@ function Show-Page([string]$name) {
         $item.Button.ForeColor = $(if ($on) { $ink } else { $mute })
     }
     if ($name -eq "Model" -and $script:modelReasoning) { Show-DeskReasoningPreference }
+    if ($name -eq "Gaming" -and (Get-Command Refresh-DeskGameHoldLine -ErrorAction SilentlyContinue)) { Refresh-DeskGameHoldLine }
     if ($script:micMark) { $script:micMark.Visible = ($name -eq "Voice") }
     if (-not $CaptureView -and $name -eq "Voice") { Refresh-VoicePageState }
     if (-not $CaptureView -and $name -eq "Lyrics" -and (Get-Command Refresh-LyricsLibrary -ErrorAction SilentlyContinue)) { Refresh-LyricsLibrary }
@@ -2203,6 +2247,7 @@ $rail.Controls.Add($script:micRail)
 $script:micTip = New-Object System.Windows.Forms.ToolTip
 
 Add-Rail "Media" ([char]0xE896) 392
+Add-Rail "Gaming" ([char]0xE7FC) 440
 
 $exitRail = New-Object System.Windows.Forms.Button
 $exitRail.Text = [char]0xE7E8
@@ -2211,7 +2256,7 @@ $exitRail.FlatStyle = "Flat"
 $exitRail.FlatAppearance.BorderSize = 0
 $exitRail.BackColor = $railBg
 $exitRail.ForeColor = $mute
-$exitRail.Location = New-Object System.Drawing.Point(6, 440)
+$exitRail.Location = New-Object System.Drawing.Point(6, 488)
 $exitRail.Size = New-Object System.Drawing.Size(40, 36)
 $exitRail.Cursor = [System.Windows.Forms.Cursors]::Hand
 $exitRail.Add_Click({
@@ -2354,6 +2399,7 @@ function Update-DeskAction {
     } catch {
         [System.Windows.Forms.MessageBox]::Show($_.Exception.GetBaseException().Message, $title)
     } finally {
+        if (Get-Command Refresh-DeskGameHoldLine -ErrorAction SilentlyContinue) { Refresh-DeskGameHoldLine }
         Update-Status
     }
     if ($promptStopModel) {
@@ -3265,6 +3311,298 @@ foreach ($dropTarget in @($pageMedia, $script:mediaFileBox, $script:mediaLogBox)
     $dropTarget.Add_DragDrop($mediaDragDrop)
 }
 
+Add-Head $pageGames "Gaming" 16
+$gameHint = New-Object System.Windows.Forms.Label
+$gameHint.UseMnemonic = $false
+$gameHint.Text = "Auto-scans Steam & Battle.net (+ custom .exe). Pick a game and Launch."
+$gameHint.ForeColor = $mute
+$gameHint.Location = New-Object System.Drawing.Point(20, 52)
+$gameHint.Size = New-Object System.Drawing.Size(($script:pageW - 40), 22)
+$pageGames.Controls.Add($gameHint)
+
+$script:gameButtons = @{}
+$script:gameCatalog = @()
+$script:gamePick = ""
+$script:gameSettingsPath = Get-DeskGamesSettingsPath $Repo
+$script:gameCustomPath = Get-DeskGamesCustomPath $Repo
+$script:gameProfiles = @{}
+$script:gameSyncingUi = $false
+try {
+    $loadedGames = Read-DeskGameSettings $script:gameSettingsPath
+    $script:gameProfiles = $loadedGames.profiles
+    $script:gamePick = $loadedGames.selected_game
+} catch {
+    $script:gameProfiles = @{}
+}
+
+$script:gameCatalogGrid = [System.Windows.Forms.Panel]::new()
+$script:gameCatalogGrid.Location = [Drawing.Point]::new(16, 76)
+$script:gameCatalogGrid.Size = [Drawing.Size]::new(568, 138)
+$script:gameCatalogGrid.AutoScroll = $true
+$script:gameCatalogGrid.BackColor = $bg
+$pageGames.Controls.Add($script:gameCatalogGrid)
+
+$script:gameStatusLabel = [System.Windows.Forms.Label]::new()
+$script:gameStatusLabel.ForeColor = $mute
+$script:gameStatusLabel.Location = [Drawing.Point]::new(20, 566)
+$script:gameStatusLabel.Size = [Drawing.Size]::new(556, 22)
+$pageGames.Controls.Add($script:gameStatusLabel)
+
+function Refresh-DeskGameHoldLine {
+    if (-not $script:gameStatusLabel) { return }
+    try {
+        $cs2Line = Get-Cs2DeskLine
+        $script:gameStatusLabel.Text = "Gaming hold: $cs2Line   (Manual resume only — never auto-resumes on game exit.)"
+    } catch {
+        $script:gameStatusLabel.Text = "Gaming hold: unread"
+    }
+}
+
+function Get-SelectedDeskGame {
+    if (-not $script:gamePick) { return $null }
+    return ($script:gameCatalog | Where-Object { $_.id -ceq $script:gamePick } | Select-Object -First 1)
+}
+
+function Save-CurrentDeskGameControls {
+    if ($script:gameSyncingUi) { return }
+    $entry = Get-SelectedDeskGame
+    if (-not $entry -or -not $script:gamePauseBox) { return }
+    $modeVal = if ($script:gameLaunchModeBox.SelectedIndex -eq 1 -or $entry.source -ceq "Custom") { "direct" } else { "launcher" }
+    $script:gameProfiles[[string]$entry.id] = @{
+        pause_godbrain = [bool]$script:gamePauseBox.Checked
+        keep_tailscale = [bool]$script:gameKeepTsBox.Checked
+        exclude_core0  = [bool]$script:gameCore0Box.Checked
+        launch_mode    = $modeVal
+    }
+    try {
+        Save-DeskGameSettings -Path $script:gameSettingsPath -SelectedGame ([string]$entry.id) -Profiles $script:gameProfiles
+    } catch {}
+    Show-DeskGameDetails
+}
+
+function Show-DeskGameDetails {
+    if (-not $script:gameDetailBox) { return }
+    $entry = Get-SelectedDeskGame
+    if (-not $entry) {
+        $script:gameDetailBox.Text = "No game selected. Click Reload games or Add .exe."
+        if ($script:gameRemoveBtn) { $script:gameRemoveBtn.Enabled = $false }
+        return
+    }
+    $prof = Get-DeskGameEffectiveProfile -Game $entry -Profiles $script:gameProfiles
+    $script:gameSyncingUi = $true
+    try {
+        $script:gamePauseBox.Checked = [bool]$prof.pause_godbrain
+        $script:gameKeepTsBox.Checked = [bool]$prof.keep_tailscale
+        $script:gameKeepTsBox.Enabled = [bool]$prof.pause_godbrain
+        $script:gameCore0Box.Checked = [bool]$prof.exclude_core0
+        if ($entry.source -ceq "Custom") {
+            $script:gameLaunchModeBox.SelectedIndex = 1
+            $script:gameLaunchModeBox.Enabled = $false
+        } else {
+            $script:gameLaunchModeBox.Enabled = $true
+            $script:gameLaunchModeBox.SelectedIndex = if ($prof.launch_mode -ceq "direct") { 1 } else { 0 }
+        }
+        if ($script:gameRemoveBtn) { $script:gameRemoveBtn.Enabled = [bool]$entry.removable }
+    } finally {
+        $script:gameSyncingUi = $false
+    }
+
+    $cmdLine = ""
+    try {
+        $plan = Get-DeskGameLaunchPlan -Game $entry -Profile $prof
+        $argStr = if ($plan.ArgumentList.Count -gt 0) { " " + ($plan.ArgumentList -join " ") } else { "" }
+        $cmdLine = "`"$($plan.FilePath)`"$argStr"
+    } catch {
+        $cmdLine = "Unavailable: $($_.Exception.Message)"
+    }
+    $exeDisplay = if ($entry.exe_path) { [string]$entry.exe_path } else { "(not detected)" }
+    $dirDisplay = if ($entry.install_dir) { [string]$entry.install_dir } else { "(unknown)" }
+    $script:gameDetailBox.Text = @(
+        "Title  : $($entry.label) [$($entry.source)]"
+        "Folder : $dirDisplay"
+        "Direct : $exeDisplay"
+        "Launch : $cmdLine"
+    ) -join "`r`n"
+    Refresh-DeskGameHoldLine
+}
+
+function Set-GamePick([string]$GameId) {
+    $script:gamePick = $GameId
+    foreach ($key in @($script:gameButtons.Keys)) {
+        Paint-Button $script:gameButtons[$key] ($key -ceq $GameId)
+    }
+    Show-DeskGameDetails
+    try {
+        Save-DeskGameSettings -Path $script:gameSettingsPath -SelectedGame $GameId -Profiles $script:gameProfiles
+    } catch {}
+}
+
+function Add-GamePick([string]$key, [string]$text, [int]$x, [int]$y, [int]$w, [System.Windows.Forms.Control]$Container = $script:gameCatalogGrid) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text
+    $b.Tag = $key
+    $b.Location = New-Object System.Drawing.Point($x, $y)
+    $b.Size = New-Object System.Drawing.Size($w, 34)
+    $b.Add_Click({
+        param($sender, $e)
+        Set-GamePick ([string]$sender.Tag)
+    })
+    $Container.Controls.Add($b)
+    $script:gameButtons[$key] = $b
+}
+
+function Rebuild-DeskGameButtons {
+    $script:gameCatalogGrid.Controls.Clear()
+    $script:gameButtons = @{}
+    $entries = @()
+    try { $entries = @(Read-DeskGameCatalog -RepoRoot $Repo) } catch { $entries = @() }
+    $script:gameCatalog = $entries
+    $idx = 0
+    foreach ($entry in $entries) {
+        $col = $idx % 2
+        $row = [int][math]::Floor($idx / 2)
+        $x = if ($col -eq 0) { 4 } else { 288 }
+        $y = 2 + ($row * 44)
+        $tag = if ($entry.source -ceq "Battle.net") { "B.net" } else { [string]$entry.source }
+        Add-GamePick ([string]$entry.id) ("{0}  [{1}]" -f $entry.label, $tag) $x $y 272 $script:gameCatalogGrid
+        $idx++
+    }
+    if ($entries.Count -eq 0) {
+        $empty = [System.Windows.Forms.Label]::new()
+        $empty.Text = "No Steam or Battle.net games discovered. Click Add .exe to register a game."
+        $empty.ForeColor = $mute
+        $empty.Location = [Drawing.Point]::new(6, 10)
+        $empty.Size = [Drawing.Size]::new(540, 24)
+        $script:gameCatalogGrid.Controls.Add($empty)
+    }
+    if ($script:gamePick -and $script:gameButtons.ContainsKey($script:gamePick)) {
+        Set-GamePick $script:gamePick
+    } elseif ($entries.Count -gt 0) {
+        Set-GamePick ([string]$entries[0].id)
+    } else {
+        $script:gamePick = ""
+        Show-DeskGameDetails
+    }
+}
+
+Add-Button $pageGames "Launch Game" 216 16 164 {
+    $entry = Get-SelectedDeskGame
+    if (-not $entry) {
+        [System.Windows.Forms.MessageBox]::Show("Select a game first.", "Gaming")
+        return
+    }
+    Save-CurrentDeskGameControls
+    $prof = Get-DeskGameEffectiveProfile -Game $entry -Profiles $script:gameProfiles
+    $req = [pscustomobject]@{
+        Kind          = "game_launch"
+        GameId        = [string]$entry.id
+        PauseGodBrain = [bool]$prof.pause_godbrain
+        KeepTailscale = [bool]$prof.keep_tailscale
+        ExcludeCore0  = [bool]$prof.exclude_core0
+        LaunchMode    = [string]$prof.launch_mode
+        Title         = [string]$entry.label
+    }
+    $script:gameStatusLabel.Text = "Launching $($entry.label)..."
+    Start-DeskAction $req $rowCs2 "Launching $($entry.label)..."
+} $true
+
+Add-Button $pageGames "Reload games" 392 16 184 {
+    Rebuild-DeskGameButtons
+} $false
+
+Add-Button $pageGames "Add .exe" 20 222 120 {
+    $dlg = [System.Windows.Forms.OpenFileDialog]::new()
+    $dlg.Title = "Select Game Executable"
+    $dlg.Filter = "Game Executable (*.exe)|*.exe"
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileName) {
+        try {
+            $newId = Add-DeskCustomGame -Path $script:gameCustomPath -ExePath $dlg.FileName
+            $script:gamePick = $newId
+            Rebuild-DeskGameButtons
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Gaming")
+        }
+    }
+} $false 28
+
+Add-Button $pageGames "Remove custom" 150 222 138 {
+    $entry = Get-SelectedDeskGame
+    if (-not $entry -or -not $entry.removable) { return }
+    Remove-DeskCustomGame -Path $script:gameCustomPath -GameId ([string]$entry.id)
+    $script:gamePick = ""
+    Rebuild-DeskGameButtons
+} $false 28
+$script:gameRemoveBtn = $pageGames.Controls[$pageGames.Controls.Count - 1]
+
+Add-Button $pageGames "Release Gaming Hold" 392 222 184 {
+    try {
+        if (Get-Command Test-Cs2Running -ErrorAction SilentlyContinue) {
+            if (Test-Cs2Running) {
+                [System.Windows.Forms.MessageBox]::Show("CS2 is currently running. Close the game before releasing the hold.", "Gaming")
+                return
+            }
+        }
+        $script:gameStatusLabel.Text = "Releasing gaming hold..."
+        Start-DeskAction ([pscustomobject]@{ Kind = "release_gaming_hold"; Title = "Gaming" }) $rowCs2 "Releasing hold..."
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Gaming")
+    }
+} $false 28
+
+$gameModeLbl = [System.Windows.Forms.Label]::new()
+$gameModeLbl.Text = "Launch mode"
+$gameModeLbl.ForeColor = $mute
+$gameModeLbl.Location = [Drawing.Point]::new(20, 266)
+$gameModeLbl.Size = [Drawing.Size]::new(240, 20)
+$pageGames.Controls.Add($gameModeLbl)
+
+$script:gameLaunchModeBox = [System.Windows.Forms.ComboBox]::new()
+$script:gameLaunchModeBox.DropDownStyle = "DropDownList"
+$script:gameLaunchModeBox.Items.AddRange(@("Launcher (Steam / Battle.net)", "Direct .exe"))
+$script:gameLaunchModeBox.Location = [Drawing.Point]::new(20, 288)
+$script:gameLaunchModeBox.Size = [Drawing.Size]::new(260, 26)
+$script:gameLaunchModeBox.BackColor = $fieldBg
+$script:gameLaunchModeBox.ForeColor = $ink
+$script:gameLaunchModeBox.Add_SelectedIndexChanged({ Save-CurrentDeskGameControls })
+$pageGames.Controls.Add($script:gameLaunchModeBox)
+
+$script:gamePauseBox = [System.Windows.Forms.CheckBox]::new()
+$script:gamePauseBox.Text = "Pause GodBrain GPU / Gym / Watch before launch"
+$script:gamePauseBox.ForeColor = $ink
+$script:gamePauseBox.Location = [Drawing.Point]::new(20, 326)
+$script:gamePauseBox.Size = [Drawing.Size]::new(540, 24)
+$script:gamePauseBox.Add_CheckedChanged({
+    $script:gameKeepTsBox.Enabled = $script:gamePauseBox.Checked
+    Save-CurrentDeskGameControls
+})
+$pageGames.Controls.Add($script:gamePauseBox)
+
+$script:gameKeepTsBox = [System.Windows.Forms.CheckBox]::new()
+$script:gameKeepTsBox.Text = "Keep Tailscale up during hold (off = full CS2 isolation)"
+$script:gameKeepTsBox.ForeColor = $ink
+$script:gameKeepTsBox.Location = [Drawing.Point]::new(40, 354)
+$script:gameKeepTsBox.Size = [Drawing.Size]::new(520, 24)
+$script:gameKeepTsBox.Add_CheckedChanged({ Save-CurrentDeskGameControls })
+$pageGames.Controls.Add($script:gameKeepTsBox)
+
+$script:gameCore0Box = [System.Windows.Forms.CheckBox]::new()
+$script:gameCore0Box.Text = "Exclude Core 0 (zero-resident OS affinity, no Process Lasso)"
+$script:gameCore0Box.ForeColor = $ink
+$script:gameCore0Box.Location = [Drawing.Point]::new(20, 384)
+$script:gameCore0Box.Size = [Drawing.Size]::new(540, 24)
+$script:gameCore0Box.Add_CheckedChanged({ Save-CurrentDeskGameControls })
+$pageGames.Controls.Add($script:gameCore0Box)
+
+$script:gameDetailBox = [System.Windows.Forms.TextBox]::new()
+$script:gameDetailBox.Multiline = $true
+$script:gameDetailBox.ReadOnly = $true
+$script:gameDetailBox.Location = [Drawing.Point]::new(20, 422)
+$script:gameDetailBox.Size = [Drawing.Size]::new(556, 132)
+Style-Box $script:gameDetailBox
+$pageGames.Controls.Add($script:gameDetailBox)
+
+Rebuild-DeskGameButtons
+
 Add-Head $pageModel "Model" 16
 $modelHint = New-Object System.Windows.Forms.Label
 $modelHint.Text = "Catalog + C:\nvme EXL3 auto-scan. Pick a model and click Switch Now."
@@ -4048,34 +4386,49 @@ Add-Button $pageLyrics "Open Folder" 443 232 133 {
     else { [System.Windows.Forms.MessageBox]::Show("Directory does not exist yet: $dir", "Lyrics") }
 } $false 30
 
+$script:lyrSplit = New-Object System.Windows.Forms.SplitContainer
+$script:lyrSplit.Orientation = [System.Windows.Forms.Orientation]::Vertical
+$script:lyrSplit.Location = New-Object System.Drawing.Point(20, 268)
+$script:lyrSplit.Size = New-Object System.Drawing.Size(($script:pageW - 40), 362)
+$script:lyrSplit.Anchor = "Top, Bottom, Left, Right"
+$script:lyrSplit.SplitterWidth = 8
+$script:lyrSplit.BackColor = [System.Drawing.Color]::FromArgb(30, 46, 74)
+$script:lyrSplit.Panel1.BackColor = $bg
+$script:lyrSplit.Panel2.BackColor = $bg
+$script:lyrSplit.Panel1MinSize = 150
+$script:lyrSplit.Panel2MinSize = 220
+$script:lyrSplit.SplitterDistance = 240
+$pageLyrics.Controls.Add($script:lyrSplit)
+
 $lyrListLbl = New-Object System.Windows.Forms.Label
 $lyrListLbl.Text = "SAVED TRACKS"
 $lyrListLbl.ForeColor = $mute
 $lyrListLbl.Font = New-Object System.Drawing.Font("Segoe UI", 8.2, [System.Drawing.FontStyle]::Bold)
-$lyrListLbl.Location = New-Object System.Drawing.Point(20, 274)
+$lyrListLbl.Location = New-Object System.Drawing.Point(0, 6)
 $lyrListLbl.AutoSize = $true
-$pageLyrics.Controls.Add($lyrListLbl)
+$script:lyrSplit.Panel1.Controls.Add($lyrListLbl)
 
 $script:lyrList = New-Object System.Windows.Forms.ListBox
-$script:lyrList.Location = New-Object System.Drawing.Point(20, 294)
-$script:lyrList.Size = New-Object System.Drawing.Size(204, 336)
-$script:lyrList.Anchor = "Top, Bottom, Left"
+$script:lyrList.Location = New-Object System.Drawing.Point(0, 26)
+$script:lyrList.Size = New-Object System.Drawing.Size($script:lyrSplit.Panel1.Width, ($script:lyrSplit.Panel1.Height - 26))
+$script:lyrList.Anchor = "Top, Bottom, Left, Right"
+$script:lyrList.HorizontalScrollbar = $true
 $script:lyrList.BackColor = $fieldBg
 $script:lyrList.ForeColor = $ink
 $script:lyrList.BorderStyle = "FixedSingle"
 $script:lyrList.Font = New-Object System.Drawing.Font("Segoe UI", 9.2)
-$pageLyrics.Controls.Add($script:lyrList)
+$script:lyrSplit.Panel1.Controls.Add($script:lyrList)
 
 $lyrPrevLbl = New-Object System.Windows.Forms.Label
 $lyrPrevLbl.Text = "PREVIEW"
 $lyrPrevLbl.ForeColor = $mute
 $lyrPrevLbl.Font = New-Object System.Drawing.Font("Segoe UI", 8.2, [System.Drawing.FontStyle]::Bold)
-$lyrPrevLbl.Location = New-Object System.Drawing.Point(234, 274)
+$lyrPrevLbl.Location = New-Object System.Drawing.Point(0, 6)
 $lyrPrevLbl.AutoSize = $true
-$pageLyrics.Controls.Add($lyrPrevLbl)
+$script:lyrSplit.Panel2.Controls.Add($lyrPrevLbl)
 
 $script:LyricsFmtButtons = @{}
-$fmtX = 312
+$fmtX = 78
 foreach ($fmtSpec in @(
     @{ k = "elrc"; lbl = "eLRC"; w = 50 },
     @{ k = "lrc";  lbl = "LRC";  w = 46 },
@@ -4086,7 +4439,7 @@ foreach ($fmtSpec in @(
     $k = $fmtSpec.k
     $fb = New-Object System.Windows.Forms.Button
     $fb.Text = $fmtSpec.lbl
-    $fb.Location = New-Object System.Drawing.Point($fmtX, 269)
+    $fb.Location = New-Object System.Drawing.Point($fmtX, 1)
     $fb.Size = New-Object System.Drawing.Size($fmtSpec.w, 22)
     $fb.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
     Paint-Button $fb ($k -eq $script:LyricsPreviewFmt)
@@ -4097,7 +4450,7 @@ foreach ($fmtSpec in @(
         }
         Show-LyricsPreview
     }.GetNewClosure())
-    $pageLyrics.Controls.Add($fb)
+    $script:lyrSplit.Panel2.Controls.Add($fb)
     $script:LyricsFmtButtons[$k] = $fb
     $fmtX += $fmtSpec.w + 4
 }
@@ -4107,12 +4460,12 @@ $script:lyrPreview.Multiline = $true
 $script:lyrPreview.ReadOnly = $true
 $script:lyrPreview.ScrollBars = "Vertical"
 $script:lyrPreview.WordWrap = $true
-$script:lyrPreview.Location = New-Object System.Drawing.Point(234, 294)
-$script:lyrPreview.Size = New-Object System.Drawing.Size(342, 336)
+$script:lyrPreview.Location = New-Object System.Drawing.Point(0, 26)
+$script:lyrPreview.Size = New-Object System.Drawing.Size($script:lyrSplit.Panel2.Width, ($script:lyrSplit.Panel2.Height - 26))
 $script:lyrPreview.Anchor = "Top, Bottom, Left, Right"
 $script:lyrPreview.Font = New-Object System.Drawing.Font("Consolas", 9)
 Style-Box $script:lyrPreview
-$pageLyrics.Controls.Add($script:lyrPreview)
+$script:lyrSplit.Panel2.Controls.Add($script:lyrPreview)
 
 function Show-LyricsPreview {
     $st = Get-LyricsStatePath
