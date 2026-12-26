@@ -1178,8 +1178,10 @@ bool store_ingest(
     // On committed-run retries, recover claim OIDs so contradiction sweep still completes idempotently.
     if (staged_claims.empty() && !payload.claims.empty()) {
         mongoc_collection_t* nodes = coll(h, "knowledge_nodes");
+        std::map<std::string, bool> seen_stable;
         for (const Claim& claim : payload.claims) {
             const std::string stable = claim_stable_id(claim);
+            if (!seen_stable.insert({stable, true}).second) continue;
             bson_t fq = BSON_INITIALIZER;
             BSON_APPEND_UTF8(&fq, "stable_id", stable.c_str());
             BSON_APPEND_UTF8(&fq, "version", "v1");
@@ -1193,8 +1195,14 @@ bool store_ingest(
                     staged_claims.push_back(StagedClaimInfo{hex, claim.type, claim.content});
                 }
             }
+            bson_error_t rerr{};
+            const bool failed = mongoc_cursor_error(cur, &rerr);
             mongoc_cursor_destroy(cur);
             bson_destroy(&fq);
+            if (failed) {
+                mongoc_collection_destroy(nodes);
+                return bson_ok(false, rerr, err, "recover staged claim");
+            }
         }
         mongoc_collection_destroy(nodes);
     }
@@ -1390,15 +1398,27 @@ bool store_stale_pins(
                 if (err) *err = jerr;
                 return false;
             }
-        } else if (!sync_projected_node_status(h->client, h->db_name, oid, kStatusStale, err)) {
-            mongoc_cursor_destroy(cur);
-            mongoc_collection_destroy(nodes);
-            bson_destroy(&filter);
-            bson_destroy(&in_arr);
-            bson_destroy(&in);
-            bson_destroy(&opts);
-            if (err) *err = std::string("RAG status sync failed: ") + *err;
-            return false;
+        } else {
+            if (!sync_projected_node_status(h->client, h->db_name, oid, kStatusStale, err)) {
+                mongoc_cursor_destroy(cur);
+                mongoc_collection_destroy(nodes);
+                bson_destroy(&filter);
+                bson_destroy(&in_arr);
+                bson_destroy(&in);
+                bson_destroy(&opts);
+                if (err) *err = std::string("RAG status sync failed: ") + *err;
+                return false;
+            }
+            if (!dependency_cascade_stale(
+                    h->client, h->db_name, hex, "upstream transitioned to stale", nullptr, err)) {
+                mongoc_cursor_destroy(cur);
+                mongoc_collection_destroy(nodes);
+                bson_destroy(&filter);
+                bson_destroy(&in_arr);
+                bson_destroy(&in);
+                bson_destroy(&opts);
+                return false;
+            }
         }
         ++stale;
     }
