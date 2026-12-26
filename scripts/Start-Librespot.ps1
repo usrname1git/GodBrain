@@ -5,6 +5,7 @@
 param(
     [string]$Name = "GodBrain",
     [ValidateSet("96", "160", "320")][string]$Bitrate = "320",
+    [ValidateSet("wasapi", "rodio")][string]$Backend = "wasapi",
     [string]$CacheDir = "C:\nvme\librespot-cache",
     [string]$ExePath = "C:\Tools\librespot\bin\librespot.exe",
     [int]$InitialVolume = 100,
@@ -60,11 +61,22 @@ if ($existing.Count -gt 0) {
 [void][IO.Directory]::CreateDirectory($CacheDir)
 $py = (Get-Command python -ErrorAction SilentlyContinue).Source
 $eventScript = Join-Path $PSScriptRoot "librespot_event.py"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$wasapiSinkExe = Join-Path $repoRoot "godbrain_core\cpp_tools\wasapi-sink.exe"
+$useWasapiSink = ($Backend -eq "wasapi") -and (Test-Path -LiteralPath $wasapiSinkExe)
+
 $args = @(
     "--name", $Name,
     "--device-type", "computer",
-    "--bitrate", $Bitrate,
-    "--backend", "rodio",
+    "--bitrate", $Bitrate
+)
+if ($useWasapiSink) {
+    $shellSink = "'" + ($wasapiSinkExe -replace "'", "'\''") + "' --format f32 --rate 44100 --channels 2"
+    $args += @("--backend", "subprocess", "--format", "F32", "--device", $shellSink)
+} else {
+    $args += @("--backend", "rodio")
+}
+$args += @(
     "--cache", $CacheDir,
     "--cache-size-limit", "2G",
     "--zeroconf-backend", "libmdns",

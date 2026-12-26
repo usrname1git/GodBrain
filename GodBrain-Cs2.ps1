@@ -77,6 +77,15 @@ function Test-GodBrainTaskExists([string]$Name) {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Test-Cs2ProcessElevated {
+    try {
+        return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
 function Set-GodBrainTaskEnabled([string]$Name, [bool]$Enable) {
     if (-not (Test-GodBrainTaskExists $Name)) {
         Write-Host "cs2: task $Name is not installed; skipped"
@@ -84,7 +93,17 @@ function Set-GodBrainTaskEnabled([string]$Name, [bool]$Enable) {
     }
     $flag = if ($Enable) { "/ENABLE" } else { "/DISABLE" }
     $out = & schtasks.exe /Change /TN $Name $flag 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "cs2: task $Name $flag failed: $($out -join ' ')" }
+    if ($LASTEXITCODE -eq 0) { return }
+    $msg = ($out -join ' ').Trim()
+    $wsudo = "C:\Tools\TeamM2\wsudo.exe"
+    if ($msg -match 'Access is denied' -and -not (Test-Cs2ProcessElevated) -and (Test-Path -LiteralPath $wsudo -PathType Leaf)) {
+        $proc = Start-Process -FilePath $wsudo -ArgumentList @(
+            "-A", "-w", "$env:SystemRoot\System32\schtasks.exe", "/Change", "/TN", $Name, $flag
+        ) -WindowStyle Hidden -Wait -PassThru
+        if ($proc.ExitCode -eq 0) { return }
+        throw "cs2: task $Name $flag failed via wsudo (exit $($proc.ExitCode)): $msg"
+    }
+    throw "cs2: task $Name $flag failed: $msg"
 }
 
 function Enable-InstalledGodBrainLogon {
@@ -226,16 +245,10 @@ function Get-TailscaleExe {
     return $null
 }
 
-function ConvertTo-Cs2WindowsArgument([string]$Argument) {
-    # Windows argv: double backslashes before quotes and the closing delimiter.
-    $escaped = [regex]::Replace($Argument, '(\\*)"', '$1$1\"')
-    return '"' + [regex]::Replace($escaped, '(\\+)$', '$1$1') + '"'
-}
-
 # Never logout, --reset, or stop the Windows service.
 function Invoke-TailscaleCs2([string]$Exe, [string[]]$TsArgs, [int]$TimeoutMilliseconds = 10000) {
     $info = [Diagnostics.ProcessStartInfo]::new($Exe)
-    $info.Arguments = ($TsArgs | ForEach-Object { ConvertTo-Cs2WindowsArgument $_ }) -join " "
+    foreach ($argument in $TsArgs) { $info.ArgumentList.Add($argument) }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -287,7 +300,365 @@ function Set-TailscaleForCs2([bool]$Up) {
     }
 }
 
-function Suspend-GodBrainForCs2([string]$RepoRoot) {
+function Stop-Cs2AuxiliaryServices([string]$RepoRoot) {
+    # RustDesk: persist pause hold, stop service if running, stop verified app processes.
+    $rdPause = Join-Path $RepoRoot "logs\rustdesk-pause.txt"
+    $logsDir = Split-Path $rdPause -Parent
+    if (-not (Test-Path -LiteralPath $logsDir)) {
+        New-Item -ItemType Directory -Path $logsDir | Out-Null
+    }
+    $rdSvc = Get-Service -Name "RustDesk" -ErrorAction SilentlyContinue
+    if ($rdSvc) {
+        Set-Content -LiteralPath $rdPause -Value "on" -Encoding ascii
+        if ($rdSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            Write-Host "cs2: stopping RustDesk service"
+            try {
+                Stop-Service -Name "RustDesk" -Force -ErrorAction Stop
+            } catch {
+                $wsudo = "C:\Tools\TeamM2\wsudo.exe"
+                if (-not (Test-Cs2ProcessElevated) -and (Test-Path -LiteralPath $wsudo -PathType Leaf)) {
+                    $proc = Start-Process -FilePath $wsudo -ArgumentList @("-A", "-w", "sc.exe", "stop", "RustDesk") -WindowStyle Hidden -Wait -PassThru
+                    if ($proc.ExitCode -ne 0) { throw }
+                } else {
+                    throw
+                }
+            }
+        }
+    }
+    $hostSvcHelper = Join-Path $RepoRoot "scripts\GodBrain-HostServices.ps1"
+    if (Test-Path -LiteralPath $hostSvcHelper) {
+        . $hostSvcHelper
+        if (@(Get-GodBrainRustDeskProcesses).Count -gt 0) {
+            Set-Content -LiteralPath $rdPause -Value "on" -Encoding ascii
+            Stop-GodBrainRustDeskApp
+        }
+    }
+    # ClipShare: stop native ingress first (when configured), then media service.
+    $csHelper = Join-Path $RepoRoot "scripts\GodBrain-ClipShare.ps1"
+    if (Test-Path -LiteralPath $csHelper) {
+        . $csHelper
+        $csRoot = Get-GodBrainClipShareRoot
+        $csExe = Join-Path $csRoot "build\Release\clipshare.exe"
+        if (Test-Path -LiteralPath $csExe -PathType Leaf) {
+            $ingressCfg = Join-Path $csRoot "local\ingress\native-settings.json"
+            if (Test-Path -LiteralPath $ingressCfg -PathType Leaf) {
+                $ingressExe = Join-Path $csRoot "build\Release\clipshare-ingress.exe"
+                if (Test-Path -LiteralPath $ingressExe -PathType Leaf) {
+                    Write-Host "cs2: stopping ClipShare ingress"
+                    $null = Invoke-GodBrainClipShareCommand -Command "stop" -Ingress
+                }
+            }
+            Write-Host "cs2: stopping ClipShare media"
+            $null = Invoke-GodBrainClipShareCommand -Command "stop"
+        }
+    }
+}
+
+function Get-Cs2CpuTopologyType {
+    if (-not ("GodBrain.Cs2CpuTopology" -as [type])) {
+        Add-Type -IgnoreWarnings -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace GodBrain {
+    public sealed class CoreInfo {
+        public ulong Mask;
+        public byte EfficiencyClass;
+    }
+
+    public sealed class L3Info {
+        public ulong Mask;
+        public uint SizeBytes;
+    }
+
+    public static class Cs2CpuTopology {
+        private const int RelationProcessorCore = 0;
+        private const int RelationCache = 2;
+        private const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetLogicalProcessorInformationEx(
+            int relationshipType, IntPtr buffer, ref uint returnedLength);
+
+        private static IntPtr QueryBuffer(int relation, out uint length) {
+            length = 0;
+            GetLogicalProcessorInformationEx(relation, IntPtr.Zero, ref length);
+            if (length == 0 || Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER) {
+                throw new InvalidOperationException("GetLogicalProcessorInformationEx size query failed (" + relation + ").");
+            }
+            IntPtr buffer = Marshal.AllocHGlobal((int)length);
+            if (!GetLogicalProcessorInformationEx(relation, buffer, ref length)) {
+                Marshal.FreeHGlobal(buffer);
+                throw new InvalidOperationException("GetLogicalProcessorInformationEx failed (" + relation + ").");
+            }
+            return buffer;
+        }
+
+        private static ulong ReadAffinityMask(IntPtr entry, int offset) {
+            return IntPtr.Size == 8
+                ? unchecked((ulong)Marshal.ReadInt64(entry, offset))
+                : (uint)Marshal.ReadInt32(entry, offset);
+        }
+
+        public static CoreInfo[] GetCores() {
+            uint length;
+            IntPtr buffer = QueryBuffer(RelationProcessorCore, out length);
+            try {
+                var cores = new List<CoreInfo>();
+                int offset = 0;
+                while (offset < (int)length) {
+                    IntPtr entry = IntPtr.Add(buffer, offset);
+                    int relationship = Marshal.ReadInt32(entry, 0);
+                    int size = Marshal.ReadInt32(entry, 4);
+                    if (size <= 0) break;
+                    if (relationship == RelationProcessorCore) {
+                        // PROCESSOR_RELATIONSHIP at +8: EfficiencyClass +9, GroupCount +30, GroupMask[0].Mask +32, Group +(32+IntPtr.Size)
+                        byte eff = Marshal.ReadByte(entry, 9);
+                        ushort groupCount = (ushort)Marshal.ReadInt16(entry, 30);
+                        if (groupCount > 0) {
+                            ushort group = (ushort)Marshal.ReadInt16(entry, 32 + IntPtr.Size);
+                            if (group == 0) {
+                                ulong mask = ReadAffinityMask(entry, 32);
+                                if (mask != 0) {
+                                    cores.Add(new CoreInfo { Mask = mask, EfficiencyClass = eff });
+                                }
+                            }
+                        }
+                    }
+                    offset += size;
+                }
+                return cores.ToArray();
+            } finally {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        public static L3Info[] GetL3Caches() {
+            uint length;
+            IntPtr buffer = QueryBuffer(RelationCache, out length);
+            try {
+                var caches = new List<L3Info>();
+                int offset = 0;
+                while (offset < (int)length) {
+                    IntPtr entry = IntPtr.Add(buffer, offset);
+                    int relationship = Marshal.ReadInt32(entry, 0);
+                    int size = Marshal.ReadInt32(entry, 4);
+                    if (size <= 0) break;
+                    if (relationship == RelationCache) {
+                        // CACHE_RELATIONSHIP at +8: Level +8, CacheSize +12, GroupMask.Mask +40, Group +(40+IntPtr.Size)
+                        byte level = Marshal.ReadByte(entry, 8);
+                        if (level == 3) {
+                            ushort group = (ushort)Marshal.ReadInt16(entry, 40 + IntPtr.Size);
+                            if (group == 0) {
+                                uint cacheSize = (uint)Marshal.ReadInt32(entry, 12);
+                                ulong mask = ReadAffinityMask(entry, 40);
+                                if (mask != 0) {
+                                    caches.Add(new L3Info { Mask = mask, SizeBytes = cacheSize });
+                                }
+                            }
+                        }
+                    }
+                    offset += size;
+                }
+                return caches.ToArray();
+            } finally {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+    }
+}
+"@
+    }
+}
+
+function Get-Cs2CpuCores {
+    Get-Cs2CpuTopologyType
+    return [GodBrain.Cs2CpuTopology]::GetCores()
+}
+
+function Get-Cs2L3Caches {
+    Get-Cs2CpuTopologyType
+    return [GodBrain.Cs2CpuTopology]::GetL3Caches()
+}
+
+function ConvertTo-Cs2AffinityIntPtr([uint64]$Mask) {
+    if ([IntPtr]::Size -eq 8) {
+        return [IntPtr]::new([BitConverter]::ToInt64([BitConverter]::GetBytes($Mask), 0))
+    }
+    if ($Mask -gt [uint32]::MaxValue) {
+        throw ("cs2: affinity mask 0x{0:X} exceeds 32-bit host width. Run under 64-bit PowerShell." -f $Mask)
+    }
+    return [IntPtr]::new([BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$Mask), 0))
+}
+
+function ConvertFrom-Cs2AffinityIntPtr([IntPtr]$Pointer) {
+    if ([IntPtr]::Size -eq 8) {
+        return [BitConverter]::ToUInt64([BitConverter]::GetBytes($Pointer.ToInt64()), 0)
+    }
+    return [uint64][BitConverter]::ToUInt32([BitConverter]::GetBytes($Pointer.ToInt32()), 0)
+}
+
+function Get-Cs2AffinityMask {
+    param(
+        [object[]]$Cores = $null,
+        [object[]]$L3Caches = $null
+    )
+    $liveQuery = ($null -eq $Cores)
+    if ($liveQuery) {
+        $Cores = @(Get-Cs2CpuCores)
+        if ($null -eq $L3Caches) { $L3Caches = @(Get-Cs2L3Caches) }
+    }
+    if ($Cores.Count -eq 0) { throw "cs2: could not read CPU core topology." }
+
+    # 1. Select P-cores (highest EfficiencyClass) on hybrid CPUs; all cores on uniform CPUs.
+    $maxEff = ($Cores | Measure-Object -Property EfficiencyClass -Maximum).Maximum
+    $selectedCores = @($Cores | Where-Object { $_.EfficiencyClass -eq $maxEff })
+
+    # 2. On multi-CCD CPUs (multiple distinct L3 domains overlapping selected cores), stay on one CCD (largest L3 = X3D CCD).
+    if ($null -ne $L3Caches -and $L3Caches.Count -gt 0) {
+        [uint64]$selectedMask = 0
+        foreach ($c in $selectedCores) { $selectedMask = $selectedMask -bor [uint64]$c.Mask }
+        $relevantL3 = @($L3Caches | Where-Object { ([uint64]$_.Mask -band $selectedMask) -ne 0 })
+        if ($relevantL3.Count -gt 1) {
+            $bestL3 = $relevantL3 |
+                Sort-Object -Property @{ Expression = { $_.SizeBytes }; Descending = $true }, @{ Expression = { [uint64]$_.Mask }; Ascending = $true } |
+                Select-Object -First 1
+            $selectedCores = @($selectedCores | Where-Object { ([uint64]$_.Mask -band [uint64]$bestL3.Mask) -ne 0 })
+        }
+    }
+
+    # 3. Drop physical Core 0 (logical CPU 0 + its HT/SMT sibling if enabled) when present.
+    $finalCores = @($selectedCores | Where-Object { ([uint64]$_.Mask -band [uint64]1) -eq 0 })
+    if ($finalCores.Count -eq 0) { $finalCores = $selectedCores }
+
+    [uint64]$mask = 0
+    foreach ($c in $finalCores) {
+        $mask = $mask -bor [uint64]$c.Mask
+    }
+    return $mask
+}
+
+function Wait-Cs2ProcessName {
+    param(
+        [string]$Name,
+        [int]$Seconds = 45,
+        [int]$PollMilliseconds = 500,
+        [switch]$ReturnProcesses
+    )
+    $deadline = (Get-Date).AddSeconds([Math]::Max(0, $Seconds))
+    do {
+        $procs = @([System.Diagnostics.Process]::GetProcessesByName($Name))
+        if ($procs.Count -gt 0) {
+            if ($ReturnProcesses) { return $procs }
+            foreach ($p in $procs) { $p.Dispose() }
+            return $true
+        }
+        if ($Seconds -le 0 -or (Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    } while ($true)
+    if ($ReturnProcesses) { return @() }
+    return $false
+}
+
+function Set-Cs2ProcessAffinity {
+    param(
+        [int]$TimeoutSeconds = 0,
+        [int]$PollMilliseconds = 500
+    )
+    $mask = Get-Cs2AffinityMask
+    $affinityPtr = ConvertTo-Cs2AffinityIntPtr $mask
+    $procs = @(Wait-Cs2ProcessName -Name "cs2" -Seconds $TimeoutSeconds -PollMilliseconds $PollMilliseconds -ReturnProcesses)
+    if ($procs.Count -eq 0) { return $false }
+    $applied = 0
+    try {
+        foreach ($p in $procs) {
+            try {
+                if ((ConvertFrom-Cs2AffinityIntPtr $p.ProcessorAffinity) -ne $mask) {
+                    $p.ProcessorAffinity = $affinityPtr
+                }
+                Write-Host ("cs2: affinity set pid={0} mask=0x{1:X} (P-cores/primary CCD except Core 0)" -f $p.Id, $mask)
+                $applied++
+            } catch {
+                Write-Warning ("cs2: could not set affinity directly on pid={0}: {1}" -f $p.Id, $_.Exception.Message)
+            }
+        }
+    } finally {
+        foreach ($p in $procs) { $p.Dispose() }
+    }
+    return ($applied -gt 0)
+}
+
+function Start-Cs2WithInheritedAffinity {
+    param(
+        [Parameter(Mandatory = $true)][string]$SteamExe,
+        [int]$AppId = 730,
+        [int]$TimeoutSeconds = 45,
+        [switch]$Direct
+    )
+    $mask = Get-Cs2AffinityMask
+    $affinityPtr = ConvertTo-Cs2AffinityIntPtr $mask
+
+    if ($Direct) {
+        Write-Host ("Start-CS2: launching Steam app {0} (-Direct affinity 0x{1:X})" -f $AppId, $mask)
+        Start-Process -FilePath $SteamExe -ArgumentList @("-applaunch", "$AppId")
+        return (Set-Cs2ProcessAffinity -TimeoutSeconds $TimeoutSeconds)
+    }
+
+    # Default (AC-friendly): inherit affinity from steam.exe, never open a handle to cs2.exe.
+    $steamProcs = @([System.Diagnostics.Process]::GetProcessesByName("steam"))
+    if ($steamProcs.Count -eq 0) {
+        Write-Host "Start-CS2: starting Steam..."
+        Start-Process -FilePath $SteamExe
+        if (-not (Wait-Cs2ProcessName -Name "steam" -Seconds 30)) {
+            throw "Start-CS2: steam.exe did not start in time."
+        }
+        # Allow Steam bootstrapper/updater to settle, then re-query live steam.exe PIDs.
+        Start-Sleep -Seconds 3
+        $steamProcs = @(Wait-Cs2ProcessName -Name "steam" -Seconds 15 -ReturnProcesses)
+        if ($steamProcs.Count -eq 0) { throw "Start-CS2: steam.exe exited during startup." }
+    }
+
+    $savedSteamAffinity = @{}
+    $detected = $false
+    try {
+        try {
+            foreach ($sp in $steamProcs) {
+                $savedSteamAffinity[$sp.Id] = $sp.ProcessorAffinity
+                $sp.ProcessorAffinity = $affinityPtr
+            }
+        } finally {
+            foreach ($sp in $steamProcs) { $sp.Dispose() }
+        }
+
+        Write-Host ("Start-CS2: launching Steam app {0} (inheriting mask 0x{1:X} from steam.exe)" -f $AppId, $mask)
+        Start-Process -FilePath $SteamExe -ArgumentList @("-applaunch", "$AppId")
+
+        if (Wait-Cs2ProcessName -Name "cs2" -Seconds $TimeoutSeconds) {
+            $detected = $true
+            Write-Host ("cs2: detected with inherited mask 0x{0:X}; restoring steam.exe affinity." -f $mask)
+        }
+    } finally {
+        foreach ($pidKey in $savedSteamAffinity.Keys) {
+            $p = $null
+            try {
+                $p = [System.Diagnostics.Process]::GetProcessById($pidKey)
+                $p.ProcessorAffinity = $savedSteamAffinity[$pidKey]
+            } catch {
+                Write-Warning ("cs2: could not restore affinity on steam.exe pid={0}: {1}" -f $pidKey, $_.Exception.Message)
+            } finally {
+                if ($null -ne $p) { $p.Dispose() }
+            }
+        }
+    }
+    return $detected
+}
+
+function Suspend-GodBrainForCs2 {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$RepoRoot,
+        [switch]$KeepTailscale
+    )
     $state = Read-Cs2PauseState $RepoRoot -ForShutdown
     $state.last_seen = (Get-Date).ToUniversalTime().ToString("o")
     $state.paused = $true
@@ -303,7 +674,12 @@ function Suspend-GodBrainForCs2([string]$RepoRoot) {
         try { Set-GodBrainTaskEnabled $name $false } catch { $failures.Add($_.Exception.Message) }
     }
     try { Stop-Cs2GpuRuntimes $RepoRoot } catch { $failures.Add("GPU shutdown: $($_.Exception.Message)") }
-    try { Set-TailscaleForCs2 $false } catch { $failures.Add("Tailscale shutdown: $($_.Exception.Message)") }
+    try { Stop-Cs2AuxiliaryServices $RepoRoot } catch { $failures.Add("aux services: $($_.Exception.Message)") }
+    if (-not $KeepTailscale) {
+        try { Set-TailscaleForCs2 $false } catch { $failures.Add("Tailscale shutdown: $($_.Exception.Message)") }
+    } else {
+        Write-Host "cs2: keeping Tailscale up (per-game preference)"
+    }
     if ($failures.Count -eq 0) {
         $state.suspended = $true
         Write-Cs2PauseState $RepoRoot $state
@@ -315,7 +691,7 @@ function Suspend-GodBrainForCs2([string]$RepoRoot) {
         Write-Cs2PauseState $RepoRoot $state
         throw "cs2: suspension incomplete; backup remains retryable: $($state.last_error)"
     }
-    Write-Host "cs2: models stopped; gym training and Watch/Logon/CS2 backup held for manual resume; Tailscale down"
+    Write-Host "cs2: models, RustDesk and ClipShare stopped; gym training and Watch/Logon/CS2 backup held for manual resume; Tailscale down"
 }
 
 function Clear-GodBrainCs2Pause([string]$RepoRoot) {

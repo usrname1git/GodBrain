@@ -24,6 +24,8 @@ param(
 
     [switch]$AutoSpec,
 
+    [switch]$RealOS,
+
     [string]$Footer = "",
 
     [string]$OutFile = ""
@@ -310,7 +312,7 @@ public static class SystemFlexDisplayMode {
     $uptime = (Get-Date) - $os.LastBootUpTime
     $uptimeText = '{0}d {1}h {2}m' -f ([math]::Floor($uptime.TotalDays)), $uptime.Hours, $uptime.Minutes
 
-    $m['OS'] = $os.Caption
+    $m['OS'] = if ($RealOS) { $os.Caption } else { 'WINNEROS 11 - UNDEFEATED SINCE JULY 27, 1993' }
     $m['Build'] = $buildText
     $m['Installed'] = $os.InstallDate.ToString('yyyy-MM-dd')
     $m['Host'] = $env:COMPUTERNAME

@@ -284,19 +284,39 @@ struct ProcEntry {
     bool active_session = false;
 };
 
-std::map<DWORD, std::string> SnapshotProcesses() {
-    std::map<DWORD, std::string> out;
+struct ProcInfo {
+    std::string name;
+    DWORD parent_pid = 0;
+};
+
+std::map<DWORD, ProcInfo> SnapshotProcesses() {
+    std::map<DWORD, ProcInfo> out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return out;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            out[pe.th32ProcessID] = WideToUtf8(pe.szExeFile);
+            out[pe.th32ProcessID] = {WideToUtf8(pe.szExeFile), pe.th32ParentProcessID};
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
     return out;
+}
+
+void PropagateChildAudioSessions(const std::map<DWORD, ProcInfo>& procs, std::set<DWORD>& active_pids) {
+    std::vector<DWORD> parents;
+    for (DWORD pid : active_pids) {
+        auto it = procs.find(pid);
+        if (it != procs.end() && ToLowerAscii(it->second.name) == "wasapi-sink.exe" && it->second.parent_pid != 0) {
+            if (procs.count(it->second.parent_pid) > 0) {
+                parents.push_back(it->second.parent_pid);
+            }
+        }
+    }
+    for (DWORD ppid : parents) {
+        active_pids.insert(ppid);
+    }
 }
 
 std::set<DWORD> ActiveAudioSessionPids() {
@@ -344,6 +364,7 @@ std::set<DWORD> ActiveAudioSessionPids() {
 int ListAudioProcessesJson() {
     auto procs = SnapshotProcesses();
     auto active_pids = ActiveAudioSessionPids();
+    PropagateChildAudioSessions(procs, active_pids);
     static const std::set<std::string> kKnownPlayers = {
         "librespot.exe", "shairportqt.exe", "spotify.exe", "ncspot.exe", "tuify.exe",
         "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe",
@@ -351,12 +372,15 @@ int ListAudioProcessesJson() {
     };
     std::map<std::string, ProcEntry> dedup;
     for (const auto& kv : procs) {
+        std::string low = ToLowerAscii(kv.second.name);
+        if (low == "wasapi-sink.exe" && procs.count(kv.second.parent_pid) > 0) {
+            continue;
+        }
         bool is_active = active_pids.count(kv.first) > 0;
-        std::string low = ToLowerAscii(kv.second);
         if (is_active || kKnownPlayers.count(low) > 0) {
             auto it = dedup.find(low);
             if (it == dedup.end() || (!it->second.active_session && is_active)) {
-                dedup[low] = {kv.first, kv.second, is_active};
+                dedup[low] = {kv.first, kv.second.name, is_active};
             }
         }
     }
@@ -386,9 +410,10 @@ DWORD FindPidByProcessName(const std::string& target_name) {
     }
     auto procs = SnapshotProcesses();
     auto active_pids = ActiveAudioSessionPids();
+    PropagateChildAudioSessions(procs, active_pids);
     DWORD fallback_pid = 0;
     for (const auto& kv : procs) {
-        if (ToLowerAscii(kv.second) == want) {
+        if (ToLowerAscii(kv.second.name) == want) {
             if (active_pids.count(kv.first) > 0) return kv.first;
             if (fallback_pid == 0) fallback_pid = kv.first;
         }
