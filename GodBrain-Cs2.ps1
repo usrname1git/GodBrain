@@ -318,7 +318,7 @@ function Stop-Cs2AuxiliaryServices([string]$RepoRoot) {
                 $wsudo = "C:\Tools\TeamM2\wsudo.exe"
                 if (-not (Test-Cs2ProcessElevated) -and (Test-Path -LiteralPath $wsudo -PathType Leaf)) {
                     $proc = Start-Process -FilePath $wsudo -ArgumentList @("-A", "-w", "sc.exe", "stop", "RustDesk") -WindowStyle Hidden -Wait -PassThru
-                    if ($proc.ExitCode -ne 0) { throw }
+                    if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 1062) { throw }
                 } else {
                     throw
                 }
@@ -691,7 +691,8 @@ function Suspend-GodBrainForCs2 {
         Write-Cs2PauseState $RepoRoot $state
         throw "cs2: suspension incomplete; backup remains retryable: $($state.last_error)"
     }
-    Write-Host "cs2: models, RustDesk and ClipShare stopped; gym training and Watch/Logon/CS2 backup held for manual resume; Tailscale down"
+    $tsNote = if ($KeepTailscale) { "Tailscale kept up" } else { "Tailscale down" }
+    Write-Host "cs2: models, RustDesk and ClipShare stopped; gym training and Watch/Logon/CS2 backup held for manual resume; $tsNote"
 }
 
 function Clear-GodBrainCs2Pause([string]$RepoRoot) {

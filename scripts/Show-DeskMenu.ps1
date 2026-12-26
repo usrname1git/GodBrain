@@ -1347,6 +1347,9 @@ function Invoke-DeskActionRequest($Request) {
             if ($Request.LaunchMode -in @("launcher", "direct")) { $profile.launch_mode = [string]$Request.LaunchMode }
             return Start-DeskGame -RepoRoot $Repo -Game $entry -Profile $profile
         }
+        "release_gaming_hold" {
+            return Invoke-EnableDeskAfterCs2Core
+        }
         default { throw "Unsupported desk action: $kind" }
     }
 }
@@ -3539,11 +3542,8 @@ Add-Button $pageGames "Release Gaming Hold" 392 222 184 {
                 return
             }
         }
-        if (Get-Command Resume-GodBrainAfterCs2 -ErrorAction SilentlyContinue) {
-            Resume-GodBrainAfterCs2 $Repo
-            Refresh-DeskGameHoldLine
-            Update-Status
-        }
+        $script:gameStatusLabel.Text = "Releasing gaming hold..."
+        Start-DeskAction ([pscustomobject]@{ Kind = "release_gaming_hold"; Title = "Gaming" }) $rowCs2 "Releasing hold..."
     } catch {
         [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Gaming")
     }

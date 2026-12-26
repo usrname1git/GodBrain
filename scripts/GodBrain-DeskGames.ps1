@@ -644,16 +644,19 @@ function Start-DeskGame {
         $startParams.ArgumentList = $plan.ArgumentList
     }
     $proc = Start-Process @startParams
-
-    if ($Profile.exclude_core0) {
-        if ($plan.Kind -ceq "direct" -and $proc -and -not $proc.HasExited -and (Get-Command Get-Cs2AffinityMask -ErrorAction SilentlyContinue)) {
-            try {
-                $mask = Get-Cs2AffinityMask
-                $proc.ProcessorAffinity = ConvertTo-Cs2AffinityIntPtr $mask
-            } catch {}
-        } elseif (-not [string]::IsNullOrWhiteSpace([string]$Game.process_name)) {
-            $null = Set-DeskGameProcessAffinity -ProcessName ([string]$Game.process_name) -TimeoutSeconds 20
+    try {
+        if ($Profile.exclude_core0) {
+            if ($plan.Kind -ceq "direct" -and $proc -and -not $proc.HasExited -and (Get-Command Get-Cs2AffinityMask -ErrorAction SilentlyContinue)) {
+                try {
+                    $mask = Get-Cs2AffinityMask
+                    $proc.ProcessorAffinity = ConvertTo-Cs2AffinityIntPtr $mask
+                } catch {}
+            } elseif (-not [string]::IsNullOrWhiteSpace([string]$Game.process_name)) {
+                $null = Set-DeskGameProcessAffinity -ProcessName ([string]$Game.process_name) -TimeoutSeconds 20
+            }
         }
+    } finally {
+        if ($proc) { $proc.Dispose() }
     }
 
     return [pscustomobject]@{ Succeeded = $true; Message = ""; Title = "Gaming" }
