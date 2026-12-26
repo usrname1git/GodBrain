@@ -54,6 +54,14 @@ int main(int argc, char** argv) {
         } else {
             std::cout << godbrain::memory::error_envelope_json("Working shelf failed", err);
         }
+    } else if (route.kind == godbrain::memory::CommandKind::Dependency) {
+        std::string receipt;
+        if (godbrain::memory::store_dependency(store, route.dependency, &receipt, &err)) {
+            std::cout << receipt;
+            rc = 0;
+        } else {
+            std::cout << godbrain::memory::error_envelope_json("Node dependency command failed", err);
+        }
     } else if (route.kind == godbrain::memory::CommandKind::Evidence) {
         std::string receipt;
         if (godbrain::memory::store_evidence(store, route.evidence, &receipt, &err)) {

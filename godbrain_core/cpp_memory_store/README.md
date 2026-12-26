@@ -1,4 +1,4 @@
-# C++ Alexandria Memory Store (cut 16)
+# C++ Alexandria Memory Store (cut 17)
 
 Same stdin JSON door as Go `memory-store.exe`. Go under `godbrain_core/memory_store/`
 stays as rollback. Start/Heal prefer `build/cpp_memory_store/Release`
@@ -202,6 +202,39 @@ These routes are not exposed by the read-only Phone Desk listener.
 `MONGODB_TEST_URI` is supplied, storage/search/isolation in
 `godbrain_cpp_store_test`. The test removes only its unique host's working
 records and checks that canonical collection counts remain unchanged.
+
+## Transitive dependencies & contradiction detection (native extension)
+
+Cut 17: native-only `command="dependency"` (`action="link"|"list"|"cascade"|"contradictions"`)
+adds an append-only, journal-acknowledged, hash-bound `node_dependencies`
+collection (`quotes`, `depends_on`, `supersedes`, `contradicts`; schema
+`node-dependency-v1`). Personal and technical nodes cannot be linked.
+
+Read-time transitive invalidation: `evidence_current` checks forward
+`quotes`/`depends_on` edges (bounded cycle-safe BFS, max depth 4, max 64 nodes,
+failing closed on limit overflow) and active `supersedes` edges (`$lookup`
+against `verified` successors). If any upstream dependency is missing,
+non-verified, hash-mismatched, superseded by a verified successor, or
+temporally expired under `evidence_maintenance`, the dependent node fails
+closed across verified RAG search, document/graph reads, and skill lookup —
+even when the dependent's own expiry is far in the future.
+
+Write-time cascade & deterministic ingest contradiction sweep:
+`set_status` to `stale`/`rejected` (including `stale_pins` sweeps) cascades
+`verified -> stale` across active reverse `quotes`/`depends_on` dependents
+(bounded BFS, max depth 4, max 256 nodes), writing `node_judgments` audit
+entries and syncing `rag_documents` (including projection repair for already-`stale`
+dependents on retry). Verifying a node with outgoing `supersedes` edges stales
+the superseded targets and cascades to their dependents. On `store_ingest`
+(including committed-run retries), each staged non-personal claim is
+deterministically checked against same-sector verified claims for per-unit
+numeric and polarity conflicts; conflicts emit append-only `contradicts` edges
+without overwriting existing verified records or auto-verifying candidates.
+
+`cpp_dependencies` covers strict lowercase-OID protocol validation, bounded
+cycle-safe BFS, deterministic contradiction rules, and (when `MONGODB_TEST_URI`
+is set) end-to-end transitive expiry, supersede cascade, and contradiction
+flagging in an isolated temporary test database.
 
 ## Build and validate
 
