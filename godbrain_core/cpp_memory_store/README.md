@@ -32,13 +32,13 @@ Cut 6: `rag-service.exe` on `127.0.0.1:8084` (or `GODBRAIN_RAG_PORT`). GET
 `rag_embeddings`, fail-closed if embeddings unavailable), GET `/v1/graph`, GET
 `/v1/document`, POST `/v1/skills` (promoted `skills` collection, `untrusted`).
 
-Search and desk-evaluation queries allow up to 2,048 UTF-8 bytes, without a
-separate 256-character cap. Search also bounds the final normalized query to
-2,048 UTF-8 bytes, rejecting Unicode normalization expansion beyond that budget.
-Windows normalization retries underestimated scratch lengths within a bounded
-buffer; genuine normalization failures return `503`, never unnormalized success.
-Search retains its 256-normalized-token bound and
-existing candidate/result/context budgets. Size rejections name these limits.
+Search and desk-evaluation queries allow up to 1,024 UTF-8 bytes, without a
+separate 256-character cap. Search retains its 64-normalized-token bound and
+existing candidate/result/context budgets. The 1,024-byte bound applies to both
+the raw query and its final normalized form, including NFKC expansion.
+Size rejections name these limits.
+Windows normalization retries underestimated buffer sizes within a bounded
+scratch allocation. A normalization failure returns `503`, not unnormalized text.
 The kernel preserves recognized canonical query rejections as input errors
 (`400` for shared context), not generic service-unavailable failures.
 
@@ -156,6 +156,8 @@ semantic correctness. Local-model research/novelty curation remains the next
 separate increment; the available 27B has not been qualified for it here.
 No running deployment is implied by these source changes.
 
+## Working shelves (native extension)
+
 Cut 16: native-only `command="shelf"`, `action="post"|"read"` adds separate
 `discussion_messages` and `research_notes` collections. Existing C++/Go
 ingestion contracts remain unchanged; Go rollback does not implement this
@@ -172,6 +174,9 @@ Text is capped at 32,768 UTF-8 bytes, title/query at 512, and sources at
 16 references of 2,048 bytes each. Reads accept a lexical `query`, a
 `thread_id` or `exclude_thread_id` filter, and `limit` 1-20 (default 8).
 Search uses the complete collection's text index, not just recent messages.
+Queries are natural-language literal terms, not MongoDB search expressions:
+quotes, backslashes and minus signs cannot turn command flags into exclusions.
+An operator-only query fails explicitly rather than becoming an unfiltered read.
 Unknown/authority fields, malformed UTF-8/JSON and conflicting filters fail.
 The existing one-document stdin and one-JSON stdout contract still applies.
 
@@ -181,9 +186,14 @@ the public write/read contract. `POST /api/index` accepts only `{}` and stores
 a timestamped native hardware/capability snapshot in reserved research thread
 `environment-index`, then atomically publishes its hash-bound local cache.
 It never starts a model, rebuilds RAG, expands grants or verifies research.
-Authenticated GET/POST `/api/context` returns that snapshot, current granted
-roots, relevant provisional research, optional discussion continuity and
+Authenticated GET/POST `/api/context` returns that snapshot's root/capability
+observations, relevant provisional research, optional discussion continuity and
 separately labeled canonical verified retrieval in a 4 KiB model context.
+The model-facing context includes bounded timestamped tool/root/listener
+snapshots; these do not establish current authorization or application readiness.
+An unavailable live Windows pin is reported separately from the cached pin and
+does not suppress untrusted or personal continuity. Windows SRE verified hits are
+withheld while that live applicability check is unavailable.
 Missing/corrupt indexes and unavailable/invalid canonical retrieval are
 explicit errors; personal context never queries technical RAG.
 These routes are not exposed by the read-only Phone Desk listener.
@@ -192,6 +202,8 @@ These routes are not exposed by the read-only Phone Desk listener.
 `MONGODB_TEST_URI` is supplied, storage/search/isolation in
 `godbrain_cpp_store_test`. The test removes only its unique host's working
 records and checks that canonical collection counts remain unchanged.
+
+## Node dependencies (native extension)
 
 Cut 17: native-only `command="dependency"` (`action="link"|"list"|"cascade"|"contradictions"`)
 adds an append-only, journal-acknowledged, hash-bound `node_dependencies`
@@ -221,6 +233,8 @@ existing verified records or auto-verifying candidates.
 deterministic contradiction rules, and (when `MONGODB_TEST_URI` is set)
 end-to-end transitive expiry, supersede cascade, and contradiction flagging in
 an isolated temporary test database.
+
+## Build and validate
 
 Start/Heal prefer this tree's Release exes, then Go.
 

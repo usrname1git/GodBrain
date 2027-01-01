@@ -275,9 +275,15 @@ void mongo_tests(const char* uri) {
     const std::string db_name =
         "godbrain_dep_test_" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+#if defined(_WIN32)
     check(_putenv_s("MONGODB_URI", uri) == 0 &&
               _putenv_s("MONGODB_DB_NAME", db_name.c_str()) == 0,
           "set isolated dependency test database");
+#else
+    check(setenv("MONGODB_URI", uri, 1) == 0 &&
+              setenv("MONGODB_DB_NAME", db_name.c_str(), 1) == 0,
+          "set isolated dependency test database");
+#endif
 
     std::string err;
     StoreHandle* store = store_open(&err);
