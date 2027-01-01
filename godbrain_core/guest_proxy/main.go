@@ -719,10 +719,10 @@ func (p *guestProxy) handleGuestSwitch(w http.ResponseWriter, r *http.Request, f
 
 	if p.cfg.SwitchCooldown > 0 {
 		p.switchMu.Lock()
-		since := time.Since(p.lastSwitch)
-		wait := p.cfg.SwitchCooldown - since
+		hasLast := !p.lastSwitch.IsZero()
+		wait := p.cfg.SwitchCooldown - time.Since(p.lastSwitch)
 		p.switchMu.Unlock()
-		if !p.lastSwitch.IsZero() && wait > 0 {
+		if hasLast && wait > 0 {
 			secs := int(math.Ceil(wait.Seconds()))
 			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", fmt.Sprintf("Model switch cooldown active - retry in %ds.", secs))
 			return http.StatusTooManyRequests

@@ -69,17 +69,16 @@ async function findAnySupportedTab(preferredProviderId = null) {
 async function ensureProviderTab(providerId, targetUrl = '', focus = false, forceNavigate = false) {
   const id = normalizeProviderId(providerId);
   const p = PROVIDERS[id];
-  const dest = targetUrl || p.rootUrl;
   let tab = await findProviderTab(id);
   if (!tab) {
-    tab = await chrome.tabs.create({ url: dest, active: focus });
+    tab = await chrome.tabs.create({ url: targetUrl || p.rootUrl, active: focus });
     await waitForTabComplete(tab.id, 15000);
     return tab;
   }
   const currentUrl = String(tab.url || '');
-  const needNav = dest && (forceNavigate ? currentUrl !== dest : currentUrl !== dest);
+  const needNav = Boolean(targetUrl) && (forceNavigate || currentUrl !== targetUrl);
   if (needNav) {
-    await chrome.tabs.update(tab.id, { url: dest, active: focus });
+    await chrome.tabs.update(tab.id, { url: targetUrl, active: focus });
     await waitForTabComplete(tab.id, 15000);
   } else if (focus) {
     await chrome.tabs.update(tab.id, { active: true });
@@ -524,11 +523,12 @@ async function addMarketProductToCart(productName, quantity = 1) {
   const tab = await ensureFoodoraMarketTab(false);
   const res = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [String(productName || ''), qty],
-    func: async (targetName, targetQty) => {
+    args: [String(productName || ''), qty, FORBIDDEN_PAYMENT_REGEX.source],
+    func: async (targetName, targetQty, forbiddenSource) => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-      const FORBIDDEN_PAY = /\b(betala|slutför|fortsätt\s+till\s+kassan|till\s+kassan|verifiera\s+din\s+ålder|place\s+order|swish|klarna|bankid)\b/i;
+      const FORBIDDEN_PAY = new RegExp(forbiddenSource, 'i');
+      const FORBIDDEN_CHECKOUT_STEP = /\b(fortsätt\s+till\s+kassan|till\s+kassan|verifiera\s+din\s+ålder|go\s+to\s+checkout|proceed\s+to\s+checkout)\b/i;
       const REMOVE_BTN = /(?:^|[^\p{L}\p{N}])(ta\s+bort|radera|minska|minus|delete|remove|decrease|trash)(?=$|[^\p{L}\p{N}])|^[−-]$/iu;
       const ADD_BTN = /(?:^|[^\p{L}\p{N}])(lägg\s+till|öka|add|increase|plus)(?=$|[^\p{L}\p{N}])|^\+$/iu;
       const CART_SIDEBAR_RE = /din varukorg|delsumma|fortsätt till kassan|din beställning från/i;
@@ -556,7 +556,11 @@ async function addMarketProductToCart(productName, quantity = 1) {
           const btns = Array.from(card.querySelectorAll('button')).filter((b) => {
             if (b.disabled) return false;
             const t = norm(b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '');
-            if (FORBIDDEN_PAY.test(t) || REMOVE_BTN.test(t)) return false;
+            const combined = norm([
+              b.innerText, b.getAttribute('aria-label'), b.getAttribute('title'),
+              b.getAttribute('data-testid'), b.value,
+            ].filter(Boolean).join(' '));
+            if (FORBIDDEN_PAY.test(combined) || FORBIDDEN_CHECKOUT_STEP.test(combined) || REMOVE_BTN.test(t)) return false;
             return t === '+' || ADD_BTN.test(t) || Boolean(b.querySelector('svg'));
           });
           if (!btns.length) continue;
@@ -618,12 +622,20 @@ async function focusMarketCheckout() {
     target: { tabId: tab.id },
     args: [SAFE_CHECKOUT_ENTRY_REGEX.source, FORBIDDEN_PAYMENT_REGEX.source],
     func: async (safeSource, forbiddenSource) => {
+      if (/\/(?:checkout|kassa)(?:\/|$|\?)/i.test(String(location.pathname || ''))) {
+        return { ok: true, action: 'Already on checkout page — stopped for manual review' };
+      }
       const safeRe = new RegExp(safeSource, 'i');
       const forbiddenRe = new RegExp(forbiddenSource, 'i');
+      const allText = (el) => [
+        el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'),
+        el.getAttribute('data-testid'), el.value,
+      ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
       const buttons = Array.from(document.querySelectorAll('button, a'));
       const cta = buttons.find((el) => {
         const label = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-        if (!label || forbiddenRe.test(label)) return false;
+        const combined = allText(el);
+        if (!label || !combined || forbiddenRe.test(combined)) return false;
         return safeRe.test(label);
       });
       if (cta && !cta.disabled) {
@@ -656,16 +668,18 @@ async function runFoodoraPrepareOrder(payload) {
 
   const injected = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [option.name || 'Foodora', queryTerms, removeSpecs, addSpecs],
-    func: async (restaurantName, qTerms, removes, adds) => {
+    args: [option.name || 'Foodora', queryTerms, removeSpecs, addSpecs, FORBIDDEN_PAYMENT_REGEX.source],
+    func: async (restaurantName, qTerms, removes, adds, forbiddenSource) => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-      const FORBIDDEN_PAY =
-        /\b(betala|slutför|slutför\s+beställning|bekräfta\s+beställning|lägg\s+beställning|place\s+order|pay\s+now|complete\s+order|confirm\s+order|swish|klarna|bankid)\b/i;
+      const FORBIDDEN_PAY = new RegExp(forbiddenSource, 'i');
 
       const safeClick = (el) => {
         if (!el) return false;
-        const txt = norm(el.innerText || el.getAttribute('aria-label') || el.value);
+        const txt = norm([
+          el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'),
+          el.getAttribute('data-testid'), el.value,
+        ].filter(Boolean).join(' '));
         if (FORBIDDEN_PAY.test(txt)) return false;
         el.scrollIntoView({ behavior: 'instant', block: 'center' });
         el.click();
@@ -1023,7 +1037,11 @@ async function addUsMarketProductToCart(providerId, productName, quantity = 1) {
           const btns = Array.from(card.querySelectorAll('button')).filter((b) => {
             if (b.disabled) return false;
             const t = norm(b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '');
-            if (forbiddenRe.test(t) || REMOVE_BTN.test(t)) return false;
+            const combined = norm([
+              b.innerText, b.getAttribute('aria-label'), b.getAttribute('title'),
+              b.getAttribute('data-testid'), b.value,
+            ].filter(Boolean).join(' '));
+            if (forbiddenRe.test(combined) || REMOVE_BTN.test(t)) return false;
             return t === '+' || ADD_BTN.test(t);
           });
           if (btns.length) return btns[0];
@@ -1056,11 +1074,19 @@ async function focusUsCartCheckout(providerId) {
     target: { tabId: tab.id },
     args: [SAFE_CHECKOUT_ENTRY_REGEX.source, FORBIDDEN_PAYMENT_REGEX.source],
     func: async (safeSource, forbiddenSource) => {
+      if (/\/(?:checkout|kassa)(?:\/|$|\?)/i.test(String(location.pathname || ''))) {
+        return { ok: true, action: 'Already on checkout page — stopped for manual review' };
+      }
       const safeRe = new RegExp(safeSource, 'i');
       const forbiddenRe = new RegExp(forbiddenSource, 'i');
+      const allText = (el) => [
+        el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'),
+        el.getAttribute('data-testid'), el.value,
+      ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
       const cta = Array.from(document.querySelectorAll('button, a')).find((el) => {
         const label = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-        if (!label || forbiddenRe.test(label)) return false;
+        const combined = allText(el);
+        if (!label || !combined || forbiddenRe.test(combined)) return false;
         return safeRe.test(label);
       });
       if (cta && !cta.disabled) {

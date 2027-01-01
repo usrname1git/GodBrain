@@ -33,16 +33,11 @@ if ($Ti) {
     $isTi = @($id.Groups | ForEach-Object { $_.Value }) -contains $tiSid
     if (-not $isTi) {
         $pwsh = Join-Path $PSHOME 'pwsh.exe'
-        $scriptPath = $PSCommandPath.Replace("'", "''")
-        $titleEsc = $Title.Replace("'", "''")
-        $notesEsc = $Notes.Replace("'", "''")
-        $subEsc = $Subtitle.Replace("'", "''")
         $flags = @()
         if ($IncludeExplorer) { $flags += '-IncludeExplorer' }
         if ($RealOS) { $flags += '-RealOS' }
         if ($Clear) { $flags += '-Clear' }
-        $cmd = "& '$scriptPath' -Title '$titleEsc' -Notes '$notesEsc' -Theme '$Theme' -Subtitle '$subEsc' -Top $Top $($flags -join ' ')"
-        & wsudo.exe --ti $pwsh -NoLogo -NoExit -Command $cmd
+        & wsudo.exe --ti $pwsh -NoLogo -NoExit -File $PSCommandPath -Title $Title -Notes $Notes -Theme $Theme -Subtitle $Subtitle -Top $Top @flags
         return
     }
 }

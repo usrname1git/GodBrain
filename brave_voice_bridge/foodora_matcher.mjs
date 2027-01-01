@@ -129,7 +129,7 @@ export function buildProviderSearchUrl(providerId, vertical, query = '') {
 }
 
 export const FORBIDDEN_PAYMENT_REGEX =
-  /\b(betala|slutför|slutför\s+beställning|bekräfta\s+beställning|lägg\s+beställning|place\s+order|submit\s+order|pay\s+now|pay\s+\$|pay\s+with|confirm\s*(?:and|&)\s*pay|complete\s+order|confirm\s+order|authorize\s+payment|swish|klarna|bankid|apple\s*pay|google\s*pay|venmo|paypal|cash\s*app)\b/i;
+  /(?:\b(?:betala|slutför|slutför\s+beställning|bekräfta\s+beställning|lägg\s+beställning|confirm\s*(?:and|&)\s*pay|authorize\s+payment|swish|klarna|bankid|apple\s*pay|google\s*pay|venmo|paypal|cash\s*app)\b|\b(?:place|submit|complete|confirm)\s+(?:\w+\s+){0,2}(?:order|payment|purchase)\b|\bpay(?:\s+(?:now|with)\b|\s*[$€£]|\s+\d))/i;
 
 export const SAFE_CHECKOUT_ENTRY_REGEX =
   /^(?:till\s+kassan|gå\s+till\s+kassan|fortsätt\s+till\s+kassan|verifiera\s+din\s+ålder|go\s+to\s+checkout|proceed\s+to\s+checkout|continue\s+to\s+checkout|view\s+cart|review\s+cart|checkout)$/i;

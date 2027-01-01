@@ -685,8 +685,9 @@ static std::vector<DiscoveredMonitor> enumerate_all_monitors() {
                 if (m.model.empty()) {
                     DWORD length = 0;
                     if (GetCapabilitiesStringLength(m.handle, &length) && length >= 2 && length <= 16384) {
-                        std::vector<char> text(length, '\0');
+                        std::vector<char> text(length + 1, '\0');
                         if (CapabilitiesRequestAndCapabilitiesReply(m.handle, text.data(), length)) {
+                            text[length] = '\0';
                             try { m.model = parse_capabilities(text.data()).model; } catch (...) {}
                         }
                     }

@@ -256,6 +256,10 @@ test('US payment buttons are strictly blocked while safe US cart-review CTAs rem
   for (const ok of ['Go to checkout', 'Proceed to checkout', 'Continue to checkout', 'View cart', 'Review cart']) {
     assert.equal(isSafeCheckoutEntryText(ok), true, `Expected safe US cart entry: ${ok}`);
   }
+  for (const bad of ['Place your order', 'Place delivery order', 'Place pickup order', 'Submit your order', 'Complete payment', 'Pay $ 28.49', 'Pay 149 kr']) {
+    assert.equal(isForbiddenPaymentText(bad), true, `Expected forbidden payment label: ${bad}`);
+    assert.equal(isSafeCheckoutEntryText(bad), false, `Expected unsafe checkout label: ${bad}`);
+  }
 });
 
 test('USD deals, BOGO slabs, US grocery card parsing, and US ranking work without Swedish-only constraints', () => {
