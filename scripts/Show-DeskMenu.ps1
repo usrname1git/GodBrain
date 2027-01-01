@@ -252,9 +252,43 @@ function Get-HttpLine {
 
 function Get-GpuLine {
     try {
-        $u = (& nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits).Trim()
-        return "GPU $u MiB"
+        $raw = (& nvidia-smi --query-gpu=temperature.gpu,memory.used,memory.total,clocks.current.graphics,clocks.current.memory,fan.speed,power.draw --format=csv,noheader,nounits 2>$null |
+            Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return "GPU unread" }
+        $p = @($raw.Trim() -split '\s*,\s*')
+        if ($p.Count -lt 7) { return "GPU $($raw.Trim())" }
+        $parts = [System.Collections.Generic.List[string]]::new()
+        $temp = 0.0
+        if ([double]::TryParse($p[0], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$temp)) {
+            $parts.Add(("{0:0}{1}C" -f $temp, [char]0x00B0))
+        }
+        $used = 0.0; $tot = 0.0
+        if ([double]::TryParse($p[1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$used) -and
+            [double]::TryParse($p[2], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$tot) -and $tot -gt 0) {
+            $parts.Add([string]::Format([Globalization.CultureInfo]::InvariantCulture, "{0:0.0}/{1:0.0}G", ($used / 1024.0), ($tot / 1024.0)))
+        }
+        $gclk = 0.0; $mclk = 0.0
+        if ([double]::TryParse($p[3], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$gclk) -and
+            [double]::TryParse($p[4], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$mclk)) {
+            $parts.Add(("{0:0}/{1:0} MHz" -f $gclk, $mclk))
+        }
+        $fan = 0.0
+        if ([double]::TryParse($p[5], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$fan)) {
+            $parts.Add(("{0:0}%" -f $fan))
+        }
+        $pwr = 0.0
+        if ([double]::TryParse($p[6], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$pwr)) {
+            $parts.Add(("{0:0}W" -f $pwr))
+        }
+        if ($parts.Count -eq 0) { return "GPU unread" }
+        return "GPU " + ($parts -join " · ")
     } catch { return "GPU unread" }
+}
+
+function Format-DeskGpuStatusRow([string]$GpuText, [string]$RateText) {
+    $g = if ([string]::IsNullOrWhiteSpace($GpuText)) { "unread" } else { $GpuText.Trim() }
+    $r = if ([string]::IsNullOrWhiteSpace($RateText)) { "idle" } else { $RateText.Trim() }
+    return "$g | $r"
 }
 
 function Get-ServiceWord([string]$Name) {
@@ -872,16 +906,18 @@ function Get-DeskSnapshot {
         $mouth = if (Get-Command Test-GodBrainMouthPaused -ErrorAction SilentlyContinue) {
             if (Test-GodBrainMouthPaused $Repo) { "hold on" } else { "hold off" }
         } else { "unread" }
+        $tokLine = Get-TokLine
+        $gpuText = (Get-GpuLine) -replace "^GPU ", ""
         $rows = [ordered]@{
             Model = Get-ModelLine
-            Tok = Get-TokLine
+            Tok = $tokLine
             Kernel = $(if (Test-Port 8083) { "up" } elseif (Test-DeskPause "kernel") { "paused" } else { "down" })
             Rag = $(if (Test-Port 8084) { "up" } elseif (Test-DeskPause "rag") { "paused" } else { "down" })
             Mongo = $(if (Test-Port 27017) { "up" } else { "down" })
             Gym = $(if (Test-Port 4177) { "up" } else { "down" })
             Cs2 = Get-Cs2DeskLine
             Mouth = $mouth
-            Gpu = (Get-GpuLine) -replace "^GPU ", ""
+            Gpu = Format-DeskGpuStatusRow $gpuText $tokLine
             Rust = Get-RustDeskLine
             Ssh = Get-SshLine
             Tail = Get-TailscaleLine
@@ -1112,6 +1148,30 @@ function Invoke-DeskVisionAsk([string]$Path, [string]$Text,
     return $answer.Trim()
 }
 
+function Format-DeskHttpError($ErrorRecord) {
+    $base = $ErrorRecord.Exception.GetBaseException().Message
+    $detail = if ($ErrorRecord.ErrorDetails) { [string]$ErrorRecord.ErrorDetails.Message } else { "" }
+    if ([string]::IsNullOrWhiteSpace($detail)) { return $base }
+    try {
+        $parsed = $detail | ConvertFrom-Json -ErrorAction Stop
+        if ($parsed.PSObject.Properties["response"] -and -not [string]::IsNullOrWhiteSpace([string]$parsed.response)) {
+            return "$($parsed.response) ($base)"
+        }
+        if ($parsed.PSObject.Properties["error"]) {
+            $errVal = $parsed.error
+            if ($errVal -is [string] -and -not [string]::IsNullOrWhiteSpace($errVal)) {
+                return "$errVal ($base)"
+            }
+            if ($errVal -and $errVal.PSObject.Properties["message"] -and -not [string]::IsNullOrWhiteSpace([string]$errVal.message)) {
+                return "$($errVal.message) ($base)"
+            }
+        }
+    } catch {}
+    $trimmed = $detail.Trim()
+    if ($trimmed.Length -gt 600) { $trimmed = $trimmed.Substring(0, 600) + "..." }
+    return "$base`r`n$trimmed"
+}
+
 function Invoke-DeskAsk($Request) {
     $text = [string]$Request.Message
     $mode = "research"
@@ -1192,6 +1252,36 @@ function Invoke-DeskAsk($Request) {
         if ([string]::IsNullOrWhiteSpace($text)) { $text = "Read this path and say what the file or folder is." }
         $text = if ($text -match '^\s*(?i)no tools\b') { "$text`n`nPath: $path" } else { "Path: $path`n`n$text" }
     }
+    $getProp = {
+        param($Obj, [string]$Key)
+        if ($null -eq $Obj) { return $null }
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($Key)) { return $Obj[$Key] }
+            return $null
+        }
+        if ($Obj.PSObject.Properties[$Key]) { return $Obj.$Key }
+        return $null
+    }
+    $rawOperatorText = $text
+    $isReply = [bool](& $getProp $Request "Reply")
+    $priorSavedId = ""
+    if ($isReply) {
+        $priorPrompt = [string](& $getProp $Request "PriorPrompt")
+        $priorReply = [string](& $getProp $Request "PriorReply")
+        $savePrior = [bool](& $getProp $Request "SavePriorToMongo")
+        if ($savePrior -and -not [string]::IsNullOrWhiteSpace($priorPrompt) -and -not [string]::IsNullOrWhiteSpace($priorReply) -and
+            -not [string]::IsNullOrWhiteSpace($env:GODBRAIN_API_TOKEN)) {
+            $priorReceipt = Save-GodBrainWorkingTurn -Prompt $priorPrompt -Response $priorReply -ThreadId "desk"
+            $priorRec = & $getProp $priorReceipt "record"
+            $priorIdVal = & $getProp $priorRec "_id"
+            if ($priorIdVal) { $priorSavedId = [string]$priorIdVal }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($priorReply)) {
+            $pClip = if ($priorPrompt.Length -gt 1200) { $priorPrompt.Substring(0, 1200) + "..." } else { $priorPrompt }
+            $rClip = if ($priorReply.Length -gt 4000) { $priorReply.Substring(0, 4000) + "..." } else { $priorReply }
+            $text = "Prior turn (confirmed context):`nUser: $pClip`nAssistant: $rClip`n`nFollow-up:`n$text"
+        }
+    }
     $body = @{ message = $text; tool_mode = $mode } | ConvertTo-Json -Compress
     $chat = @{
         Uri = "http://127.0.0.1:8083/api/chat"
@@ -1205,6 +1295,26 @@ function Invoke-DeskAsk($Request) {
     }
     $res = Invoke-RestMethod @chat
     if ($res.response) {
+        $replyText = [string]$res.response
+        $savedMongo = [bool](& $getProp $res "shared_saved")
+        $savedIdVal = & $getProp $res "shared_record_id"
+        $savedId = if ($savedMongo -and $savedIdVal) { [string]$savedIdVal } else { "" }
+        if ($isReply -and -not $savedMongo -and -not [string]::IsNullOrWhiteSpace($env:GODBRAIN_API_TOKEN) -and
+            $replyText -notlike "Error:*") {
+            $turnReceipt = Save-GodBrainWorkingTurn -Prompt $rawOperatorText -Response $replyText -ThreadId "desk"
+            $turnRec = & $getProp $turnReceipt "record"
+            $turnIdVal = & $getProp $turnRec "_id"
+            if ($turnIdVal) {
+                $savedMongo = $true
+                $savedId = [string]$turnIdVal
+            }
+        }
+        $memTag = if ($savedMongo) {
+            if ($savedId) { "memory: Mongo $savedId" } else { "memory: Mongo discussion" }
+        } else {
+            "memory: local-only (last_oracle.json)"
+        }
+        if ($priorSavedId) { $memTag += " (prior saved: $priorSavedId)" }
         if ($res.request_receipt) {
             $receipt = $res.request_receipt
             $attempts = @($receipt.tool_attempts)
@@ -1216,10 +1326,44 @@ function Invoke-DeskAsk($Request) {
             if ($names.Count) { $notice += " ($($names -join ', '))" }
             if ($failedCount) { $notice += "; $failedCount failed attempt(s), evidence incomplete" }
             if ($omittedCount) { $notice += "; $omittedCount observation(s) omitted from model context" }
+            $artifactRows = @($attempts | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.artifact_path) })
+            if ($artifactRows.Count -gt 0) {
+                $artNames = @($artifactRows | ForEach-Object { [System.IO.Path]::GetFileName([string]$_.artifact_path) })
+                $notice += "; artifact(s): $($artNames -join ', ')"
+            }
+            $steeredRows = @($receipt.steered_notes)
+            if ($steeredRows.Count -gt 0) {
+                $notice += "; steered: $($steeredRows.Count)"
+            }
             if ($receipt.answer_retry) { $notice += "; answer retry: thinking off (saved preference unchanged)" }
-            return "[$notice]`r`n`r`n$($res.response)"
+            if ($receipt.telemetry) {
+                $t = $receipt.telemetry
+                $inv = [System.Globalization.CultureInfo]::InvariantCulture
+                $tParts = [System.Collections.Generic.List[string]]::new()
+                if ($t.usage_available -eq $true) {
+                    $pTok = [int64]$t.prompt_tokens
+                    $cTok = [int64]$t.completion_tokens
+                    $pStr = if ($pTok -ge 1000) { [string]::Format($inv, "{0:F1}k", ($pTok / 1000.0)) } else { "$pTok" }
+                    $tParts.Add("${pStr}->${cTok} tok")
+                }
+                if ($null -ne $t.wall_ms) {
+                    $tParts.Add([string]::Format($inv, "{0:F2}s", ([int64]$t.wall_ms / 1000.0)))
+                }
+                if ($t.usage_available -eq $true -and [double]$t.tok_per_sec -gt 0) {
+                    $tParts.Add([string]::Format($inv, "{0:F1} tok/s", [double]$t.tok_per_sec))
+                }
+                if ($callCount -gt 0 -and $null -ne $t.tool_wall_ms) {
+                    $tParts.Add([string]::Format($inv, "tools {0:F2}s", ([int64]$t.tool_wall_ms / 1000.0)))
+                }
+                if ($tParts.Count -gt 0) { $notice += "; " + ($tParts -join " | ") }
+            }
+            $notice += "; $memTag"
+            return "[$notice]`r`n`r`n$replyText"
         }
-        return [string]$res.response
+        if ($isReply -or $savedMongo) {
+            return "[$memTag]`r`n`r`n$replyText"
+        }
+        return $replyText
     }
     if ($res.error) { throw ([string]$res.error) }
     throw "Kernel returned no chat response."
@@ -1383,7 +1527,11 @@ if ($MonitorRequest) {
 }
 
 if ($AskRequest) {
-    Invoke-DeskAsk $AskRequest
+    try {
+        Invoke-DeskAsk $AskRequest
+    } catch {
+        throw (Format-DeskHttpError $_)
+    }
     return
 }
 
@@ -2292,7 +2440,7 @@ function Add-Row([System.Windows.Forms.Control]$parent, [string]$name, [int]$y) 
     $v.TextAlign = "MiddleRight"
     $v.AutoEllipsis = $true
     $v.Location = New-Object System.Drawing.Point(96, $y)
-    $v.Size = New-Object System.Drawing.Size(312, 22)
+    $v.Size = New-Object System.Drawing.Size(484, 22)
     $v.Anchor = "Top, Left, Right"
     $parent.Controls.Add($l)
     $parent.Controls.Add($v)
@@ -2443,62 +2591,61 @@ $rowModel = Add-Pair $pageStatus "Model" 69 { Start-SelectedModel } {
     }
     Start-DeskAction ([pscustomobject]@{ Kind = "check_stop_model_8888"; Title = "Model" }) $rowModel "Checking..."
 }
-$rowGpu = Add-Row $pageStatus "GPU" 96
-$rowTok = Add-Row $pageStatus "Rate" 123
-$rowKernel = Add-Pair $pageStatus "Kernel" 150 { Start-DeskListener "kernel" } {
+$rowGpu = Add-Row $pageStatus "GPU / Rate" 96
+$rowKernel = Add-Pair $pageStatus "Kernel" 123 { Start-DeskListener "kernel" } {
     if (-not (Confirm-Stop "Stop the kernel on :8083 so the exe can be rebuilt? Watch leaves it down until you press Start." "Kernel")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8083; Needle = "godbrain-kernel.exe"; Label = "Kernel"; Title = "Kernel" }) $rowKernel "Stopping..."
 }
-$rowRag = Add-Pair $pageStatus "RAG" 177 { Start-DeskListener "rag" } {
+$rowRag = Add-Pair $pageStatus "RAG" 150 { Start-DeskListener "rag" } {
     if (-not (Confirm-Stop "Stop rag-service on :8084 so the exe can be rebuilt? Watch leaves it down until you press Start." "RAG")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_listener"; Port = 8084; Needle = "rag-service.exe"; Label = "RAG"; Title = "RAG" }) $rowRag "Stopping..."
 }
-$rowMongo = Add-Pair $pageStatus "Mongo" 204 {
+$rowMongo = Add-Pair $pageStatus "Mongo" 177 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "start"; Title = "Mongo" }) $rowMongo "Starting..."
 } {
     if (-not (Confirm-Stop "Stop the MongoDB service? RAG and the kernel lose the database until you start it again." "Mongo")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "MongoDB"; Action = "stop"; Title = "Mongo" }) $rowMongo "Stopping..."
 }
-$rowWeb = Add-Pair $pageStatus "Web" 231 { Start-WebDoor } { Stop-WebDoor }
-$rowCs2 = Add-Pair $pageStatus "CS2" 258 { Start-Cs2Desk } { Stop-Cs2Desk }
-$rowMouth = Add-Pair $pageStatus "Llama :8000" 285 { Show-MouthHoldInfo } {
+$rowWeb = Add-Pair $pageStatus "Web" 204 { Start-WebDoor } { Stop-WebDoor }
+$rowCs2 = Add-Pair $pageStatus "CS2" 231 { Start-Cs2Desk } { Stop-Cs2Desk }
+$rowMouth = Add-Pair $pageStatus "Llama :8000" 258 { Show-MouthHoldInfo } {
     if (-not (Confirm-Stop "Hold legacy llama-server startup and stop its :8000 process? Qwen (:8888) and Qwen-Image (:8871) are unchanged." "Legacy llama :8000")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_mouth_hold"; Title = "Legacy llama :8000" }) $rowMouth "Holding..."
 } -startText "Info" -stopText "Hold"
-$rowRust = Add-Pair $pageStatus "RustDesk" 312 {
+$rowRust = Add-Pair $pageStatus "RustDesk" 285 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "start"; Title = "RustDesk" }) $rowRust "Starting..."
 } {
     if (-not (Confirm-Stop "Stop RustDesk (service or installed app)? Remote desktop will drop; AFK recovery leaves it paused until Start." "RustDesk")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "RustDesk"; Action = "stop"; Title = "RustDesk" }) $rowRust "Stopping..."
 }
-$rowSsh = Add-Pair $pageStatus "SSH" 339 {
+$rowSsh = Add-Pair $pageStatus "SSH" 312 {
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "start"; Title = "SSH" }) $rowSsh "Starting..."
 } {
     if (-not (Confirm-Stop "Stop sshd? Remote shells on :2222 drop." "SSH")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "sshd"; Action = "stop"; Title = "SSH" }) $rowSsh "Stopping..."
 }
-$rowTail = Add-Pair $pageStatus "Tailscale" 366 {
+$rowTail = Add-Pair $pageStatus "Tailscale" 339 {
     Start-DeskAction ([pscustomobject]@{ Kind = "tailscale_start"; Title = "Tailscale" }) $rowTail "Starting..."
 } {
     if (-not (Confirm-Stop "Stop the Tailscale service? This machine leaves the tailnet until you start the service again. This does not log out or reset Tailscale." "Tailscale")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "service"; Name = "Tailscale"; Action = "stop"; Title = "Tailscale" }) $rowTail "Stopping..."
 }
-$rowServe = Add-Row $pageStatus "Serve" 393
-$rowLibrespot = Add-Pair $pageStatus "librespot" 420 { Start-LibrespotDesk } { Stop-LibrespotDesk }
-$rowWhisper = Add-Pair $pageStatus "Speech/OCR" 447 { Start-VoiceDoor } { Stop-VoiceDoor }
-$rowVoiceBridge = Add-Pair $pageStatus "Voice Bridge" 474 { Start-VoiceBridgeServer } { Stop-VoiceBridgeServer }
+$rowServe = Add-Row $pageStatus "Serve" 366
+$rowLibrespot = Add-Pair $pageStatus "librespot" 393 { Start-LibrespotDesk } { Stop-LibrespotDesk }
+$rowWhisper = Add-Pair $pageStatus "Speech/OCR" 420 { Start-VoiceDoor } { Stop-VoiceDoor }
+$rowVoiceBridge = Add-Pair $pageStatus "Voice Bridge" 447 { Start-VoiceBridgeServer } { Stop-VoiceBridgeServer }
 $script:airPlayWorker = [PowerShell]::Create()
 $script:airPlayJob = $null
 $script:airPlayButtons = [ordered]@{}
-$rowAirPlay = Add-Pair $pageStatus "AirPlay" 501 { Start-AirPlayOperation 'Start' } { Start-AirPlayOperation 'Stop' }
+$rowAirPlay = Add-Pair $pageStatus "AirPlay" 474 { Start-AirPlayOperation 'Start' } { Start-AirPlayOperation 'Stop' }
 $rowAirPlay.Width = 246
-foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 499 })) {
+foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 472 })) {
     $script:airPlayButtons[$button.Text] = $button
 }
 $airPlayOpen = New-Object System.Windows.Forms.Button
 $airPlayOpen.Text = 'Open'
 $airPlayOpen.Font = New-Object System.Drawing.Font('Segoe UI', 8)
-$airPlayOpen.Location = [Drawing.Point]::new(354, 499)
+$airPlayOpen.Location = [Drawing.Point]::new(354, 472)
 $airPlayOpen.Size = [Drawing.Size]::new(70, 24)
 $airPlayOpen.Anchor = "Top, Right"
 Paint-Button $airPlayOpen $false
@@ -2508,18 +2655,18 @@ $script:airPlayButtons.Open = $airPlayOpen
 $script:clipShareWorker = [PowerShell]::Create()
 $script:clipShareJob = $null
 $script:clipShareButtons = @()
-$rowClipShare = Add-Pair $pageStatus "ClipShare" 528 { Start-ClipShareOperation 'Start' } { Start-ClipShareOperation 'Stop' }
-foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 526 })) {
+$rowClipShare = Add-Pair $pageStatus "ClipShare" 501 { Start-ClipShareOperation 'Start' } { Start-ClipShareOperation 'Stop' }
+foreach ($button in @($pageStatus.Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Top -eq 499 })) {
     $script:clipShareButtons += $button
 }
-$rowGym = Add-Pair $pageStatus "Gym" 555 { Start-GymDashboard } {
+$rowGym = Add-Pair $pageStatus "Gym" 528 { Start-GymDashboard } {
     if (-not (Confirm-Stop "Stop the gym on :4177? The practice loop and the dashboard both go down." "Gym")) { return }
     Start-DeskAction ([pscustomobject]@{ Kind = "stop_gym"; Title = "Gym" }) $rowGym "Stopping..."
 }
-$rowCsda = Add-Row $pageStatus "CSDA" 582
+$rowCsda = Add-Row $pageStatus "CSDA" 555
 $afkGym = New-Object System.Windows.Forms.CheckBox
 $afkGym.Text = "Recover Qwen + gym while AFK (opt-in)"
-$afkGym.Location = New-Object System.Drawing.Point(16, 612)
+$afkGym.Location = New-Object System.Drawing.Point(16, 585)
 $afkGym.Size = New-Object System.Drawing.Size(($script:pageW - 32), 24)
 $afkGym.Anchor = "Top, Left, Right"
 $afkGym.ForeColor = $ink
@@ -2535,7 +2682,7 @@ $pageStatus.Controls.Add($afkGym)
 
 $script:statusTip = New-Object System.Windows.Forms.ToolTip
 $script:statusRows = [ordered]@{
-    Watch = $rowWatch; Model = $rowModel; Gpu = $rowGpu; Tok = $rowTok; Kernel = $rowKernel; Rag = $rowRag
+    Watch = $rowWatch; Model = $rowModel; Gpu = $rowGpu; Kernel = $rowKernel; Rag = $rowRag
     Mongo = $rowMongo; Web = $rowWeb; Cs2 = $rowCs2; Mouth = $rowMouth
     Rust = $rowRust; Ssh = $rowSsh; Tail = $rowTail; Serve = $rowServe
     Librespot = $rowLibrespot; Whisper = $rowWhisper; VoiceBridge = $rowVoiceBridge
@@ -4034,51 +4181,259 @@ $askSplit = [System.Windows.Forms.SplitContainer]::new()
 $askSplit.Orientation = "Horizontal"
 $askSplit.Location = [Drawing.Point]::new(20, 260)
 $askSplit.Size = [Drawing.Size]::new(($script:pageW - 40), ($pageAsk.ClientSize.Height - 280))
-$askSplit.SplitterWidth = 8
-$askSplit.SplitterDistance = 80
-$askSplit.Panel1MinSize = 80
-$askSplit.Panel2MinSize = 96
+$askSplit.SplitterWidth = 12
+$askSplit.SplitterDistance = 96
+$askSplit.Panel1MinSize = 96
+$askSplit.Panel2MinSize = 80
 $askSplit.FixedPanel = "Panel1"
+$askSplit.BackColor = $card
+$askSplit.Panel1.BackColor = $bg
+$askSplit.Panel2.BackColor = $bg
 $askSplit.Anchor = "Top, Bottom, Left, Right"
 $askSplit.AccessibleName = "Prompt and answer divider"
 $pageAsk.Controls.Add($askSplit)
+
+$script:askSplitHover = $false
+$script:askAttachHover = $false
+$script:askAttachDragging = $false
+$script:askAttachDragStartY = 0
+$script:askAttachDragStartH = 54
+
+$askGripTip = [Windows.Forms.ToolTip]::new()
+$askGripTip.SetToolTip($askSplit, "Drag divider up/down to resize Prompt and Answer (double-click to toggle size)")
+
+function Set-DeskAskAttachmentsHeight([int]$TargetHeight) {
+    $minH = 26
+    $maxSplitTop = [Math]::Max(210, $pageAsk.ClientSize.Height - 220)
+    $maxH = [Math]::Min(240, [Math]::Max($minH, $maxSplitTop - $askAttachments.Top - 46))
+    $clamped = [Math]::Max($minH, [Math]::Min($maxH, $TargetHeight))
+    if ($askAttachments.Height -eq $clamped) { return }
+    $pageAsk.SuspendLayout()
+    try {
+        $askAttachments.Height = $clamped
+        $askAttachGrip.Top = $askAttachments.Bottom + 1
+        $askMode.Top = $askAttachments.Bottom + 12
+        $askModeLabel.Top = $askMode.Top + 4
+        $newSplitTop = $askMode.Bottom + 6
+        $newSplitH = [Math]::Max(200, ($pageAsk.ClientSize.Height - $newSplitTop - 20))
+        $askSplit.Top = $newSplitTop
+        $askSplit.Height = $newSplitH
+        $maxDist = $askSplit.Height - $askSplit.Panel2MinSize - $askSplit.SplitterWidth
+        if ($maxDist -ge $askSplit.Panel1MinSize -and $askSplit.SplitterDistance -gt $maxDist) {
+            $askSplit.SplitterDistance = $maxDist
+        }
+    } finally {
+        $pageAsk.ResumeLayout($true)
+    }
+}
+
+$askAttachGrip = [Windows.Forms.Panel]::new()
+$askAttachGrip.Location = [Drawing.Point]::new(20, 215)
+$askAttachGrip.Size = [Drawing.Size]::new(($script:pageW - 40), 10)
+$askAttachGrip.BackColor = $card
+$askAttachGrip.Cursor = [Windows.Forms.Cursors]::HSplit
+$askAttachGrip.Anchor = "Top, Left, Right"
+$askAttachGrip.AccessibleName = "Attachments height divider"
+$askGripTip.SetToolTip($askAttachGrip, "Drag up/down to resize Attachments box (double-click to toggle slim/normal)")
+$askAttachGrip.Add_Paint({
+    param($s, $e)
+    $gripCol = if ($script:askAttachHover -or $script:askAttachDragging) {
+        [Drawing.Color]::FromArgb(224, 49, 75)
+    } else {
+        $mute
+    }
+    $brush = [Drawing.SolidBrush]::new($gripCol)
+    try {
+        $gw = 56; $gh = 3
+        $gx = [int](($s.ClientSize.Width - $gw) / 2)
+        $gy = [int](($s.ClientSize.Height - $gh) / 2)
+        $e.Graphics.FillRectangle($brush, $gx, $gy, $gw, $gh)
+    } finally { $brush.Dispose() }
+})
+$askAttachGrip.Add_MouseEnter({ $script:askAttachHover = $true; $askAttachGrip.Invalidate() })
+$askAttachGrip.Add_MouseLeave({ $script:askAttachHover = $false; $askAttachGrip.Invalidate() })
+$askAttachGrip.Add_MouseDown({
+    param($s, $e)
+    if ($e.Button -eq [Windows.Forms.MouseButtons]::Left) {
+        $script:askAttachDragging = $true
+        $script:askAttachDragStartY = [Windows.Forms.Control]::MousePosition.Y
+        $script:askAttachDragStartH = $askAttachments.Height
+        $s.Capture = $true
+        $s.Invalidate()
+    }
+})
+$askAttachGrip.Add_MouseMove({
+    param($s, $e)
+    if ($script:askAttachDragging) {
+        $delta = [Windows.Forms.Control]::MousePosition.Y - $script:askAttachDragStartY
+        Set-DeskAskAttachmentsHeight ($script:askAttachDragStartH + $delta)
+    }
+})
+$askAttachGrip.Add_MouseUp({
+    param($s, $e)
+    if ($script:askAttachDragging) {
+        $script:askAttachDragging = $false
+        $s.Capture = $false
+        $s.Invalidate()
+    }
+})
+$askAttachGrip.Add_DoubleClick({
+    $nextH = if ($askAttachments.Height -gt 32) { 26 } else { 54 }
+    Set-DeskAskAttachmentsHeight $nextH
+})
+$pageAsk.Controls.Add($askAttachGrip)
+
+$askSplit.Add_Paint({
+    param($s, $e)
+    $sr = $s.SplitterRectangle
+    if ($sr.Width -le 0 -or $sr.Height -le 0) { return }
+    $gripCol = if ($script:askSplitHover) {
+        [Drawing.Color]::FromArgb(224, 49, 75)
+    } else {
+        $mute
+    }
+    $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(46, 72, 112), 1)
+    $brush = [Drawing.SolidBrush]::new($gripCol)
+    try {
+        $e.Graphics.DrawLine($pen, $sr.Left, $sr.Top, $sr.Right, $sr.Top)
+        $e.Graphics.DrawLine($pen, $sr.Left, $sr.Bottom - 1, $sr.Right, $sr.Bottom - 1)
+        $gw = 72; $gh = 4
+        $gx = $sr.Left + [int](($sr.Width - $gw) / 2)
+        $gy = $sr.Top + [int](($sr.Height - $gh) / 2)
+        $e.Graphics.FillRectangle($brush, $gx, $gy, $gw, $gh)
+    } finally {
+        $pen.Dispose()
+        $brush.Dispose()
+    }
+})
+$askSplit.Add_MouseMove({
+    param($s, $e)
+    $over = $s.SplitterRectangle.Contains($e.Location)
+    if ($over -ne $script:askSplitHover) {
+        $script:askSplitHover = $over
+        $s.Invalidate($s.SplitterRectangle)
+    }
+})
+$askSplit.Add_MouseLeave({
+    if ($script:askSplitHover) {
+        $script:askSplitHover = $false
+        $askSplit.Invalidate($askSplit.SplitterRectangle)
+    }
+})
+$askSplit.Add_SplitterMoved({ $askSplit.Invalidate($askSplit.SplitterRectangle) })
+$askSplit.Add_DoubleClick({
+    $maxDist = $askSplit.Height - $askSplit.Panel2MinSize - $askSplit.SplitterWidth
+    if ($maxDist -le $askSplit.Panel1MinSize) { return }
+    $expanded = [Math]::Min($maxDist, [Math]::Max(180, [int]($askSplit.Height * 0.48)))
+    $askSplit.SplitterDistance = if ($askSplit.SplitterDistance -le 112) { $expanded } else { 96 }
+    $askSplit.Invalidate($askSplit.SplitterRectangle)
+})
 $prompt = New-Object System.Windows.Forms.TextBox
 $prompt.Multiline = $true
 $prompt.ScrollBars = "Vertical"
 $prompt.Location = [Drawing.Point]::new(0, 0)
-$prompt.Size = [Drawing.Size]::new(($askSplit.Panel1.ClientSize.Width - 112), 52)
+$prompt.Size = [Drawing.Size]::new(($askSplit.Panel1.ClientSize.Width - 112), 68)
 Style-Box $prompt
 $askSplit.Panel1.Controls.Add($prompt)
 $script:askWorker = [PowerShell]::Create()
 $script:askJob = $null
-$send = New-Object System.Windows.Forms.Button
-$send.Text = "Send"
-$send.Location = [Drawing.Point]::new(($askSplit.Panel1.ClientSize.Width - 104), 0)
-$send.Size = New-Object System.Drawing.Size(104, 34)
-Paint-Button $send $true
-$send.Add_Click({
+$script:askLastPrompt = ""
+$script:askLastReply = ""
+$script:askLastPath = ""
+$script:askLastSaved = $false
+$script:askTranscript = ""
+$script:askPendingPrompt = ""
+$script:askPendingIsReply = $false
+function Start-DeskAskJob([bool]$AsReply) {
     if ($script:askJob) { return }
-    $request = [pscustomobject]@{
-        Message = [string]$prompt.Text
-        Path = [string]$askPath.Text
-        ImageModel = ($script:modelPick -eq "image")
-        ReviewFile = [bool]$reviewFile.Checked
-        Mode = @("answer", "research", "fix")[$askMode.SelectedIndex]
-        Attachments = [string[]]@($askAttachments.Items | ForEach-Object Path)
+    $msgText = [string]$prompt.Text
+    if ($AsReply -and [string]::IsNullOrWhiteSpace($msgText)) {
+        $prompt.Focus()
+        return
     }
-    $reply.Text = "$($askMode.SelectedItem): working..."
+    $pathText = [string]$askPath.Text
+    # On Reply, ignore a lingering unchanged Path from the prior turn so stale .md paths do not trip /edit.
+    if ($AsReply -and -not [string]::IsNullOrWhiteSpace($pathText) -and $pathText -ceq $script:askLastPath) {
+        $pathText = ""
+    }
+    $request = [pscustomobject]@{
+        Message          = $msgText
+        Path             = $pathText
+        ImageModel       = ($script:modelPick -eq "image")
+        ReviewFile       = [bool]$reviewFile.Checked
+        Mode             = @("answer", "research", "fix")[$askMode.SelectedIndex]
+        Attachments      = [string[]]@($askAttachments.Items | ForEach-Object Path)
+        Reply            = $AsReply
+        PriorPrompt      = $(if ($AsReply) { $script:askLastPrompt } else { "" })
+        PriorReply       = $(if ($AsReply) { $script:askLastReply } else { "" })
+        SavePriorToMongo = ($AsReply -and -not $script:askLastSaved)
+    }
+    $script:askPendingPrompt = $msgText
+    $script:askPendingIsReply = $AsReply
+    if (-not $AsReply) {
+        $script:askLastPath = [string]$askPath.Text
+        $script:askTranscript = ""
+        $reply.Text = "$($askMode.SelectedItem): working..."
+    } else {
+        if (-not [string]::IsNullOrWhiteSpace($pathText)) { $script:askLastPath = $pathText }
+        $reply.Text = ($script:askTranscript + "`r`n`r`n--- Reply ($($askMode.SelectedItem)) ---`r`nYou: $msgText`r`nWorking...").TrimStart()
+        $reply.SelectionStart = $reply.Text.Length
+        $reply.ScrollToCaret()
+    }
     $send.Enabled = $false
+    $replyBtn.Text = "Steer"
+    $replyBtn.Enabled = $true
+    $prompt.Text = ""
     foreach ($control in @($askAttachments) + $script:askAttachmentButtons) { $control.Enabled = $false }
     $script:askWorker.Commands.Clear()
     $script:askWorker.Streams.Error.Clear()
     [void]$script:askWorker.AddCommand($PSCommandPath).AddParameter("AskRequest", $request)
     $script:askJob = $script:askWorker.BeginInvoke()
-})
+}
+function Send-DeskSteerNote {
+    $noteText = ([string]$prompt.Text).Trim()
+    if ([string]::IsNullOrWhiteSpace($noteText)) {
+        $prompt.Focus()
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($env:GODBRAIN_API_TOKEN)) {
+        $reply.AppendText("`r`n[Steer failed: GODBRAIN_API_TOKEN is not set]")
+        return
+    }
+    try {
+        $steerBody = [Text.Encoding]::UTF8.GetBytes((@{ note = $noteText } | ConvertTo-Json -Compress))
+        $steerRes = Invoke-RestMethod -Uri "http://127.0.0.1:8083/api/steer" -Method Post `
+            -Headers @{ Authorization = "Bearer " + $env:GODBRAIN_API_TOKEN } `
+            -ContentType "application/json; charset=utf-8" -Body $steerBody -TimeoutSec 5 -ErrorAction Stop
+        $prompt.Text = ""
+        $reply.AppendText("`r`n[Steered #$($steerRes.queued): $noteText]")
+        $reply.SelectionStart = $reply.Text.Length
+        $reply.ScrollToCaret()
+    } catch {
+        $detail = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        $reply.AppendText("`r`n[Steer rejected: $detail]")
+    }
+}
+$send = New-Object System.Windows.Forms.Button
+$send.Text = "Send"
+$send.Location = [Drawing.Point]::new(($askSplit.Panel1.ClientSize.Width - 104), 0)
+$send.Size = New-Object System.Drawing.Size(104, 32)
+Paint-Button $send $true
+$send.Add_Click({ Start-DeskAskJob $false })
 $askSplit.Panel1.Controls.Add($send)
+$replyBtn = New-Object System.Windows.Forms.Button
+$replyBtn.Text = "Reply"
+$replyBtn.Location = [Drawing.Point]::new(($askSplit.Panel1.ClientSize.Width - 104), 36)
+$replyBtn.Size = New-Object System.Drawing.Size(104, 32)
+$replyBtn.Enabled = $false
+$replyBtn.AccessibleName = "Save prior turn to Mongo and reply, or steer an active run"
+Paint-Button $replyBtn $false
+$replyBtn.Add_Click({ if ($script:askJob) { Send-DeskSteerNote } else { Start-DeskAskJob $true } })
+$askSplit.Panel1.Controls.Add($replyBtn)
 $reviewFile = [System.Windows.Forms.CheckBox]::new()
 $reviewFile.Text = "Review complete file (read-only; auto above 128 KiB)"
 $reviewFile.ForeColor = $ink
-$reviewFile.Location = [Drawing.Point]::new(0, 56)
+$reviewFile.Location = [Drawing.Point]::new(0, 72)
 $reviewFile.Size = [Drawing.Size]::new($askSplit.Panel1.ClientSize.Width, 24)
 $askSplit.Panel1.Controls.Add($reviewFile)
 function Update-Ask {
@@ -4086,13 +4441,40 @@ function Update-Ask {
     try {
         $result = @($script:askWorker.EndInvoke($script:askJob))
         if ($result.Count -ne 1) { throw "Invalid Ask response." }
-        $reply.Text = ([string]$result[0]) -replace "\r?\n", "`r`n"
+        $formatted = ([string]$result[0]) -replace "\r?\n", "`r`n"
+        $bodyOnly = $formatted
+        $wasSaved = $false
+        if ($formatted -match '^(?s)\[([^\r\n]+)\]\r\n\r\n(.*)$') {
+            $headerText = $Matches[1]
+            $bodyOnly = $Matches[2]
+            $wasSaved = ($headerText -match 'memory: Mongo\b')
+        }
+        $script:askLastPrompt = $script:askPendingPrompt
+        $script:askLastReply = $bodyOnly
+        $script:askLastSaved = $wasSaved
+        if ($script:askPendingIsReply -and -not [string]::IsNullOrWhiteSpace($script:askTranscript)) {
+            $script:askTranscript = $script:askTranscript + "`r`n`r`n--- Reply ---`r`nYou: $($script:askPendingPrompt)`r`n`r`n$formatted"
+            $prompt.Text = ""
+            $prompt.Focus()
+        } else {
+            $script:askTranscript = $formatted
+        }
+        $reply.Text = $script:askTranscript
+        $reply.SelectionStart = $reply.Text.Length
+        $reply.ScrollToCaret()
     } catch {
-        $reply.Text = "Error: $($_.Exception.GetBaseException().Message)"
-        if ($_.ErrorDetails.Message) { $reply.Text += "`r`n$($_.ErrorDetails.Message)" }
+        $errLine = "Error: $($_.Exception.GetBaseException().Message)"
+        if ($_.ErrorDetails.Message) { $errLine += "`r`n$($_.ErrorDetails.Message)" }
+        if ($script:askPendingIsReply -and -not [string]::IsNullOrWhiteSpace($script:askTranscript)) {
+            $reply.Text = $script:askTranscript + "`r`n`r`n$errLine"
+        } else {
+            $reply.Text = $errLine
+        }
     } finally {
         $script:askJob = $null
         $send.Enabled = $true
+        $replyBtn.Text = "Reply"
+        $replyBtn.Enabled = (-not [string]::IsNullOrWhiteSpace($script:askLastReply))
         foreach ($control in @($askAttachments) + $script:askAttachmentButtons) { $control.Enabled = $true }
     }
 }
@@ -4108,6 +4490,7 @@ $askPath.Anchor = "Top, Left, Right"
 $prompt.Anchor = "Top, Bottom, Left, Right"
 $reviewFile.Anchor = "Bottom, Left, Right"
 $send.Anchor = "Top, Right"
+$replyBtn.Anchor = "Top, Right"
 
 Add-Head $pageLyrics "Lyrics Sync Studio" 14
 $script:LyricsRoot = "C:\nvme\stt\lyrics"

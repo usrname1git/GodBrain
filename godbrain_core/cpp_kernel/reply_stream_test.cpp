@@ -14,6 +14,7 @@ struct MockCompletion {
     std::string finish = "stop";
     int required_tokens = 0;
     int status = 200;
+    std::function<void()> on_serve;
 };
 
 struct ReplyResult {
@@ -72,6 +73,7 @@ int main() {
             }
             reply = completions[index];
         }
+        if (reply.on_serve) reply.on_serve();
         if (body.at("max_tokens").get<int>() < reply.required_tokens) {
             reply.deltas = {{{"reasoning_content", "PRIVATE_REASONING: harmless fixture budget exhausted."}}};
             reply.finish = "length";
@@ -1392,8 +1394,67 @@ int main() {
                   native_chain["verification"]["status"] == "not_run" &&
                   native_chain["skill_promote_eligible"] == false &&
                   native_chain["tool_evidence"].size() == 1 &&
-                  native_chain["tool_evidence"][0]["executor_ok"] == true,
-              "tool completion was confused with independently verified task success");
+                  native_chain["tool_evidence"][0]["executor_ok"] == true &&
+                  native_chain["tool_evidence"][0].contains("wall_ms") &&
+                  tool.receipt.contains("telemetry") &&
+                  tool.receipt["telemetry"].is_object() &&
+                  tool.receipt["telemetry"]["model_requests"] == 2 &&
+                  tool.receipt["telemetry"].contains("wall_ms") &&
+                  tool.receipt["telemetry"].contains("tool_wall_ms"),
+              "tool completion or telemetry receipt missing expected fields");
+
+        // Mid-run steering queue: rejected when idle, drained into next flattened hop when active,
+        // bounded to 4 notes / 1024 bytes, and cleared on exit.
+        {
+            std::string active_id;
+            size_t queued = 0;
+            std::string err;
+            check(enqueue_steer_note("idle note", "", active_id, queued, err) == 409,
+                  "steering was accepted with no active run");
+            check(enqueue_steer_note(std::string(1025, 'a'), "", active_id, queued, err) == 400,
+                  "oversized steering note was accepted");
+
+            MockCompletion steered_hop = tool_reply;
+            bool injected_ok = false;
+            bool overflow_rejected = false;
+            steered_hop.on_serve = [&] {
+                std::string aid;
+                size_t q = 0;
+                std::string e;
+                const int s1 = enqueue_steer_note("Focus strictly on granted roots.", "", aid, q, e);
+                injected_ok = (s1 == 200 && !aid.empty() && q == 1);
+                enqueue_steer_note("Note 2", "", aid, q, e);
+                enqueue_steer_note("Note 3", "", aid, q, e);
+                enqueue_steer_note("Note 4", "", aid, q, e);
+                overflow_rejected = (enqueue_steer_note("Note 5", "", aid, q, e) == 429);
+            };
+            const auto steered_run = run(
+                {steered_hop, completion(private_text, "Steered roots inspected.")},
+                "on", "Fixture steered tool question.");
+            const auto& hop2_prompt =
+                steered_run.requests.at(1).at("messages").back().at("content").get<std::string>();
+            check(injected_ok && overflow_rejected &&
+                      steered_run.answer == "Steered roots inspected." &&
+                      hop2_prompt.find("[Operator mid-run steering") != std::string::npos &&
+                      hop2_prompt.find("Focus strictly on granted roots.") != std::string::npos &&
+                      steered_run.receipt["steered_notes"].size() == 4 &&
+                      steered_run.receipt["steered_notes"][0] == "Focus strictly on granted roots.",
+                  "mid-run steering note was not queued, bounded, and drained into next hop");
+            check(enqueue_steer_note("after finish", "", active_id, queued, err) == 409,
+                  "steering state was not cleared after run exit");
+        }
+
+        // UTF-8 safe clipping for /api/last and /api/brief (never splits multi-byte codepoints).
+        {
+            const std::string utf8_sample =
+                std::string(158, 'a') + "\xE2\x80\x94" + "tail" + "\xF0\x9F\x98\x80" + "end";
+            for (size_t max_len : {size_t{158}, size_t{159}, size_t{160}, size_t{161}}) {
+                const std::string clipped = clip_pending_line(utf8_sample, max_len);
+                const std::string serialized = json({{"response", clipped}}).dump();
+                check(!serialized.empty() && clipped.find("...") != std::string::npos,
+                      "clip_pending_line failed UTF-8 safe JSON serialization");
+            }
+        }
         const auto events = load_core_event_tail(20);
         bool correlated = false;
         for (const auto& row : events) {
@@ -1521,14 +1582,20 @@ int main() {
         check(read_ok && full_result.size() > 12000, "large result fixture did not exceed clipping");
         run({large_call, completion("", "Read complete.")}, "on", "Fixture large read.");
         const auto large_chain = load_chain();
+        const std::string spilled_path =
+            large_chain["tool_evidence"][0].value("artifact_path", "");
         check(large_chain["tool_evidence"][0]["result_bytes"] == full_result.size() &&
                   large_chain["tool_evidence"][0]["result_keccak256"] ==
                       browser_evidence::keccak_hex(full_result) &&
                   large_chain["ledger"].get<std::string>().size() <= kToolContextBytes &&
                   large_chain["ledger"].get<std::string>().find("Tool result omitted") != std::string::npos &&
+                  !spilled_path.empty() &&
+                  std::filesystem::exists(spilled_path) &&
+                  large_chain["tool_evidence"][0]["artifact_bytes"] == full_result.size() &&
+                  large_chain["ledger"].get<std::string>().find(spilled_path) != std::string::npos &&
                   large_chain["status"] == "failed" &&
                   large_chain["tool_evidence"][0]["content_retained"] == false,
-              "executor evidence was taken after presentation clipping");
+              "executor evidence or artifact spill failed on oversized output");
         for (const auto& row : load_core_event_tail(20)) {
             check(row.dump().find("RAW_FIXTURE_KEEP_LOCAL") == std::string::npos,
                   "raw tool content escaped into the metadata journal");
