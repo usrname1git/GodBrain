@@ -1279,7 +1279,11 @@ function Invoke-DeskAsk($Request) {
         if (-not [string]::IsNullOrWhiteSpace($priorReply)) {
             $pClip = if ($priorPrompt.Length -gt 1200) { $priorPrompt.Substring(0, 1200) + "..." } else { $priorPrompt }
             $rClip = if ($priorReply.Length -gt 4000) { $priorReply.Substring(0, 4000) + "..." } else { $priorReply }
-            $text = "Prior turn (confirmed context):`nUser: $pClip`nAssistant: $rClip`n`nFollow-up:`n$text"
+            if ($text -match '^\s*(?i)no tools\b') {
+                $text = "no tools`nPrior turn (confirmed context):`nUser: $pClip`nAssistant: $rClip`n`nFollow-up:`n$text"
+            } else {
+                $text = "Prior turn (confirmed context):`nUser: $pClip`nAssistant: $rClip`n`nFollow-up:`n$text"
+            }
         }
     }
     $body = @{ message = $text; tool_mode = $mode } | ConvertTo-Json -Compress
@@ -1331,7 +1335,7 @@ function Invoke-DeskAsk($Request) {
                 $artNames = @($artifactRows | ForEach-Object { [System.IO.Path]::GetFileName([string]$_.artifact_path) })
                 $notice += "; artifact(s): $($artNames -join ', ')"
             }
-            $steeredRows = @($receipt.steered_notes)
+            $steeredRows = @($receipt.steered_notes | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
             if ($steeredRows.Count -gt 0) {
                 $notice += "; steered: $($steeredRows.Count)"
             }

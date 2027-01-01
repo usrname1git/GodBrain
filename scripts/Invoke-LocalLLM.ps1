@@ -139,7 +139,8 @@ if (-not $NoSharedMemory -and $Prompt -notmatch '^\s*(?i)no tools\b') {
         }
     }
     if ($Stats -and $result.request_receipt.telemetry) {
-        Write-AaiTelemetryFooter -Telemetry $result.request_receipt.telemetry -Attempts @($result.request_receipt.tool_attempts) -SteeredNotes @($result.request_receipt.steered_notes)
+        $steeredClean = @($result.request_receipt.steered_notes | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        Write-AaiTelemetryFooter -Telemetry $result.request_receipt.telemetry -Attempts @($result.request_receipt.tool_attempts) -SteeredNotes $steeredClean
     }
     return (Format-SafeAnsiSgr -Text $result.response -Enable $wantAnsi)
 }

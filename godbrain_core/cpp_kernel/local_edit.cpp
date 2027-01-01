@@ -533,7 +533,7 @@ void save_result(
 
 bool looks_rel_path(const std::string& path) {
     if (!path_ok(path)) return false;
-    const std::string lower = ascii_lower(path);
+    const std::string lower = ascii_lower(replace_slashes(path));
     return is_workspace_frontend_asset(lower) ||
            ends_with(lower, ".ps1") || ends_with(lower, ".cpp") ||
            ends_with(lower, ".h") || ends_with(lower, ".go") ||

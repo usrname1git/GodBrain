@@ -2359,11 +2359,13 @@ constexpr size_t kMaxSteerNoteBytes = 1024;
 struct ActiveSteerGuard {
     std::string task_id;
     explicit ActiveSteerGuard(const std::string& id) : task_id(id) {
+        if (task_id.empty()) return;
         std::lock_guard<std::mutex> lock(g_chain_mu);
         g_active_steer_task_id = task_id;
         g_steer_queue.clear();
     }
     ~ActiveSteerGuard() {
+        if (task_id.empty()) return;
         std::lock_guard<std::mutex> lock(g_chain_mu);
         if (g_active_steer_task_id == task_id) {
             g_active_steer_task_id.clear();
@@ -2627,12 +2629,13 @@ static ToolArtifact spill_tool_artifact(const std::string& task_id,
     uint64_t total_bytes = 0;
     for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) break;
-        if (!de.is_regular_file(ec) || ec) continue;
+        std::error_code entry_ec;
+        if (!de.is_regular_file(entry_ec) || entry_ec) continue;
         if (de.path().extension() != ".txt") continue;
-        const uint64_t sz = de.file_size(ec);
-        if (ec) continue;
-        const auto mt = de.last_write_time(ec);
-        if (ec) continue;
+        const uint64_t sz = de.file_size(entry_ec);
+        if (entry_ec) continue;
+        const auto mt = de.last_write_time(entry_ec);
+        if (entry_ec) continue;
         entries.push_back({de.path(), mt, sz});
         total_bytes += sz;
     }
@@ -4444,7 +4447,7 @@ std::string run_colibri_serve(
             evidence.history_complete = false;
         }
     }
-    ActiveSteerGuard steer_guard(evidence.task_id);
+    ActiveSteerGuard steer_guard(max_tool_rounds > 1 ? evidence.task_id : std::string());
     const ULONGLONG turn_start_ms = GetTickCount64();
     const auto finalize_telemetry = [&]() {
         uint64_t prompt_tokens = 0;
@@ -4960,13 +4963,20 @@ std::string run_colibri_serve(
         last_tool_out.clear();
         bool new_research_evidence = false;
         bool research_capacity_reached = false;
-        for (const auto& result : results) {
+        for (size_t result_idx = 0; result_idx < results.size(); ++result_idx) {
+            const auto& result = results[result_idx];
             const auto hash = browser_evidence::keccak_hex(result);
             auto find_evidence_row = [&]() -> json* {
-                for (auto& row : evidence.results) {
-                    if (row.value("result_keccak256", "") == hash) return &row;
+                if (results.size() == observations.size() &&
+                    evidence_start + result_idx < evidence.results.size()) {
+                    return &evidence.results[evidence_start + result_idx];
                 }
-                return nullptr;
+                for (size_t k = evidence_start; k < evidence.results.size(); ++k) {
+                    if (evidence.results[k].value("result_keccak256", "") == hash) {
+                        return &evidence.results[k];
+                    }
+                }
+                return evidence_start < evidence.results.size() ? &evidence.results[evidence_start] : nullptr;
             };
             const auto maybe_spill_artifact = [&]() -> std::string {
                 json* row = find_evidence_row();
@@ -4989,11 +4999,18 @@ std::string run_colibri_serve(
                 }
                 if (tool_ledger.size() + result.size() + 1 > kResearchToolContextBytes - 256) {
                     const std::string art_note = maybe_spill_artifact();
-                    const std::string omission =
+                    const std::string base_omission =
                         "\nResearch capacity reached: a new result was omitted. Prior complete "
                         "observations remain retained. Do not claim the omitted evidence was "
-                        "supplied. Narrow the task; no partial source was supplied." +
-                        (art_note.empty() ? std::string("\n") : ("\n" + art_note + "\n"));
+                        "supplied. Narrow the task; no partial source was supplied.\n";
+                    const std::string rich_omission =
+                        art_note.empty() ? base_omission
+                                         : (base_omission.substr(0, base_omission.size() - 1) +
+                                            "\n" + art_note + "\n");
+                    const std::string& omission =
+                        (tool_ledger.size() + 1 + rich_omission.size() <= kResearchToolContextBytes)
+                            ? rich_omission
+                            : base_omission;
                     if (tool_ledger.find("Research capacity reached:") == std::string::npos) {
                         append_tool_context(tool_ledger, omission, kResearchToolContextBytes);
                     }
@@ -5982,7 +5999,7 @@ int main() {
             }
             if ((tool_mode == local_tools::ToolMode::Answer ||
                  tool_mode == local_tools::ToolMode::Research) &&
-                local_edit::looks_like_edit_request(user_msg)) {
+                is_explicit_slash_edit(user_msg)) {
                 res.status = 400;
                 res.set_content(
                     "{\"response\":\"Select Fix mode to request /edit; no edit was attempted.\"}",
