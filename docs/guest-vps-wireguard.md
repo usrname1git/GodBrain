@@ -9,7 +9,10 @@ client without VPN conflicts.
 ## Security boundary
 
 - `guest-proxy.exe` (`godbrain_core\guest_proxy`) forwards **only**
-  `/v1/models`, `/v1/chat/completions`, and its embedded dark Web UI (`/`).
+  `/v1/models`, `/v1/chat/completions`, `/api/guest/status`, its embedded dark
+  Web UI (`/`), and (only for keys with `allow_switch: true`)
+  `GET /api/guest/models` + `POST /api/guest/switch` bounded to cataloged EXL3
+  models and safe 16 GB context/KV/MTP presets.
 - Separate per-friend revocable keys live in `logs\guest-keys.json` (gitignored).
 - Zero access to `:8083` kernel, `GODBRAIN_API_TOKEN`, MongoDB shared memory,
   `tools`, SSH, or RustDesk.
@@ -24,13 +27,14 @@ client without VPN conflicts.
 # Build + run unit tests
 .\scripts\Manage-GuestProxy.ps1 Build
 
-# Create separate revocable keys per friend
+# Create separate revocable keys per friend (opt-in -AllowSwitch for trusted friends)
 .\scripts\Manage-GuestProxy.ps1 AddKey -Name brother
-.\scripts\Manage-GuestProxy.ps1 AddKey -Name china-friend -MaxTokens 4096
+.\scripts\Manage-GuestProxy.ps1 AddKey -Name bee -MaxTokens 16384 -AllowSwitch
 
-# List / revoke any time (takes effect immediately, no restart)
+# Update / list / revoke any time (takes effect immediately, no restart)
+.\scripts\Manage-GuestProxy.ps1 SetKey -Name bee -AllowSwitch
 .\scripts\Manage-GuestProxy.ps1 ListKeys
-.\scripts\Manage-GuestProxy.ps1 RevokeKey -Name china-friend
+.\scripts\Manage-GuestProxy.ps1 RevokeKey -Name brother
 ```
 
 ---

@@ -34,7 +34,7 @@
   .brand { font-weight: 700; letter-spacing: 0.3px; display: flex; align-items: center; gap: 8px; }
   .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); display: inline-block; }
   .dot.ready { background: var(--ok); }
-  .dot.busy, .dot.cs2 { background: var(--warn); }
+  .dot.busy, .dot.cs2, .dot.switching { background: var(--warn); }
   .dot.offline { background: var(--err); }
   .status-text { font-size: 12px; color: var(--muted); }
   .hdr-actions { display: flex; gap: 8px; align-items: center; }
@@ -111,11 +111,16 @@
   }
   .modal h2 { margin: 0; font-size: 18px; }
   .modal p { margin: 0; font-size: 13px; color: var(--muted); }
-  .modal input {
+  .modal input, .modal select {
     background: #070d16; color: var(--ink); border: 1px solid var(--border);
-    border-radius: 6px; padding: 10px; font-size: 14px;
+    border-radius: 6px; padding: 9px 10px; font-size: 14px; width: 100%;
   }
+  .modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  .modal .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .modal .hint { font-size: 12px; color: var(--muted); min-height: 16px; }
   .modal .err-msg { color: #ff8e83; font-size: 13px; min-height: 18px; }
+  .sys-opts { display: flex; align-items: center; gap: 12px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .sys-opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -126,6 +131,7 @@
       <div id="statusText" class="status-text">Checking status...</div>
     </div>
     <div class="hdr-actions">
+      <button id="modelBtn" type="button" style="display:none">Model</button>
       <button id="sysBtn" type="button">System</button>
       <button id="newBtn" type="button">New chat</button>
       <button id="keyBtn" type="button">Key</button>
@@ -137,6 +143,9 @@
   </main>
   <div id="sysBar" class="sys-bar">
     <textarea id="sysPrompt" placeholder="Optional system prompt (stays in your browser only)"></textarea>
+    <div class="sys-opts">
+      <label><input id="thinkToggle" type="checkbox" checked> Enable thinking</label>
+    </div>
   </div>
   <footer>
     <textarea id="prompt" rows="1" placeholder="Message... (Enter to send, Shift+Enter for newline)"></textarea>
@@ -158,6 +167,49 @@
   </div>
 </div>
 
+<div id="modelModal" class="overlay">
+  <div class="modal">
+    <h2>Model &amp; GPU Config</h2>
+    <p>Hot-swap the local EXL3 model on the RTX 4080 SUPER (~15–40s reload).</p>
+    <label>EXL3 Model
+      <select id="swModel"></select>
+    </label>
+    <div class="row">
+      <label>Context size
+        <select id="swContext">
+          <option value="">Model default</option>
+          <option value="8192">8K (8192)</option>
+          <option value="16384">16K (16384)</option>
+          <option value="32768">32K (32768)</option>
+          <option value="65536">64K (65536)</option>
+          <option value="131072">128K (131072)</option>
+        </select>
+      </label>
+      <label>KV cache quant
+        <select id="swKv">
+          <option value="">Model default</option>
+          <option value="4">4-bit (most ctx)</option>
+          <option value="8,4">8,4 mixed (balanced)</option>
+          <option value="8">8-bit (highest precision)</option>
+        </select>
+      </label>
+    </div>
+    <label>MTP speculative decoding
+      <select id="swMtp">
+        <option value="">Model default</option>
+        <option value="on">On (faster decode)</option>
+        <option value="off">Off (more VRAM headroom)</option>
+      </select>
+    </label>
+    <div id="swHint" class="hint"></div>
+    <div id="swErr" class="err-msg"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button id="swCancelBtn" type="button">Cancel</button>
+      <button id="swApplyBtn" class="primary" type="button">Apply &amp; Reload</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   const KEY_STORE = "gb_guest_api_key";
@@ -175,10 +227,23 @@
   const keyErr = document.getElementById("keyErr");
   const sysBar = document.getElementById("sysBar");
   const sysPromptEl = document.getElementById("sysPrompt");
+  const thinkToggle = document.getElementById("thinkToggle");
+  const modelBtn = document.getElementById("modelBtn");
+  const modelModal = document.getElementById("modelModal");
+  const swModelEl = document.getElementById("swModel");
+  const swContextEl = document.getElementById("swContext");
+  const swKvEl = document.getElementById("swKv");
+  const swMtpEl = document.getElementById("swMtp");
+  const swHintEl = document.getElementById("swHint");
+  const swErrEl = document.getElementById("swErr");
+  const swCancelBtn = document.getElementById("swCancelBtn");
+  const swApplyBtn = document.getElementById("swApplyBtn");
 
   let history = [];
   let activeModel = "default";
   let controller = null;
+  let catalogModels = [];
+  let switchBusy = false;
 
   function getKey() { return (localStorage.getItem(KEY_STORE) || "").trim(); }
   function showKeyModal(msg) {
@@ -250,8 +315,15 @@
       dotEl.className = "dot " + (data.status || "offline");
       if (data.model) { activeModel = data.model; modelEl.textContent = data.model; }
       else { modelEl.textContent = "Private GPU"; }
-      statusEl.textContent = (data.friend ? data.friend + " · " : "") + (data.status || "offline");
-      if (data.status === "cs2" || data.status === "offline") {
+      modelBtn.style.display = data.allow_switch ? "inline-block" : "none";
+      const meta = [];
+      if (data.friend) meta.push(data.friend);
+      meta.push(data.status || "offline");
+      if (data.context_length) meta.push(Math.round(data.context_length / 1024) + "K ctx");
+      if (data.cache_quant) meta.push("KV " + data.cache_quant);
+      if (data.mtp) meta.push("MTP");
+      statusEl.textContent = meta.join(" · ");
+      if (data.status === "cs2" || data.status === "offline" || data.status === "switching") {
         showBanner(data.message || "Model offline.", false);
       } else {
         showBanner("", false);
@@ -290,13 +362,17 @@
     let full = "";
     let reasonBuf = "";
     try {
+      const reqBody = { model: activeModel, messages: msgs, stream: true };
+      if (!thinkToggle.checked) {
+        reqBody.chat_template_kwargs = { enable_thinking: false };
+      }
       const res = await fetch("/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": "Bearer " + k
         },
-        body: JSON.stringify({ model: activeModel, messages: msgs, stream: true }),
+        body: JSON.stringify(reqBody),
         signal: controller.signal
       });
 
@@ -394,6 +470,91 @@
   });
   keyInput.addEventListener("keydown", e => {
     if (e.key === "Enter") document.getElementById("saveKeyBtn").click();
+  });
+
+  function updateSwitchHint() {
+    const m = catalogModels.find(x => x.id === swModelEl.value);
+    if (!m) { swHintEl.textContent = ""; return; }
+    swMtpEl.disabled = !m.supports_mtp;
+    if (!m.supports_mtp) swMtpEl.value = "";
+    const parts = [];
+    if (m.defaults && m.defaults.context) parts.push(Math.round(m.defaults.context / 1024) + "K ctx");
+    if (m.defaults && m.defaults.cache_quant) parts.push("KV " + m.defaults.cache_quant);
+    parts.push(m.supports_mtp ? ("MTP " + (m.defaults && m.defaults.mtp ? "on" : "off")) : "MTP n/a");
+    swHintEl.textContent = "Defaults: " + parts.join(" · ");
+  }
+
+  async function openModelModal() {
+    const k = getKey();
+    if (!k || switchBusy) return;
+    swErrEl.textContent = "";
+    swHintEl.textContent = "Loading EXL3 catalog...";
+    swApplyBtn.disabled = true;
+    modelModal.classList.add("show");
+    try {
+      const res = await fetch("/api/guest/models", { headers: { Authorization: "Bearer " + k } });
+      const data = await res.json();
+      if (!res.ok) {
+        swErrEl.textContent = (data && data.error && data.error.message) || ("HTTP " + res.status);
+        swHintEl.textContent = "";
+        return;
+      }
+      catalogModels = data.models || [];
+      swModelEl.innerHTML = "";
+      for (const m of catalogModels) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.label + (m.active ? " (active)" : "");
+        if (m.active) opt.selected = true;
+        swModelEl.appendChild(opt);
+      }
+      swContextEl.value = data.context_length ? String(data.context_length) : "";
+      swKvEl.value = data.cache_quant || "";
+      swMtpEl.value = "";
+      updateSwitchHint();
+      swApplyBtn.disabled = catalogModels.length === 0;
+    } catch {
+      swErrEl.textContent = "Failed to load models.";
+      swHintEl.textContent = "";
+    }
+  }
+
+  swModelEl.addEventListener("change", updateSwitchHint);
+  modelBtn.addEventListener("click", openModelModal);
+  swCancelBtn.addEventListener("click", () => { if (!switchBusy) modelModal.classList.remove("show"); });
+  swApplyBtn.addEventListener("click", async () => {
+    const k = getKey();
+    if (!k || switchBusy || !swModelEl.value) return;
+    switchBusy = true;
+    swApplyBtn.disabled = true;
+    swCancelBtn.disabled = true;
+    swErrEl.textContent = "";
+    swHintEl.textContent = "Reloading EXL3 model on GPU (~15–40s)...";
+    const payload = { model: swModelEl.value };
+    if (swContextEl.value) payload.context = parseInt(swContextEl.value, 10);
+    if (swKvEl.value) payload.cache_quant = swKvEl.value;
+    if (!swMtpEl.disabled && swMtpEl.value) payload.mtp = (swMtpEl.value === "on");
+    try {
+      const res = await fetch("/api/guest/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + k },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        swErrEl.textContent = (data && data.error && data.error.message) || ("HTTP " + res.status);
+        updateSwitchHint();
+        return;
+      }
+      modelModal.classList.remove("show");
+      await refreshStatus();
+    } catch {
+      swErrEl.textContent = "Switch request failed or timed out.";
+    } finally {
+      switchBusy = false;
+      swApplyBtn.disabled = false;
+      swCancelBtn.disabled = false;
+    }
   });
 
   if (!getKey()) showKeyModal("");

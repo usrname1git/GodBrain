@@ -10,6 +10,14 @@ param(
     [switch]$Force,
     [switch]$DryRun,
     [switch]$Json,
+    [ValidateRange(0, 262144)]
+    [int]$Context = 0,
+    [ValidateSet("", "4", "8", "8,4", "fp16")]
+    [string]$CacheQuant = "",
+    [ValidateSet("", "on", "off")]
+    [string]$Mtp = "",
+    [ValidateRange(0, 12)]
+    [int]$NumDraftTokens = 0,
     [ValidateRange(10, 600)]
     [int]$TimeoutSeconds = 180,
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot)
@@ -62,11 +70,39 @@ $inventory = @(Get-DeskModelInventory -SettingsPath $settingsPath -LiveModelId $
 
 if ($List -or ([string]::IsNullOrWhiteSpace($Model) -and -not $Stop)) {
     if ($Json) {
+        $jsonModels = @()
+        foreach ($item in @($inventory)) {
+            $def = $null
+            if ($item.Kind -eq "exl3") {
+                try {
+                    $d = Get-DeskModelDefaults $item.Id
+                    $def = [ordered]@{
+                        context     = [int]$d.Context
+                        cache_quant = [string]$d.CacheQuant
+                        mtp         = [bool]$d.Mtp
+                    }
+                } catch {}
+            }
+            $jsonModels += [ordered]@{
+                Index      = $item.Index
+                Id         = $item.Id
+                Label      = $item.Label
+                Kind       = $item.Kind
+                ModelId    = $item.ModelId
+                Mtp        = [bool]$item.Mtp
+                Discovered = [bool]$item.Discovered
+                Specialty  = $item.Specialty
+                Active     = [bool]$item.Active
+                Selected   = [bool]$item.Selected
+                ModelDir   = $item.ModelDir
+                Defaults   = $def
+            }
+        }
         $out = [ordered]@{
             active_model = $liveId
-            models       = @($inventory | Select-Object Index, Id, Label, Kind, ModelId, Mtp, Discovered, Specialty, Active, Selected, ModelDir)
+            models       = $jsonModels
         }
-        Write-Output ($out | ConvertTo-Json -Depth 5)
+        Write-Output ($out | ConvertTo-Json -Depth 6)
     } else {
         Write-Output (Format-ModelListText $inventory $liveId)
     }
@@ -120,10 +156,29 @@ $profiles = @{}
 if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
     $profiles = Read-DeskModelProfiles $settingsPath
 }
-$profile = if ($profiles.ContainsKey($target.Id)) {
+$baseProfile = if ($profiles.ContainsKey($target.Id)) {
     $profiles[$target.Id]
 } else {
     Get-DeskModelDefaults $target.Id
+}
+$profile = @{}
+foreach ($k in $baseProfile.Keys) { $profile[$k] = $baseProfile[$k] }
+$hasOverride = $false
+if ($Context -gt 0) {
+    $profile.Context = $Context
+    $hasOverride = $true
+}
+if (-not [string]::IsNullOrWhiteSpace($CacheQuant)) {
+    $profile.CacheQuant = $CacheQuant
+    $hasOverride = $true
+}
+if (-not [string]::IsNullOrWhiteSpace($Mtp)) {
+    $profile.Mtp = ($Mtp -ceq "on")
+    $hasOverride = $true
+}
+if ($NumDraftTokens -gt 0) {
+    $profile.NumDraftTokens = $NumDraftTokens
+    $hasOverride = $true
 }
 $launcher = $target.Launcher
 if ([string]::IsNullOrWhiteSpace($launcher)) {
@@ -166,16 +221,41 @@ if ($p8000) {
     }
 }
 
-# Short-circuit if requested model is already active on :8888
+# Short-circuit if requested model (and any requested runtime overrides) are already active on :8888
 if ($target.Active) {
-    Write-DeskSelectedModel $settingsPath $target.Id
-    $msg = "Already running: $($target.Label) ($($target.ModelId)) on :8888."
-    if ($Json) {
-        Write-Output (@{ status = "already_running"; id = $target.Id; label = $target.Label; model_id = $target.ModelId } | ConvertTo-Json -Compress)
-    } else {
-        Write-Output $msg
+    $liveHealth = $null
+    try { $liveHealth = Invoke-RestMethod -Uri "http://127.0.0.1:8888/health" -TimeoutSec 2 -ErrorAction Stop } catch {}
+    $liveMtp = [bool]($liveHealth -and $liveHealth.PSObject.Properties["drafting"] -and $liveHealth.drafting -and $liveHealth.drafting.mode -eq "mtp")
+    $liveCtx = if ($liveHealth -and $liveHealth.PSObject.Properties["context_length"]) { [int]$liveHealth.context_length } else { 0 }
+    $liveKv = if ($liveHealth -and $liveHealth.PSObject.Properties["cache_quant"]) { [string]$liveHealth.cache_quant } else { "" }
+    $liveDraft = if ($liveHealth -and $liveHealth.PSObject.Properties["drafting"] -and $liveHealth.drafting) { [int]$liveHealth.drafting.num_draft_tokens } else { 0 }
+
+    $configMatches = $true
+    if ($hasOverride) {
+        if (-not $liveHealth) { $configMatches = $false }
+        if ($Context -gt 0 -and $liveCtx -ne $Context) { $configMatches = $false }
+        if (-not [string]::IsNullOrWhiteSpace($CacheQuant) -and $liveKv -ine $CacheQuant) { $configMatches = $false }
+        if (-not [string]::IsNullOrWhiteSpace($Mtp) -and $liveMtp -ne ($Mtp -ceq "on")) { $configMatches = $false }
+        if ($NumDraftTokens -gt 0 -and $profile.Mtp -and $liveDraft -ne $NumDraftTokens) { $configMatches = $false }
     }
-    exit 0
+    if ($configMatches) {
+        Write-DeskSelectedModel $settingsPath $target.Id
+        $msg = "Already running: $($target.Label) ($($target.ModelId)) on :8888."
+        if ($Json) {
+            Write-Output ([ordered]@{
+                status         = "already_running"
+                id             = $target.Id
+                label          = $target.Label
+                model_id       = $target.ModelId
+                context_length = $liveCtx
+                cache_quant    = $liveKv
+                mtp            = $liveMtp
+            } | ConvertTo-Json -Compress)
+        } else {
+            Write-Output $msg
+        }
+        exit 0
+    }
 }
 
 # Stop existing :8888 listener if running
@@ -236,6 +316,7 @@ while ((Get-Date) -lt $deadline) {
         $models = Invoke-RestMethod -Uri "http://127.0.0.1:8888/v1/models" -TimeoutSec 2 -ErrorAction Stop
         $loadedId = if ($models.data -and $models.data.Count -gt 0) { [string]$models.data[0].id } else { "" }
         if ($loadedId -and ($loadedId -ieq $target.ModelId -or $loadedId -ieq $target.Id)) {
+            $readyMtp = [bool]($health.PSObject.Properties["drafting"] -and $health.drafting -and $health.drafting.mode -eq "mtp")
             $readyInfo = [ordered]@{
                 status         = "ready"
                 id             = $target.Id
@@ -243,6 +324,7 @@ while ((Get-Date) -lt $deadline) {
                 model_id       = $loadedId
                 context_length = $health.context_length
                 cache_quant    = $health.cache_quant
+                mtp            = $readyMtp
             }
             break
         }
