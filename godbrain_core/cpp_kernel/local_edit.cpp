@@ -107,14 +107,18 @@ std::string json_escape(const std::string& text) {
     return out.str();
 }
 
+bool is_workspace_frontend_asset(const std::string& lower_rel) {
+    return lower_rel == "godbrain_core\\frontend\\workspace.html" ||
+           lower_rel == "godbrain_core\\frontend\\workspace.js" ||
+           lower_rel == "godbrain_core\\frontend\\workspace.css";
+}
+
 std::string check_profile_for_impl(std::string rel) {
     rel = ascii_lower(replace_slashes(rel));
     if (rel == "godbrain_core\\frontend\\galaxy.html") {
         return "galaxy-html-static-v1";
     }
-    if (rel == "godbrain_core\\frontend\\workspace.html" ||
-        rel == "godbrain_core\\frontend\\workspace.js" ||
-        rel == "godbrain_core\\frontend\\workspace.css") {
+    if (is_workspace_frontend_asset(rel)) {
         return "workspace-frontend-static-v1";
     }
     if (rel.rfind("godbrain_core\\memory_store\\", 0) == 0 && ends_with(rel, ".go")) {
@@ -530,7 +534,8 @@ void save_result(
 bool looks_rel_path(const std::string& path) {
     if (!path_ok(path)) return false;
     const std::string lower = ascii_lower(path);
-    return ends_with(lower, ".ps1") || ends_with(lower, ".cpp") ||
+    return is_workspace_frontend_asset(lower) ||
+           ends_with(lower, ".ps1") || ends_with(lower, ".cpp") ||
            ends_with(lower, ".h") || ends_with(lower, ".go") ||
            ends_with(lower, ".html") || ends_with(lower, ".md") ||
            ends_with(lower, ".cmd") || ends_with(lower, ".txt");
@@ -576,6 +581,9 @@ std::string guess_file(const std::string& text) {
         if (at == std::string::npos) continue;
         const std::string p = take_path_token(text, at);
         if (looks_rel_path(p)) return replace_slashes(p);
+    }
+    if (lower.find("workspace.html") != std::string::npos) {
+        return "godbrain_core\\frontend\\workspace.html";
     }
     if (lower.find("galaxy.html") != std::string::npos) {
         return "godbrain_core\\frontend\\galaxy.html";
@@ -642,6 +650,8 @@ size_t excerpt_at(const std::string& body, const std::string& rel,
         static const char* markers[] = {
             "Inbox: none", "Heal: none", "CS2: idle", "GPU: none",
             "Judge: none", "Edit: none", "host-card", "function paintStatus",
+            "EXPLORE YOUR KNOWLEDGE", "SYSTEM / PASSIVE GLANCE",
+            "CROWN GOLDEN RECORD", "status-strip", "assistant-panel",
         };
         auto take_marker = [&](bool hint_only) {
             for (const char* marker : markers) {
@@ -650,7 +660,8 @@ size_t excerpt_at(const std::string& body, const std::string& rel,
                         std::string::npos) {
                         continue;
                     }
-                } else if (lower_rel.find("galaxy.html") == std::string::npos) {
+                } else if (lower_rel.find("galaxy.html") == std::string::npos &&
+                           lower_rel.find("workspace.html") == std::string::npos) {
                     continue;
                 }
                 const size_t found = body.find(marker);
