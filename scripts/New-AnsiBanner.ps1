@@ -1,6 +1,8 @@
 # Deterministic native ANSI Shadow + Scene .NFO renderer (zero dependencies, 0 GPU).
 # Usage:
 #   .\scripts\New-AnsiBanner.ps1 "1337"
+#   .\scripts\New-AnsiBanner.ps1 "1337" -10
+#   .\scripts\New-AnsiBanner.ps1 "1337" -Spam
 #   .\scripts\New-AnsiBanner.ps1 "RTFM" -Prefix "#  " -Theme Plain
 #   .\scripts\New-AnsiBanner.ps1 "M1ABRAMS" -Nfo -AutoSpec -Subtitle ". A U T O M 8 E D . I T   D i V i S i O N ."
 
@@ -8,6 +10,15 @@
 param(
     [Parameter(Position = 0)]
     [string]$Text = "RTFM",
+
+    [Parameter(Position = 1)]
+    [Alias("Count", "N")]
+    [int]$Repeat = 1,
+
+    [switch]$Spam,
+
+    [ValidateRange(0, 10)]
+    [int]$Gap = 0,
 
     [ValidateSet("OldGlory", "OldGloryVert", "Cyber", "Matrix", "Fire", "Ice", "Plain")]
     [string]$Theme = "OldGlory",
@@ -370,14 +381,37 @@ $textLines = @($Text -split "`r?`n" | Where-Object { $_.Length -gt 0 })
 if ($textLines.Count -eq 0) { $textLines = @('RTFM') }
 
 if (-not $Nfo) {
-    $allPlain = [System.Collections.Generic.List[string]]::new()
-    $allRendered = [System.Collections.Generic.List[string]]::new()
+    $blockPlain = [System.Collections.Generic.List[string]]::new()
+    $blockRendered = [System.Collections.Generic.List[string]]::new()
     foreach ($tl in $textLines) {
         $bLines = Render-AnsiShadowLines -InputText $tl
         $prefixed = @($bLines | ForEach-Object { "$Prefix$_" })
-        foreach ($pl in $prefixed) { $allPlain.Add($pl) }
-        foreach ($rl in (Format-ColoredLines -Lines $prefixed -ThemeName $Theme)) { $allRendered.Add($rl) }
+        foreach ($pl in $prefixed) { $blockPlain.Add($pl) }
+        foreach ($rl in (Format-ColoredLines -Lines $prefixed -ThemeName $Theme)) { $blockRendered.Add($rl) }
     }
+
+    $repeatCount = if ($Repeat -eq 0) { 1 } else { [math]::Abs($Repeat) }
+    if ($Spam -and -not $PSBoundParameters.ContainsKey('Repeat')) {
+        $winHeight = 0
+        try { $winHeight = [int]$Host.UI.RawUI.WindowSize.Height } catch {}
+        $stride = [math]::Max(1, $blockRendered.Count + $Gap)
+        $repeatCount = if ($winHeight -gt 0) { [math]::Max(10, [int][math]::Floor($winHeight / $stride)) } else { 10 }
+    }
+    $repeatCount = [math]::Min([math]::Max(1, $repeatCount), 500)
+
+    $allPlain = [System.Collections.Generic.List[string]]::new()
+    $allRendered = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $repeatCount; $i++) {
+        if ($i -gt 0 -and $Gap -gt 0) {
+            for ($g = 0; $g -lt $Gap; $g++) {
+                $allPlain.Add('')
+                $allRendered.Add('')
+            }
+        }
+        foreach ($pl in $blockPlain) { $allPlain.Add($pl) }
+        foreach ($rl in $blockRendered) { $allRendered.Add($rl) }
+    }
+
     if ($OutFile) {
         [IO.File]::WriteAllLines($OutFile, $allPlain.ToArray(), [Text.UTF8Encoding]::new($false))
     }
