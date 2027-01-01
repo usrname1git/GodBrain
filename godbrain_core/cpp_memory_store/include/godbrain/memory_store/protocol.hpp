@@ -33,6 +33,7 @@ enum class CommandKind {
     QuerySkills,
     Evidence,
     Shelf,
+    Dependency,
 };
 
 struct Provenance {
@@ -194,9 +195,23 @@ struct ShelfRequest {
     int limit = 8;
 };
 
+struct DependencyRequest {
+    std::string action;
+    std::string from_node_id;
+    std::string to_node_id;
+    std::string node_id;
+    std::string to_hash;
+    std::string kind;
+    std::string sector;
+    std::string reasoning;
+    int limit = 20;
+};
+
 struct Json;
 bool parse_shelf_request(const Json& root, ShelfRequest* request, std::string* err);
 bool validate_shelf_request(const ShelfRequest& request, std::string* err);
+bool parse_dependency_request(const Json& root, DependencyRequest* request, std::string* err);
+bool validate_dependency_request(const DependencyRequest& request, std::string* err);
 
 bool validate_evidence_request(const EvidenceRequest& request, std::string* err);
 
@@ -215,6 +230,7 @@ struct Route {
     QuerySkillsRequest query_skills;
     EvidenceRequest evidence;
     ShelfRequest shelf;
+    DependencyRequest dependency;
 };
 
 std::string keccak256_hex(const std::string& bytes);

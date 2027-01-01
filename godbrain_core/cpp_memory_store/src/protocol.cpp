@@ -866,6 +866,10 @@ bool classify_and_parse(const std::string& json_text, Route* route, std::string*
         route->kind = CommandKind::Shelf;
         return parse_shelf_request(root, &route->shelf, err);
     }
+    if (command == "dependency") {
+        route->kind = CommandKind::Dependency;
+        return parse_dependency_request(root, &route->dependency, err);
+    }
     if (command == "evidence") {
         static const char* const keys[] = {"command", "action", "id", "lease_token", "outcome",
                                           "reason", "observed_hash", "successor", nullptr};

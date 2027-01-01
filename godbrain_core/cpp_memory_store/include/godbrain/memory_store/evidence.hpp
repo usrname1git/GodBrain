@@ -20,6 +20,9 @@ bool evidence_window(const std::string& profile, std::int64_t checked, std::int6
                      std::int64_t now);
 bool evidence_command(_mongoc_client_t* client, const std::string& db,
                       const EvidenceRequest& request, std::string* receipt, std::string* error);
+bool evidence_self_current(_mongoc_client_t* client, const std::string& db, const std::string& node,
+                           const std::string& version, const std::string& content, bool* current,
+                           std::string* error);
 bool evidence_current(_mongoc_client_t* client, const std::string& db, const std::string& node,
                       const std::string& version, const std::string& content, bool* current,
                       std::string* error);
