@@ -89,6 +89,32 @@
       cursor: pointer;
     }
     .theme-btn:hover { border-color: var(--amber); color: var(--ink); }
+    .provider-bar {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 3px;
+      margin-bottom: 6px;
+    }
+    .prov-btn {
+      padding: 4px 2px;
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      border-radius: 3px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .prov-btn:hover { border-color: var(--amber); color: var(--ink); }
+    .prov-btn.active {
+      background: rgba(212, 150, 35, 0.16);
+      border-color: var(--amber);
+      color: var(--amber-bright);
+    }
     .mode-switch {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -184,13 +210,76 @@
       color: var(--muted);
     }
     .section-bar strong { color: var(--amber-bright); font-weight: 700; }
+    .scan-bar {
+      position: relative;
+      height: 2px;
+      margin-bottom: 6px;
+      background: var(--line);
+      border-radius: 2px;
+      overflow: hidden;
+      opacity: 0;
+      transition: opacity 0.14s ease;
+    }
+    .scan-bar.active { opacity: 1; }
+    .scan-bar.active::after {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 42%;
+      background: linear-gradient(90deg, transparent, var(--amber-bright), transparent);
+      animation: fg-radar 0.95s ease-in-out infinite;
+    }
+    @keyframes fg-radar {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(350%); }
+    }
     .results {
       display: flex;
       flex-direction: column;
       gap: 6px;
-      max-height: 268px;
+      height: 230px;
+      min-height: 230px;
+      max-height: 230px;
       overflow-y: auto;
       margin-bottom: 10px;
+      transition: opacity 0.14s ease;
+    }
+    .results.scanning {
+      opacity: 0.34;
+      pointer-events: none;
+    }
+    .results-empty {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 18px;
+      border: 1px dashed var(--line);
+      border-radius: 4px;
+      color: var(--muted);
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      letter-spacing: 0.04em;
+    }
+    .skeleton-card {
+      display: grid;
+      grid-template-columns: 64px minmax(0, 1fr);
+      height: 49px;
+      flex: 0 0 auto;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: var(--surface);
+      overflow: hidden;
+      animation: fg-pulse 1.1s ease-in-out infinite;
+    }
+    .skeleton-slab { background: var(--surface2); border-right: 1px solid var(--line); }
+    .skeleton-body { padding: 10px; display: flex; flex-direction: column; gap: 7px; }
+    .skeleton-line { height: 9px; border-radius: 3px; background: var(--surface2); }
+    .skeleton-line.short { width: 58%; height: 7px; opacity: 0.7; }
+    @keyframes fg-pulse {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 0.85; }
     }
     .deal-card {
       display: grid;
@@ -383,9 +472,17 @@
       </div>
     </div>
 
-    <div class="mode-switch" role="tablist" aria-label="Foodora mode">
+    <div class="provider-bar" role="radiogroup" aria-label="Delivery platform">
+      <button type="button" class="prov-btn active" data-provider="doordash" aria-checked="true">DoorDash</button>
+      <button type="button" class="prov-btn" data-provider="ubereats" aria-checked="false">Uber Eats</button>
+      <button type="button" class="prov-btn" data-provider="grubhub" aria-checked="false">Grubhub</button>
+      <button type="button" class="prov-btn" data-provider="instacart" aria-checked="false">Instacart</button>
+      <button type="button" class="prov-btn" data-provider="foodora" aria-checked="false">Foodora</button>
+    </div>
+
+    <div class="mode-switch" role="tablist" aria-label="Delivery vertical">
       <button type="button" id="mode-restaurants" class="mode-tab active" role="tab" aria-selected="true">Restaurants</button>
-      <button type="button" id="mode-market" class="mode-tab" role="tab" aria-selected="false">Foodora Market</button>
+      <button type="button" id="mode-market" class="mode-tab" role="tab" aria-selected="false">DashMart / Grocery</button>
     </div>
 
     <form id="search-form" class="search-row">
@@ -400,7 +497,14 @@
       <button type="button" class="chip" data-query="tacos">Tacos</button>
       <button type="button" class="chip" data-query="pad thai">Thai</button>
     </div>
-    <div id="chips-market" class="chips" role="group" aria-label="Quick market searches" hidden>
+    <div id="chips-market-us" class="chips" role="group" aria-label="Quick US grocery searches" hidden>
+      <button type="button" class="chip hot" data-query="not sure, any good deals?">Grocery Deals</button>
+      <button type="button" class="chip" data-query="beer">Beer</button>
+      <button type="button" class="chip" data-query="chips">Chips</button>
+      <button type="button" class="chip" data-query="frozen pizza">Frozen</button>
+      <button type="button" class="chip" data-query="energy drink">Drinks</button>
+    </div>
+    <div id="chips-market" class="chips" role="group" aria-label="Quick Foodora Market searches" hidden>
       <button type="button" class="chip hot" data-query="not sure, any good deals?">Market Deals</button>
       <button type="button" class="chip" data-query="öl">Öl (3.5%)</button>
       <button type="button" class="chip" data-query="felix paj">Felix Paj</button>
@@ -412,6 +516,7 @@
       <span id="results-label">OPERATION NO SALAD · READY</span>
       <strong id="results-mode">TOP DEALS</strong>
     </div>
+    <div id="scan-bar" class="scan-bar" aria-hidden="true"></div>
     <div id="results" class="results"></div>
 
     <div id="market-cart-bar" class="cart-bar" hidden>
@@ -424,7 +529,7 @@
 
     <div class="status-strip">
       <div class="row"><span class="muted">Voice Bridge (:8089)</span><span id="bridge-state" class="err">Checking...</span></div>
-      <div class="row"><span class="muted">Foodora Tab</span><span id="tab-state" class="muted">None</span></div>
+      <div class="row"><span id="tab-label" class="muted">Delivery Tab</span><span id="tab-state" class="muted">None</span></div>
     </div>
 
     <div class="drawer">

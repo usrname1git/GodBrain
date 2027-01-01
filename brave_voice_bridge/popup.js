@@ -1,3 +1,11 @@
+const PROVIDER_META = {
+  doordash:  { name: 'DoorDash',   verticals: ['restaurants', 'market'], marketLabel: 'DashMart / Grocery', domain: 'doordash.com' },
+  ubereats:  { name: 'Uber Eats',  verticals: ['restaurants', 'market'], marketLabel: 'Grocery / Market',   domain: 'ubereats.com' },
+  grubhub:   { name: 'Grubhub',    verticals: ['restaurants'],           marketLabel: 'Grocery (N/A)',      domain: 'grubhub.com' },
+  instacart: { name: 'Instacart',  verticals: ['market'],                marketLabel: 'Instacart Grocery',  domain: 'instacart.com' },
+  foodora:   { name: 'Foodora SE', verticals: ['restaurants', 'market'], marketLabel: 'Foodora Market',     domain: 'foodora.se' },
+};
+
 const DEFAULT_LIKES = [
   'burgare', 'burger', 'hamburgare', 'smash', 'pizza', 'pizzeria', 'kebab',
   'taco', 'tacos', 'nacho', 'nachos', 'mexikansk', 'burrito', 'thai', 'pad thai', 'asiatisk', 'wok', 'nudlar',
@@ -24,6 +32,7 @@ function parseCsvList(text) {
 
 document.addEventListener('DOMContentLoaded', () => {
   const bridgeState = document.getElementById('bridge-state');
+  const tabLabel = document.getElementById('tab-label');
   const tabState = document.getElementById('tab-state');
   const tokenInput = document.getElementById('token-input');
   const tokenDetails = document.getElementById('token-details');
@@ -33,6 +42,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const findBtn = document.getElementById('find-btn');
   const resultsLabel = document.getElementById('results-label');
   const resultsMode = document.getElementById('results-mode');
+  const scanBar = document.getElementById('scan-bar');
   const resultsEl = document.getElementById('results');
   const themeBtn = document.getElementById('theme-btn');
   const footVer = document.getElementById('foot-ver');
@@ -43,17 +53,28 @@ document.addEventListener('DOMContentLoaded', () => {
   const modeRestBtn = document.getElementById('mode-restaurants');
   const modeMarketBtn = document.getElementById('mode-market');
   const chipsRest = document.getElementById('chips-restaurants');
+  const chipsMarketUs = document.getElementById('chips-market-us');
   const chipsMarket = document.getElementById('chips-market');
   const marketCartBar = document.getElementById('market-cart-bar');
   const cartTotalText = document.getElementById('cart-total-text');
   const cartHintText = document.getElementById('cart-hint-text');
   const checkoutBtn = document.getElementById('checkout-btn');
+  const providerBtns = Array.from(document.querySelectorAll('.prov-btn[data-provider]'));
 
+  let provider = 'doordash';
   let vertical = 'restaurants';
   let restaurantProfile = { likes: [...DEFAULT_LIKES], excludes: [...DEFAULT_EXCLUDES] };
   let marketProfile = { likes: [...DEFAULT_MARKET_LIKES], excludes: [...DEFAULT_MARKET_EXCLUDES] };
-  let savedResults = { restaurants: null, market: null };
+  let savedResults = {};
   let sessionCartCounts = {};
+
+  function provMeta(id = provider) {
+    return PROVIDER_META[id] || PROVIDER_META.doordash;
+  }
+
+  function cacheKey(provId, vert) {
+    return `${provId}:${vert}`;
+  }
 
   function activeProfile() {
     return vertical === 'market' ? marketProfile : restaurantProfile;
@@ -81,14 +102,13 @@ document.addEventListener('DOMContentLoaded', () => {
     cartHintText.textContent = hint || 'Stays open while adding · Cart-only (never pays)';
   }
 
-  function persistVerticalResults(targetVertical, payload) {
-    savedResults[targetVertical] = payload;
-    const key = targetVertical === 'market' ? 'food_god_last_results_market' : 'food_god_last_results_restaurants';
-    chrome.storage.local.set({ [key]: payload });
+  function persistVerticalResults(provId, targetVertical, payload) {
+    savedResults[cacheKey(provId, targetVertical)] = payload;
+    chrome.storage.local.set({ food_god_saved_results_v2: savedResults });
   }
 
-  function restoreVerticalResults(targetVertical) {
-    const snap = savedResults[targetVertical];
+  function restoreVerticalResults(provId, targetVertical) {
+    const snap = savedResults[cacheKey(provId, targetVertical)];
     if (snap && Array.isArray(snap.deals)) {
       if (snap.query) queryInput.value = snap.query;
       if (targetVertical === 'market') {
@@ -99,29 +119,61 @@ document.addEventListener('DOMContentLoaded', () => {
       return true;
     }
     resultsEl.replaceChildren();
+    const empty = document.createElement('div');
+    empty.className = 'results-empty';
+    const pname = provMeta(provId).name.toUpperCase();
+    empty.textContent = targetVertical === 'market'
+      ? `${pname} · PICK A CHIP OR TYPE AN ITEM TO SCAN`
+      : `${pname} · PICK A CHIP OR TYPE A CRAVING TO SCAN`;
+    resultsEl.appendChild(empty);
     if (targetVertical === 'market') updateCartBar({});
     return false;
   }
 
+  function setProvider(nextProv, nextVert = null) {
+    provider = PROVIDER_META[nextProv] ? nextProv : 'doordash';
+    const meta = provMeta(provider);
+    for (const btn of providerBtns) {
+      const on = btn.dataset.provider === provider;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', String(on));
+    }
+    modeMarketBtn.textContent = meta.marketLabel;
+    modeRestBtn.disabled = !meta.verticals.includes('restaurants');
+    modeMarketBtn.disabled = !meta.verticals.includes('market');
+    if (tabLabel) tabLabel.textContent = `${meta.name} Tab`;
+    chrome.storage.local.set({ food_god_provider: provider });
+
+    const desiredVert = nextVert || vertical;
+    const validVert = meta.verticals.includes(desiredVert) ? desiredVert : meta.verticals[0];
+    setVertical(validVert);
+    refresh();
+  }
+
   function setVertical(next) {
-    vertical = next === 'market' ? 'market' : 'restaurants';
+    const meta = provMeta(provider);
+    let resolved = next === 'market' ? 'market' : 'restaurants';
+    if (!meta.verticals.includes(resolved)) resolved = meta.verticals[0];
+    vertical = resolved;
     const isMarket = vertical === 'market';
+    const isFoodora = provider === 'foodora';
     modeRestBtn.classList.toggle('active', !isMarket);
     modeMarketBtn.classList.toggle('active', isMarket);
     modeRestBtn.setAttribute('aria-selected', String(!isMarket));
     modeMarketBtn.setAttribute('aria-selected', String(isMarket));
     chipsRest.hidden = isMarket;
-    chipsMarket.hidden = !isMarket;
+    chipsMarket.hidden = !(isMarket && isFoodora);
+    if (chipsMarketUs) chipsMarketUs.hidden = !(isMarket && !isFoodora);
     marketCartBar.hidden = !isMarket;
     queryInput.placeholder = isMarket
-      ? 'öl, nässpray, doritos, felix paj, or deals...'
-      : 'burgers, thai, or not sure, any good deals?';
+      ? (isFoodora ? 'öl, nässpray, doritos, felix paj, or deals...' : 'beer, chips, frozen pizza, energy drink, or deals...')
+      : 'burgers, thai, pizza, or not sure, any good deals?';
     syncProfileInputs();
     chrome.storage.local.set({ food_god_vertical: vertical });
-    if (!restoreVerticalResults(vertical)) {
+    if (!restoreVerticalResults(provider, vertical)) {
       resultsLabel.textContent = isMarket
-        ? 'FOODORA MARKET · 3.5% BEER & WATCHLIST READY'
-        : 'OPERATION NO SALAD · READY';
+        ? `${meta.name.toUpperCase()} · GROCERY READY`
+        : `${meta.name.toUpperCase()} · NO SALAD READY`;
       resultsMode.textContent = isMarket ? 'MARKET' : 'TOP DEALS';
     }
   }
@@ -131,19 +183,18 @@ document.addEventListener('DOMContentLoaded', () => {
     document.body.dataset.theme = t;
     themeBtn.textContent = t === 'classified' ? 'DARPA' : 'OLD GLORY';
     footVer.textContent = t === 'classified'
-      ? 'v1.5.0 · CLASSIFIED · DARPA-TMP-17A'
-      : 'v1.5.0 · OLD GLORY · OPERATION NO SALAD';
+      ? 'v2.0.0 · CLASSIFIED · DARPA-TMP-17A'
+      : 'v2.0.0 · OLD GLORY · OPERATION NO SALAD';
   }
 
   chrome.storage.local.get([
-    'voice_bridge_token', 'food_god_theme', 'food_god_vertical',
+    'voice_bridge_token', 'food_god_theme', 'food_god_provider', 'food_god_vertical',
     'food_god_taste_profile', 'food_god_market_profile',
+    'food_god_saved_results_v2',
     'food_god_last_results_restaurants', 'food_god_last_results_market',
   ], (stored) => {
     if (stored?.voice_bridge_token) {
       tokenInput.value = stored.voice_bridge_token;
-    } else {
-      tokenDetails.open = true;
     }
     applyTheme(stored?.food_god_theme || 'classified');
     if (stored?.food_god_taste_profile?.likes && stored?.food_god_taste_profile?.excludes) {
@@ -152,15 +203,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (stored?.food_god_market_profile?.likes && stored?.food_god_market_profile?.excludes) {
       marketProfile = stored.food_god_market_profile;
     }
-    if (stored?.food_god_last_results_restaurants) {
-      savedResults.restaurants = stored.food_god_last_results_restaurants;
+    if (stored?.food_god_saved_results_v2 && typeof stored.food_god_saved_results_v2 === 'object') {
+      savedResults = stored.food_god_saved_results_v2;
+    } else {
+      if (stored?.food_god_last_results_restaurants) savedResults['foodora:restaurants'] = stored.food_god_last_results_restaurants;
+      if (stored?.food_god_last_results_market) savedResults['foodora:market'] = stored.food_god_last_results_market;
     }
-    if (stored?.food_god_last_results_market) {
-      savedResults.market = stored.food_god_last_results_market;
-    }
-    setVertical(stored?.food_god_vertical || 'restaurants');
+
+    const savedProv = stored?.food_god_provider;
+    const savedVert = stored?.food_god_vertical || 'restaurants';
+    chrome.runtime.sendMessage({ type: 'get_status' }, (st) => {
+      const autoProv = st?.activeProvider;
+      const initialProv = autoProv && PROVIDER_META[autoProv] ? autoProv : (savedProv && PROVIDER_META[savedProv] ? savedProv : 'doordash');
+      setProvider(initialProv, savedVert);
+    });
   });
 
+  for (const btn of providerBtns) {
+    btn.addEventListener('click', () => setProvider(btn.dataset.provider));
+  }
   modeRestBtn.addEventListener('click', () => setVertical('restaurants'));
   modeMarketBtn.addEventListener('click', () => setVertical('market'));
 
@@ -205,11 +266,14 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function refresh() {
-    chrome.runtime.sendMessage({ type: 'get_status' }, (st) => {
+    chrome.runtime.sendMessage({ type: 'get_status', provider }, (st) => {
       if (!st) return;
       if (st.connected) {
         bridgeState.textContent = '● Connected';
         bridgeState.className = 'ok';
+      } else if (st.standalone || !st.lastError) {
+        bridgeState.textContent = 'Standalone (Popup)';
+        bridgeState.className = 'muted';
       } else {
         bridgeState.textContent = st.lastError || 'Offline';
         bridgeState.className = 'err';
@@ -227,6 +291,10 @@ document.addEventListener('DOMContentLoaded', () => {
       : String(label || 'SEARCH').toUpperCase().slice(0, 18);
     if (!deals || !deals.length) {
       resultsLabel.textContent = `RESULTS (0 / ${scanned || 0} SCANNED) — NO MATCHES`;
+      const empty = document.createElement('div');
+      empty.className = 'results-empty';
+      empty.textContent = 'NO MATCHING RESULTS · TRY ANOTHER SEARCH OR CHIP';
+      resultsEl.appendChild(empty);
       return;
     }
     resultsLabel.textContent = isMarket
@@ -337,7 +405,7 @@ document.addEventListener('DOMContentLoaded', () => {
           addBtn.textContent = `ADDING ${reqQty}x...`;
           resultsLabel.textContent = `ADDING ${reqQty}x "${String(d.name || '').toUpperCase().slice(0, 22)}"...`;
           chrome.runtime.sendMessage(
-            { type: 'add_market_product', name: d.name, quantity: reqQty },
+            { type: 'add_market_product', provider, name: d.name, quantity: reqQty },
             (resp) => {
               addBtn.disabled = false;
               addBtn.textContent = '+ ADD';
@@ -346,10 +414,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 sessionCartCounts[d.name] = (sessionCartCounts[d.name] || 0) + actualAdded;
                 addedPill.textContent = `✓ ${sessionCartCounts[d.name]}x added`;
                 updateCartBar(resp.cart || {});
-                if (savedResults.market) {
-                  persistVerticalResults('market', {
-                    ...savedResults.market,
-                    cart: resp.cart || savedResults.market.cart || {},
+                const prevSnap = savedResults[cacheKey(provider, 'market')];
+                if (prevSnap) {
+                  persistVerticalResults(provider, 'market', {
+                    ...prevSnap,
+                    cart: resp.cart || prevSnap.cart || {},
                     addedCounts: { ...sessionCartCounts },
                   });
                 }
@@ -380,43 +449,89 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function renderSkeletons(count = 4) {
+    resultsEl.replaceChildren();
+    for (let i = 0; i < count; i++) {
+      const sk = document.createElement('div');
+      sk.className = 'skeleton-card';
+      const slab = document.createElement('div');
+      slab.className = 'skeleton-slab';
+      const body = document.createElement('div');
+      body.className = 'skeleton-body';
+      const l1 = document.createElement('div');
+      l1.className = 'skeleton-line';
+      const l2 = document.createElement('div');
+      l2.className = 'skeleton-line short';
+      body.append(l1, l2);
+      sk.append(slab, body);
+      resultsEl.appendChild(sk);
+    }
+  }
+
+  function setScanning(active) {
+    findBtn.disabled = active;
+    findBtn.textContent = active ? 'Scan...' : 'Find';
+    if (scanBar) scanBar.classList.toggle('active', active);
+    resultsEl.classList.toggle('scanning', active);
+  }
+
   function runSearch(queryText) {
     const q = String(queryText || '').trim();
-    findBtn.disabled = true;
+    const targetProvider = provider;
+    const meta = provMeta(targetProvider);
     const targetVertical = vertical;
     const isMarket = targetVertical === 'market';
+    const hadRealCards = Boolean(resultsEl.querySelector('.deal-card'));
+    const pUp = meta.name.toUpperCase();
     resultsLabel.textContent = isMarket
-      ? (q ? `SEARCHING FOODORA MARKET FOR "${q.toUpperCase().slice(0, 20)}"...` : 'SCANNING FOODORA MARKET DEALS...')
-      : (q ? `RESETTING TO ROOT & SCANNING "${q.toUpperCase().slice(0, 20)}"...` : 'RESETTING TO ROOT & SCANNING TOP DEALS...');
-    resultsEl.replaceChildren();
-    chrome.runtime.sendMessage({ type: 'search_food', vertical: targetVertical, query: q, profile: activeProfile() }, (resp) => {
-      findBtn.disabled = false;
-      if (!resp || !resp.ok) {
-        resultsLabel.textContent = `ERROR: ${resp?.error || 'open foodora.se first'}`;
-        return;
+      ? (q ? `SCANNING ${pUp} FOR "${q.toUpperCase().slice(0, 18)}"...` : `SCANNING ${pUp} DEALS...`)
+      : (q ? `SCANNING ${pUp} FOR "${q.toUpperCase().slice(0, 18)}"...` : `SCANNING ${pUp} TOP DEALS...`);
+    if (!hadRealCards) {
+      renderSkeletons(4);
+    }
+    setScanning(true);
+    chrome.runtime.sendMessage(
+      { type: 'search_food', provider: targetProvider, vertical: targetVertical, query: q, profile: activeProfile() },
+      (resp) => {
+        setScanning(false);
+        if (!resp || !resp.ok) {
+          resultsLabel.textContent = `ERROR: ${resp?.error || `open ${meta.domain} first`}`;
+          if (!hadRealCards) {
+            resultsEl.replaceChildren();
+            const empty = document.createElement('div');
+            empty.className = 'results-empty';
+            empty.textContent = resp?.error || `OPEN ${meta.domain.toUpperCase()} TO START SCANNING`;
+            resultsEl.appendChild(empty);
+          }
+          return;
+        }
+        const res = resp.result || {};
+        const resProvider = res.provider || targetProvider;
+        const resVertical = res.vertical || targetVertical;
+        const snap = {
+          deals: res.deals || [],
+          scanned: res.total_scanned || 0,
+          label: res.label || q || 'deals',
+          mode: res.mode || 'search',
+          query: q,
+          cart: res.cart || {},
+          addedCounts: resVertical === 'market' ? { ...sessionCartCounts } : {},
+        };
+        persistVerticalResults(resProvider, resVertical, snap);
+        if (resProvider === provider) {
+          if (resVertical === 'market') updateCartBar(snap.cart);
+          renderDeals(snap.deals, snap.scanned, snap.label, snap.mode, resVertical);
+        }
+        refresh();
       }
-      const res = resp.result || {};
-      const resVertical = res.vertical || targetVertical;
-      const snap = {
-        deals: res.deals || [],
-        scanned: res.total_scanned || 0,
-        label: res.label || q || 'deals',
-        mode: res.mode || 'search',
-        query: q,
-        cart: res.cart || {},
-        addedCounts: resVertical === 'market' ? { ...sessionCartCounts } : {},
-      };
-      persistVerticalResults(resVertical, snap);
-      if (resVertical === 'market') updateCartBar(snap.cart);
-      renderDeals(snap.deals, snap.scanned, snap.label, snap.mode, resVertical);
-      refresh();
-    });
+    );
   }
 
   checkoutBtn.addEventListener('click', () => {
     checkoutBtn.disabled = true;
-    resultsLabel.textContent = 'OPENING FOODORA MARKET CART FOR REVIEW & PAYMENT...';
-    chrome.runtime.sendMessage({ type: 'focus_market_checkout' }, (resp) => {
+    const pUp = provMeta(provider).name.toUpperCase();
+    resultsLabel.textContent = `OPENING ${pUp} CART FOR REVIEW & PAYMENT...`;
+    chrome.runtime.sendMessage({ type: 'focus_market_checkout', provider }, (resp) => {
       checkoutBtn.disabled = false;
       if (!resp || !resp.ok) {
         resultsLabel.textContent = `CHECKOUT OPEN FAILED: ${resp?.error || 'no response'}`;

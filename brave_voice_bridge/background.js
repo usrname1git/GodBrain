@@ -1,15 +1,22 @@
 import {
   DEFAULT_MARKET_PROFILE,
+  DEFAULT_PROVIDER_ID,
   DEFAULT_TASTE_PROFILE,
   FORBIDDEN_PAYMENT_REGEX,
   MARKET_DEAL_LINE_REGEX,
   NON_VENDOR_NAME_LINE_REGEX,
+  PROVIDERS,
+  PROVIDER_ORDER,
   SAFE_CHECKOUT_ENTRY_REGEX,
+  buildProviderSearchUrl,
   clampQuantity,
+  detectProviderFromUrl,
   extractDiscountSlab,
+  isAllowedProviderUrl,
   isForbiddenPaymentText,
   isOutOfAreaStockholmVendor,
   isStockholmLocationText,
+  normalizeProviderId,
   parseFoodQuery,
   parseMarketQuery,
   rankFoodoraDeals,
@@ -17,10 +24,10 @@ import {
 } from './foodora_matcher.mjs';
 
 const BRIDGE_BASE = 'http://127.0.0.1:8089';
-const EXT_VERSION = '1.0.0';
+const EXT_VERSION = '2.0.0';
 const ALARM_NAME = 'godbrain_voice_bridge_keepalive';
-const RESTAURANT_ROOT_URL = 'https://www.foodora.se/?expedition=delivery';
-const SHOP_ROOT_URL = 'https://www.foodora.se/?vertical=shop&expedition=delivery';
+const RESTAURANT_ROOT_URL = PROVIDERS.foodora.rootUrl;
+const SHOP_ROOT_URL = PROVIDERS.foodora.marketRootUrl;
 
 let pollActive = false;
 let lastStatus = {
@@ -28,6 +35,7 @@ let lastStatus = {
   lastOkAt: 0,
   lastError: 'Not started',
   tabUrl: '',
+  activeProvider: null,
 };
 
 async function getToken() {
@@ -35,15 +43,55 @@ async function getToken() {
   return String(stored?.voice_bridge_token || '').trim();
 }
 
-async function findFoodoraTab() {
-  const tabs = await chrome.tabs.query({
-    url: ['https://www.foodora.se/*', 'https://foodora.se/*'],
-  });
+async function findProviderTab(providerId) {
+  const p = PROVIDERS[normalizeProviderId(providerId)];
+  const tabs = await chrome.tabs.query({ url: p.hostPatterns });
   if (tabs && tabs.length > 0) {
-    const active = tabs.find((t) => t.active);
-    return active || tabs[0];
+    return tabs.find((t) => t.active) || tabs[0];
   }
   return null;
+}
+
+async function findAnySupportedTab(preferredProviderId = null) {
+  if (preferredProviderId && PROVIDERS[preferredProviderId]) {
+    const pref = await findProviderTab(preferredProviderId);
+    if (pref) return { tab: pref, provider: preferredProviderId };
+  }
+  const allPatterns = PROVIDER_ORDER.flatMap((id) => PROVIDERS[id].hostPatterns);
+  const tabs = await chrome.tabs.query({ url: allPatterns });
+  if (tabs && tabs.length > 0) {
+    const picked = tabs.find((t) => t.active) || tabs[0];
+    return { tab: picked, provider: detectProviderFromUrl(picked.url) };
+  }
+  return { tab: null, provider: null };
+}
+
+async function ensureProviderTab(providerId, targetUrl = '', focus = false, forceNavigate = false) {
+  const id = normalizeProviderId(providerId);
+  const p = PROVIDERS[id];
+  const dest = targetUrl || p.rootUrl;
+  let tab = await findProviderTab(id);
+  if (!tab) {
+    tab = await chrome.tabs.create({ url: dest, active: focus });
+    await waitForTabComplete(tab.id, 15000);
+    return tab;
+  }
+  const currentUrl = String(tab.url || '');
+  const needNav = dest && (forceNavigate ? currentUrl !== dest : currentUrl !== dest);
+  if (needNav) {
+    await chrome.tabs.update(tab.id, { url: dest, active: focus });
+    await waitForTabComplete(tab.id, 15000);
+  } else if (focus) {
+    await chrome.tabs.update(tab.id, { active: true });
+  }
+  if (focus && tab.windowId != null) {
+    try { await chrome.windows.update(tab.windowId, { focused: true }); } catch {}
+  }
+  return tab;
+}
+
+async function findFoodoraTab() {
+  return await findProviderTab('foodora');
 }
 
 async function ensureFoodoraTab(targetUrl = RESTAURANT_ROOT_URL, focus = false, forceNavigate = false) {
@@ -759,15 +807,287 @@ async function runFoodoraPrepareOrder(payload) {
   };
 }
 
+// =========================================================================
+// US MULTI-PROVIDER ADAPTERS (DoorDash, Uber Eats, Grubhub, Instacart)
+// =========================================================================
+async function runUsRestaurantSearch(providerId, payload) {
+  const id = normalizeProviderId(providerId);
+  const prov = PROVIDERS[id];
+  const profile = await getTasteProfile(payload?.profile);
+  const rawQuery = typeof payload?.query === 'string' ? payload.query : '';
+  const parsed = rawQuery || payload?.mode === 'discover'
+    ? parseFoodQuery(rawQuery, profile)
+    : {
+        mode: 'search',
+        label: (payload?.terms?.[0]) || 'burgers',
+        terms: Array.isArray(payload?.terms) && payload.terms.length ? payload.terms : ['burger', 'burgers'],
+        likes: profile.likes,
+        excludes: profile.excludes,
+      };
+  const discoverMode = parsed.mode === 'discover';
+  const queryForUrl = discoverMode ? '' : (parsed.terms[0] || rawQuery);
+  const limit = Math.min(Math.max(Number(payload?.limit) || 6, 1), 10);
+  const targetUrl = buildProviderSearchUrl(id, 'restaurants', queryForUrl);
+  const tab = await ensureProviderTab(id, targetUrl, false, true);
+
+  const injected = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    args: [prov.storeLinkSelector, discoverMode, NON_VENDOR_NAME_LINE_REGEX.source],
+    func: async (linkSel, isDiscover, nonVendorLineSource) => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const nonVendorRe = new RegExp(nonVendorLineSource, 'i');
+
+      if (isDiscover) {
+        const dealChips = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+        const dealBtn = dealChips.find((el) => {
+          const t = norm(el.innerText || el.getAttribute('aria-label'));
+          return t && t.length <= 24 && /^(deals|offers|promotions|savings|under\s*\$)/.test(t);
+        });
+        if (dealBtn) {
+          dealBtn.click();
+          await sleep(1600);
+        }
+      }
+
+      window.scrollBy(0, 900);
+      await sleep(650);
+      window.scrollTo(0, 0);
+
+      const anchors = Array.from(document.querySelectorAll(linkSel));
+      const candidates = [];
+      for (const a of anchors) {
+        const href = a.href || '';
+        if (!href || /gift[-_]?card|\/help\/|\/privacy/i.test(href)) continue;
+        const card = a.closest('article, li, [data-testid*="store"], [data-testid*="restaurant"], [class*="StoreCard"], [class*="store-card"]') || a;
+        const raw = String(card.innerText || a.innerText || '').trim();
+        if (!raw || raw.length < 3 || raw.length > 420) continue;
+        const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+        const dealLine =
+          lines.find((l) => /(\d+\s*%\s*off|\$\d+(?:\.\d{1,2})?\s*off|save\s*\$\d|bogo|buy\s*1[,\s]+get\s*1|buy\s+one\s+get\s+one|\$0\s*delivery|free\s+delivery|dashpass|uber\s+one|grubhub\+)/i.test(l)) || '';
+        const ratingMatch = raw.match(/\b([3-5]\.\d)\b/);
+        const etaMatch = raw.match(/(\d+\s*[-–]\s*\d+\s*min|\b\d+\s*min\b)/i);
+        const feeMatch = raw.match(/(\$0\s*delivery(?:\s*fee)?|\$\d+(?:\.\d{2})?\s*delivery(?:\s*fee)?|free\s+delivery)/i);
+        const nameLine =
+          lines.find((l) => l !== dealLine && !nonVendorRe.test(l) && l.length >= 2) || '';
+        if (!nameLine) continue;
+        candidates.push({
+          name: nameLine.slice(0, 80),
+          deal: dealLine.slice(0, 80),
+          rating: ratingMatch ? ratingMatch[1] : '',
+          eta: etaMatch ? etaMatch[1] : '',
+          fee: feeMatch ? feeMatch[1] : '',
+          url: href,
+          raw: raw.slice(0, 260),
+        });
+      }
+      return { url: location.href, candidates };
+    },
+  });
+
+  const scraped = injected?.[0]?.result || { candidates: [] };
+  const ranked = rankFoodoraDeals(scraped.candidates || [], parsed.terms, limit, {
+    excludes: parsed.excludes,
+    tasteLikes: parsed.likes,
+    discoverMode,
+    provider: id,
+  }).map((item) => ({ ...item, slab: extractDiscountSlab(item.deal, item.raw) }));
+
+  return {
+    provider: id,
+    vertical: 'restaurants',
+    mode: parsed.mode,
+    label: parsed.label,
+    tab_url: scraped.url || tab.url,
+    total_scanned: (scraped.candidates || []).length,
+    deals: ranked,
+  };
+}
+
+async function runUsMarketSearch(providerId, payload) {
+  const id = normalizeProviderId(providerId);
+  const profile = await getMarketProfile(payload?.profile);
+  const parsed = parseMarketQuery(payload?.query || '', profile, { provider: id });
+  const limit = Math.min(Math.max(Number(payload?.limit) || 15, 1), 24);
+  const queryForUrl = parsed.mode === 'discover' ? '' : (parsed.searchTerm || '');
+  const targetUrl = buildProviderSearchUrl(id, 'market', queryForUrl);
+  const tab = await ensureProviderTab(id, targetUrl, false, true);
+
+  const injected = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    args: [MARKET_DEAL_LINE_REGEX.source],
+    func: async (dealLineSource) => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const dealLineRe = new RegExp(dealLineSource, 'i');
+      const priceRe = /\$\d+(?:\.\d{2})?\b/;
+      const products = [];
+      const seen = new Set();
+
+      const scrape = () => {
+        const cards = Array.from(document.querySelectorAll(
+          '[data-testid*="item-card"], [data-testid*="product"], [class*="ProductCard"], [class*="item-card"], article, li'
+        ));
+        for (const card of cards) {
+          if (card.closest('[class*="cart"], [data-testid*="cart"], aside')) continue;
+          const raw = String(card.innerText || '').trim();
+          if (!raw || raw.length < 4 || raw.length > 350) continue;
+          if (!priceRe.test(raw)) continue;
+          if (/your cart|subtotal|proceed to checkout|go to checkout/i.test(raw)) continue;
+          const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+          const priceLine = lines.find((l) => /^\$\d+(?:\.\d{2})?(?:\s*\/\s*\w+)?$/i.test(l)) || lines.find((l) => priceRe.test(l)) || '';
+          const dealLine = lines.find((l) => dealLineRe.test(l)) || '';
+          const nameLine = lines.find((l) =>
+            l !== priceLine && l !== dealLine &&
+            !/^(add|add to cart|\+|21\+|new|save|sponsored|ad)$/i.test(l) &&
+            !/^\$\d+(?:\.\d{2})?$/.test(l) && l.length >= 3
+          ) || '';
+          if (!nameLine) continue;
+          const key = norm(nameLine);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          products.push({
+            name: nameLine.slice(0, 90),
+            price: priceLine.match(priceRe)?.[0] || priceLine,
+            deal: dealLine.slice(0, 60),
+            url: location.href,
+            raw: raw.slice(0, 260),
+          });
+        }
+      };
+
+      scrape();
+      for (let s = 0; s < 3; s += 1) {
+        window.scrollBy(0, 850);
+        await sleep(380);
+        scrape();
+      }
+      window.scrollTo(0, 0);
+
+      const bodyText = String(document.body.innerText || '');
+      const cartTotal = bodyText.match(/(?:subtotal|cart\s*total|total)[^\d$]{0,24}(\$\d+(?:\.\d{2})?)/i)?.[1]?.trim() || '';
+      return { url: location.href, products, cart: { total: cartTotal, hint: '' } };
+    },
+  });
+
+  const scraped = injected?.[0]?.result || { products: [], cart: {} };
+  const ranked = rankMarketProducts(scraped.products || [], parsed.terms, limit, {
+    excludes: parsed.excludes,
+    tasteLikes: parsed.likes,
+    discoverMode: parsed.mode === 'discover',
+    provider: id,
+  }).map((item) => ({
+    ...item,
+    isMarket: true,
+    slab: extractDiscountSlab(item.deal, '', item.price),
+  }));
+
+  return {
+    provider: id,
+    vertical: 'market',
+    mode: parsed.mode,
+    label: parsed.label,
+    tab_url: scraped.url || tab.url,
+    total_scanned: (scraped.products || []).length,
+    cart: scraped.cart || {},
+    deals: ranked,
+  };
+}
+
+async function addUsMarketProductToCart(providerId, productName, quantity = 1) {
+  const id = normalizeProviderId(providerId);
+  const qty = clampQuantity(quantity, 1, 12);
+  const tab = await ensureProviderTab(id, '', false, false);
+  const res = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    args: [String(productName || ''), qty, FORBIDDEN_PAYMENT_REGEX.source],
+    func: async (targetName, targetQty, forbiddenSource) => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const forbiddenRe = new RegExp(forbiddenSource, 'i');
+      const REMOVE_BTN = /\b(remove|delete|decrease|minus|trash)\b|^[−-]$/i;
+      const ADD_BTN = /\b(add|add\s+to\s+cart|increase|plus)\b|^\+$/i;
+      const needle = norm(targetName);
+      if (!needle) return { ok: false, error: 'Missing product name' };
+
+      const findAddBtn = () => {
+        const cards = Array.from(document.querySelectorAll(
+          '[data-testid*="item-card"], [data-testid*="product"], [class*="ProductCard"], [class*="item-card"], article, li'
+        )).filter((c) => {
+          if (c.closest('[class*="cart"], [data-testid*="cart"], aside')) return false;
+          const raw = norm(c.innerText || '');
+          return raw.length >= 4 && raw.length <= 350 && raw.includes(needle);
+        });
+        cards.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+        for (const card of cards) {
+          const btns = Array.from(card.querySelectorAll('button')).filter((b) => {
+            if (b.disabled) return false;
+            const t = norm(b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '');
+            if (forbiddenRe.test(t) || REMOVE_BTN.test(t)) return false;
+            return t === '+' || ADD_BTN.test(t);
+          });
+          if (btns.length) return btns[0];
+        }
+        return null;
+      };
+
+      let added = 0;
+      for (let i = 0; i < targetQty; i += 1) {
+        const btn = findAddBtn();
+        if (!btn) break;
+        btn.scrollIntoView({ behavior: 'instant', block: 'center' });
+        btn.click();
+        added += 1;
+        await sleep(320);
+      }
+      const bodyText = String(document.body.innerText || '');
+      const total = bodyText.match(/(?:subtotal|cart\s*total|total)[^\d$]{0,24}(\$\d+(?:\.\d{2})?)/i)?.[1]?.trim() || '';
+      if (added > 0) return { ok: true, added: targetName, quantity: added, cart: { total, hint: '' } };
+      return { ok: false, error: 'Could not locate Add button on store page.', cart: { total, hint: '' } };
+    },
+  });
+  return res?.[0]?.result || { ok: false, error: 'No response from store page' };
+}
+
+async function focusUsCartCheckout(providerId) {
+  const id = normalizeProviderId(providerId);
+  const tab = await ensureProviderTab(id, '', true, false);
+  const res = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    args: [SAFE_CHECKOUT_ENTRY_REGEX.source, FORBIDDEN_PAYMENT_REGEX.source],
+    func: async (safeSource, forbiddenSource) => {
+      const safeRe = new RegExp(safeSource, 'i');
+      const forbiddenRe = new RegExp(forbiddenSource, 'i');
+      const cta = Array.from(document.querySelectorAll('button, a')).find((el) => {
+        const label = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (!label || forbiddenRe.test(label)) return false;
+        return safeRe.test(label);
+      });
+      if (cta && !cta.disabled) {
+        cta.scrollIntoView({ behavior: 'instant', block: 'center' });
+        cta.click();
+        return { ok: true, action: String(cta.innerText || cta.getAttribute('aria-label') || 'Cart').replace(/\s+/g, ' ').trim() };
+      }
+      window.scrollTo(0, 0);
+      return { ok: true, action: 'Focused store cart for review' };
+    },
+  });
+  return res?.[0]?.result || { ok: true, action: 'Focused delivery tab' };
+}
+
 async function handleTask(task) {
   const action = String(task?.action || '');
   const payload = task?.payload || {};
+  const providerId = payload?.provider ? normalizeProviderId(payload.provider) : 'foodora';
   if (action === 'ping') {
-    const tab = await findFoodoraTab();
-    return { pong: true, tab_url: tab?.url || '' };
+    const { tab, provider } = await findAnySupportedTab(payload?.provider || null);
+    return { pong: true, tab_url: tab?.url || '', provider: provider || null };
   }
-  if (action === 'foodora.search_deals') {
-    return await runFoodoraSearchDeals(payload);
+  if (action === 'foodora.search_deals' || action === 'food.search_deals') {
+    if (providerId === 'foodora') return await runFoodoraSearchDeals(payload);
+    return payload?.vertical === 'market'
+      ? await runUsMarketSearch(providerId, payload)
+      : await runUsRestaurantSearch(providerId, payload);
   }
   if (action === 'foodora.prepare_order') {
     if (payload?.checkout_mode && payload.checkout_mode !== 'cart_only_front') {
@@ -801,11 +1121,11 @@ async function pollLoop() {
     while (pollActive) {
       const token = await getToken();
       if (!token) {
-        lastStatus = { connected: false, lastOkAt: 0, lastError: 'Bridge token not set in popup', tabUrl: '' };
+        lastStatus = { connected: false, standalone: true, lastOkAt: 0, lastError: '', tabUrl: '', activeProvider: null };
         await new Promise((r) => setTimeout(r, 3000));
         continue;
       }
-      const tab = await findFoodoraTab();
+      const { tab, provider: detectedProv } = await findAnySupportedTab();
       const tabUrl = tab?.url || '';
       try {
         const resp = await fetch(`${BRIDGE_BASE}/bridge/poll?timeout=20`, {
@@ -817,12 +1137,12 @@ async function pollLoop() {
           },
         });
         if (!resp.ok) {
-          lastStatus = { connected: false, lastOkAt: lastStatus.lastOkAt, lastError: `HTTP ${resp.status}`, tabUrl };
+          lastStatus = { connected: false, lastOkAt: lastStatus.lastOkAt, lastError: `HTTP ${resp.status}`, tabUrl, activeProvider: detectedProv };
           await new Promise((r) => setTimeout(r, 3000));
           continue;
         }
         const data = await resp.json();
-        lastStatus = { connected: true, lastOkAt: Date.now(), lastError: '', tabUrl };
+        lastStatus = { connected: true, lastOkAt: Date.now(), lastError: '', tabUrl, activeProvider: detectedProv };
         if (data && data.task && data.task.task_id) {
           try {
             const res = await handleTask(data.task);
@@ -859,8 +1179,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'get_status') {
-    findFoodoraTab().then((tab) => {
-      sendResponse({ ...lastStatus, tabUrl: tab?.url || lastStatus.tabUrl });
+    const reqProvider = msg?.provider ? normalizeProviderId(msg.provider) : null;
+    findAnySupportedTab(reqProvider).then(({ tab, provider }) => {
+      sendResponse({
+        ...lastStatus,
+        tabUrl: tab?.url || '',
+        activeProvider: provider || null,
+      });
     });
     return true;
   }
@@ -870,36 +1195,56 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg?.type === 'test_deals' || msg?.type === 'search_food') {
+    const providerId = normalizeProviderId(msg?.provider || DEFAULT_PROVIDER_ID);
+    const prov = PROVIDERS[providerId];
     const query = typeof msg?.query === 'string' ? msg.query : '';
     const mode = msg?.mode || (query ? undefined : 'discover');
-    const vertical = msg?.vertical === 'market' ? 'market' : 'restaurants';
-    const runner = vertical === 'market'
-      ? runFoodoraMarketSearch({ query, mode, limit: 15, profile: msg?.profile })
-      : runFoodoraSearchDeals({ query, mode, limit: 6, profile: msg?.profile });
+    let vertical = msg?.vertical === 'market' ? 'market' : 'restaurants';
+    if (!prov.verticals.includes(vertical)) vertical = prov.verticals[0];
+
+    let runner;
+    if (providerId === 'foodora') {
+      runner = vertical === 'market'
+        ? runFoodoraMarketSearch({ query, mode, limit: 15, profile: msg?.profile })
+        : runFoodoraSearchDeals({ query, mode, limit: 6, profile: msg?.profile });
+    } else {
+      runner = vertical === 'market'
+        ? runUsMarketSearch(providerId, { query, mode, limit: 15, profile: msg?.profile })
+        : runUsRestaurantSearch(providerId, { query, mode, limit: 6, profile: msg?.profile });
+    }
     runner
-      .then((res) => sendResponse({ ok: true, result: res }))
+      .then((res) => sendResponse({ ok: true, result: { provider: providerId, ...res } }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
   if (msg?.type === 'add_market_product') {
-    addMarketProductToCart(msg?.name || '', msg?.quantity ?? 1)
+    const providerId = normalizeProviderId(msg?.provider || DEFAULT_PROVIDER_ID);
+    const runner = providerId === 'foodora'
+      ? addMarketProductToCart(msg?.name || '', msg?.quantity ?? 1)
+      : addUsMarketProductToCart(providerId, msg?.name || '', msg?.quantity ?? 1);
+    runner
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
   if (msg?.type === 'focus_market_checkout') {
-    focusMarketCheckout()
+    const providerId = normalizeProviderId(msg?.provider || DEFAULT_PROVIDER_ID);
+    const runner = providerId === 'foodora'
+      ? focusMarketCheckout()
+      : focusUsCartCheckout(providerId);
+    runner
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
   if (msg?.type === 'open_restaurant') {
     const targetUrl = String(msg?.url || '').trim();
-    if (!/^https:\/\/(www\.)?foodora\.se\//i.test(targetUrl)) {
-      sendResponse({ ok: false, error: 'Only foodora.se restaurant URLs are allowed.' });
+    const detected = detectProviderFromUrl(targetUrl);
+    if (!detected || !isAllowedProviderUrl(targetUrl, detected)) {
+      sendResponse({ ok: false, error: 'Only supported delivery provider URLs are allowed.' });
       return false;
     }
-    ensureFoodoraTab(targetUrl, true)
+    ensureProviderTab(detected, targetUrl, true, true)
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

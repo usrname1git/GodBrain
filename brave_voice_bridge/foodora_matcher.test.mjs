@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_MARKET_PROFILE,
   DEFAULT_TASTE_PROFILE,
+  PROVIDERS,
+  buildProviderSearchUrl,
   clampQuantity,
+  detectProviderFromUrl,
   extractDiscountSlab,
+  isAllowedProviderUrl,
   isForbiddenPaymentText,
   isSafeCheckoutEntryText,
   parseFoodQuery,
@@ -213,4 +217,87 @@ test('checkout entry safety allows cart review / age verification and strictly b
   assert.equal(clampQuantity('3'), 3);
   assert.equal(clampQuantity(99), 12);
   assert.equal(clampQuantity('bad'), 1);
+});
+
+test('US provider detection, allowlist, and search URL routing cover DoorDash, Uber Eats, Grubhub, and Instacart', () => {
+  assert.equal(detectProviderFromUrl('https://www.doordash.com/store/five-guys-123/'), 'doordash');
+  assert.equal(detectProviderFromUrl('https://www.ubereats.com/store/shake-shack/abc'), 'ubereats');
+  assert.equal(detectProviderFromUrl('https://www.grubhub.com/restaurant/chipotle/999'), 'grubhub');
+  assert.equal(detectProviderFromUrl('https://www.instacart.com/store/costco/storefront'), 'instacart');
+  assert.equal(detectProviderFromUrl('https://www.foodora.se/restaurant/abc'), 'foodora');
+  assert.equal(detectProviderFromUrl('https://evil.example.com/doordash.com/'), null);
+
+  assert.equal(isAllowedProviderUrl('https://www.doordash.com/store/x', 'doordash'), true);
+  assert.equal(isAllowedProviderUrl('https://evil.com/store/x'), false);
+
+  assert.equal(buildProviderSearchUrl('doordash', 'restaurants', 'burgers'), 'https://www.doordash.com/search/store/burgers/');
+  assert.equal(buildProviderSearchUrl('ubereats', 'restaurants', 'pad thai'), 'https://www.ubereats.com/search?q=pad%20thai');
+  assert.equal(buildProviderSearchUrl('grubhub', 'restaurants', 'pizza'), 'https://www.grubhub.com/search?queryText=pizza');
+  assert.equal(buildProviderSearchUrl('instacart', 'market', 'doritos'), 'https://www.instacart.com/store/s?k=doritos');
+  assert.deepEqual(PROVIDERS.instacart.verticals, ['market']);
+  assert.deepEqual(PROVIDERS.grubhub.verticals, ['restaurants']);
+});
+
+test('US payment buttons are strictly blocked while safe US cart-review CTAs remain allowed', () => {
+  for (const blocked of [
+    'Place Order',
+    'Submit order',
+    'Pay $28.49',
+    'Confirm & Pay',
+    'Pay with Apple Pay',
+    'Google Pay',
+    'Venmo',
+    'PayPal',
+    'Cash App',
+  ]) {
+    assert.equal(isForbiddenPaymentText(blocked), true, `Expected US pay blocked: ${blocked}`);
+    assert.equal(isSafeCheckoutEntryText(blocked), false, `Expected US pay rejected as checkout entry: ${blocked}`);
+  }
+  for (const ok of ['Go to checkout', 'Proceed to checkout', 'Continue to checkout', 'View cart', 'Review cart']) {
+    assert.equal(isSafeCheckoutEntryText(ok), true, `Expected safe US cart entry: ${ok}`);
+  }
+});
+
+test('USD deals, BOGO slabs, US grocery card parsing, and US ranking work without Swedish-only constraints', () => {
+  assert.deepEqual(extractDiscountSlab('Buy 1, Get 1 Free', ''), { main: '2x1', sub: 'BOGO', hot: true });
+  assert.deepEqual(extractDiscountSlab('$5 off $20+', ''), { main: '-$5', sub: 'OFF', hot: true });
+  assert.deepEqual(extractDiscountSlab('Save $3.50', ''), { main: '-$3.50', sub: 'OFF', hot: true });
+  assert.deepEqual(extractDiscountSlab('$0 delivery fee', 'DashPass'), { main: '$0', sub: 'DELIVERY', hot: false });
+  assert.deepEqual(extractDiscountSlab('', '', '$6.99'), { main: '$6.99', sub: 'USD', hot: false });
+
+  const usCard = parseMarketCardText('Save $2\n$4.99\nDoritos Nacho Cheese Family Size 14.5 oz\nAdd to cart');
+  assert.equal(usCard?.name, 'Doritos Nacho Cheese Family Size 14.5 oz');
+  assert.equal(usCard?.price, '$4.99');
+  assert.equal(usCard?.deal, 'Save $2');
+  assert.equal(parseMarketCardText('Your Cart\nSubtotal\n$24.50\nProceed to checkout'), null);
+
+  // US restaurant ranking: DashPass/BOGO burger place beats non-deal; Salad still excluded
+  const usDeals = rankFoodoraDeals(
+    [
+      { name: 'Sweetgreen Salad', deal: '$10 off', rating: '4.9', url: 'https://www.doordash.com/store/sg' },
+      { name: 'DashPass', deal: '$0 delivery', rating: '4.8', url: 'https://www.doordash.com/store/badge' },
+      { name: 'Shake Shack', deal: 'Buy 1, Get 1 Free', rating: '4.6', tags: 'Burgers', url: 'https://www.doordash.com/store/ss' },
+      { name: 'Plain Diner', deal: '', rating: '4.1', tags: 'Burgers', url: 'https://www.doordash.com/store/pd' },
+    ],
+    ['burger', 'burgers'],
+    5,
+    { excludes: DEFAULT_TASTE_PROFILE.excludes, tasteLikes: DEFAULT_TASTE_PROFILE.likes, provider: 'doordash' }
+  );
+  assert.equal(usDeals.length, 2);
+  assert.equal(usDeals[0].name, 'Shake Shack');
+
+  // US Instacart beer search must NOT enforce Swedish 3.5% folköl rule
+  const usBeerQ = parseMarketQuery('beer', DEFAULT_MARKET_PROFILE, { provider: 'instacart' });
+  assert.equal(usBeerQ.beerOnly35, false);
+  const usBeers = rankMarketProducts(
+    [
+      { name: 'Sierra Nevada Pale Ale 5.6% 12pk', price: '$18.99', deal: 'Save $3', raw: 'Sierra Nevada Pale Ale 5.6% $18.99 Save $3' },
+      { name: 'Modelos Especial 4.4% 6pk', price: '$11.49', deal: '', raw: 'Modelos Especial 4.4% $11.49' },
+    ],
+    usBeerQ.terms,
+    5,
+    { excludes: usBeerQ.excludes, tasteLikes: usBeerQ.likes, provider: 'instacart' }
+  );
+  assert.equal(usBeers.length, 2);
+  assert.equal(usBeers[0].name, 'Sierra Nevada Pale Ale 5.6% 12pk');
 });
