@@ -3,11 +3,13 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("Build", "AddKey", "RevokeKey", "EnableKey", "ListKeys", "Start", "Stop", "Status")]
+    [ValidateSet("Build", "AddKey", "RevokeKey", "EnableKey", "SetKey", "ListKeys", "Start", "Stop", "Status")]
     [string]$Action = "Status",
     [string]$Name = "",
     [ValidateRange(64, 32768)]
     [int]$MaxTokens = 4096,
+    [switch]$AllowSwitch,
+    [switch]$DenySwitch,
     [string]$Listen = "127.0.0.1:8890",
     [string]$Upstream = "http://127.0.0.1:8888",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot)
@@ -90,14 +92,15 @@ switch ($Action) {
         $list = [System.Collections.ArrayList]::new()
         foreach ($k in $store.keys) { [void]$list.Add($k) }
         [void]$list.Add([ordered]@{
-            name       = $Name
-            key        = $token
-            enabled    = $true
-            max_tokens = $MaxTokens
+            name         = $Name
+            key          = $token
+            enabled      = $true
+            max_tokens   = $MaxTokens
+            allow_switch = [bool]$AllowSwitch
         })
         $store.keys = $list
         Write-GuestKeyStore $store
-        Write-Output "Added friend '$Name' (max_tokens=$MaxTokens). Key (shown once — save/send securely):"
+        Write-Output "Added friend '$Name' (max_tokens=$MaxTokens allow_switch=$([bool]$AllowSwitch)). Key (shown once — save/send securely):"
         Write-Output $token
     }
 
@@ -125,6 +128,28 @@ switch ($Action) {
         Write-Output "Re-enabled friend '$Name'."
     }
 
+    "SetKey" {
+        if ([string]::IsNullOrWhiteSpace($Name)) { throw "Provide -Name to update." }
+        if ($AllowSwitch -and $DenySwitch) { throw "Specify either -AllowSwitch or -DenySwitch, not both." }
+        $hasMax = $PSBoundParameters.ContainsKey("MaxTokens")
+        if (-not $AllowSwitch -and -not $DenySwitch -and -not $hasMax) {
+            throw "Specify -AllowSwitch, -DenySwitch, and/or -MaxTokens."
+        }
+        $store = Read-GuestKeyStore
+        $found = $false
+        foreach ($k in $store.keys) {
+            if ($k.name -ieq $Name) {
+                if ($AllowSwitch) { $k.allow_switch = $true }
+                if ($DenySwitch) { $k.allow_switch = $false }
+                if ($hasMax) { $k.max_tokens = $MaxTokens }
+                $found = $true
+            }
+        }
+        if (-not $found) { throw "No friend key named '$Name'." }
+        Write-GuestKeyStore $store
+        Write-Output "Updated friend '$Name' (takes effect immediately, no proxy restart needed)."
+    }
+
     "ListKeys" {
         $store = Read-GuestKeyStore
         if (@($store.keys).Count -eq 0) {
@@ -134,7 +159,8 @@ switch ($Action) {
         foreach ($k in $store.keys) {
             $state = if ($k.enabled) { "ENABLED " } else { "REVOKED " }
             $cap = if ($k.ContainsKey("max_tokens") -and $k.max_tokens) { $k.max_tokens } else { 4096 }
-            Write-Output ("{0} {1,-20} max_tokens={2}" -f $state, $k.name, $cap)
+            $sw = if ($k.ContainsKey("allow_switch") -and [bool]$k.allow_switch) { "YES" } else { "no" }
+            Write-Output ("{0} {1,-20} max_tokens={2,-5} switch={3}" -f $state, $k.name, $cap, $sw)
         }
     }
 
@@ -148,12 +174,16 @@ switch ($Action) {
             return
         }
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $logPath))
+        $switchScript = Join-Path $RepoRoot "scripts\Switch-GodBrainModel.ps1"
+        $pwshExe = if (Test-Path -LiteralPath "C:\pwsh\pwsh.exe" -PathType Leaf) { "C:\pwsh\pwsh.exe" } else { (Get-Command pwsh -ErrorAction Stop).Source }
         $args = @(
             "-listen", $Listen,
             "-upstream", $Upstream,
             "-keys", $keysPath,
             "-cs2-pause", $cs2Path,
-            "-max-tokens", [string]$MaxTokens
+            "-max-tokens", [string]$MaxTokens,
+            "-switch-script", $switchScript,
+            "-pwsh", $pwshExe
         )
         $proc = Start-Process -FilePath $exePath -ArgumentList $args `
             -RedirectStandardError $logPath -WindowStyle Hidden -PassThru

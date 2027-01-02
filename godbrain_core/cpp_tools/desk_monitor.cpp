@@ -179,6 +179,102 @@ static bool dell_device(const std::wstring& id) {
     return id.size() >= 11 && _wcsnicmp(id.c_str(), L"MONITOR\\DEL", 11) == 0;
 }
 
+struct DisplayInterfaceInfo {
+    std::string pnp;
+    std::wstring reg_instance;
+    std::string stable_id;
+};
+
+static DisplayInterfaceInfo parse_display_interface(const std::wstring& device_id) {
+    const std::wstring prefix = L"\\\\?\\DISPLAY#";
+    if (device_id.size() <= prefix.size() ||
+        _wcsnicmp(device_id.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return {};
+    const size_t pnp_end = device_id.find(L'#', prefix.size());
+    if (pnp_end == std::wstring::npos || pnp_end == prefix.size() || (pnp_end - prefix.size()) > 32)
+        return {};
+    const size_t inst_start = pnp_end + 1;
+    const size_t inst_end = device_id.find(L'#', inst_start);
+    if (inst_end == std::wstring::npos || inst_end == inst_start || (inst_end - inst_start) > 128)
+        return {};
+    const std::wstring wpnp = device_id.substr(prefix.size(), pnp_end - prefix.size());
+    const std::wstring winst = device_id.substr(inst_start, inst_end - inst_start);
+    auto valid_part = [](const std::wstring& s) {
+        for (const wchar_t ch : s) {
+            if (ch == L'\\' || ch == L'/' || ch < 32 || ch > 126) return false;
+        }
+        return !s.empty();
+    };
+    if (!valid_part(wpnp) || !valid_part(winst)) return {};
+    DisplayInterfaceInfo info;
+    info.pnp.reserve(wpnp.size());
+    for (const wchar_t ch : wpnp) info.pnp.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+    info.reg_instance = L"DISPLAY\\" + wpnp + L"\\" + winst;
+    info.stable_id = info.pnp + ":";
+    for (const wchar_t ch : winst) info.stable_id.push_back(static_cast<char>(ch));
+    return info;
+}
+
+static std::string vendor_name_from_pnp(const std::string& pnp) {
+    if (pnp.size() < 3) return {};
+    const std::string code = pnp.substr(0, 3);
+    if (code == "DEL") return "Dell";
+    if (code == "SAM") return "Samsung";
+    if (code == "GSM") return "LG";
+    if (code == "AUS" || code == "ACI") return "ASUS";
+    if (code == "BNQ") return "BenQ";
+    if (code == "AOC") return "AOC";
+    if (code == "MSI") return "MSI";
+    if (code == "GBT") return "Gigabyte";
+    if (code == "ACR") return "Acer";
+    if (code == "HWP" || code == "HPN") return "HP";
+    if (code == "LEN") return "Lenovo";
+    if (code == "PHL") return "Philips";
+    if (code == "VSC") return "ViewSonic";
+    if (code == "ENC") return "EIZO";
+    if (code == "SNY") return "Sony";
+    return {};
+}
+
+static unsigned min_contrast_for_monitor(const std::string& pnp, const std::string& model) {
+    if (pnp.size() >= 3 && pnp.substr(0, 3) == "DEL") return 25u;
+    if (model == "S2522HG") return 25u;
+    return 0u;
+}
+
+static std::string friendly_monitor_name(const std::string& pnp, const std::string& model, unsigned index) {
+    const std::string vendor = vendor_name_from_pnp(pnp);
+    if (!vendor.empty() && !model.empty()) {
+        if (model.size() >= vendor.size() && _strnicmp(model.c_str(), vendor.c_str(), vendor.size()) == 0)
+            return model;
+        return vendor + " " + model;
+    }
+    if (!model.empty()) return model;
+    if (!vendor.empty()) return vendor + " Display " + std::to_string(index);
+    if (!pnp.empty()) return pnp;
+    return "Monitor " + std::to_string(index);
+}
+
+static std::string alias_for_monitor(const std::string& pnp, unsigned index) {
+    const std::string vendor = vendor_name_from_pnp(pnp);
+    if (!vendor.empty()) {
+        std::string out;
+        for (char c : vendor) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        return out;
+    }
+    return "mon" + std::to_string(index);
+}
+
+static void validate_generic_change(const std::string& control, const std::string& value, unsigned min_contrast) {
+    const auto& spec = find_samsung_control(control);
+    const unsigned requested = number(value);
+    const unsigned min_allowed = (control == "contrast") ? min_contrast : spec.min_write;
+    if (control == "contrast" && requested < min_allowed)
+        throw std::runtime_error("Contrast must be between " + std::to_string(min_allowed) + " and 100");
+    if (requested < min_allowed || requested > 100u)
+        throw std::runtime_error("Monitor value is outside the allowed range");
+}
+
 static std::wstring samsung_interface_instance(const std::wstring& device_id) {
     const std::wstring prefix = L"\\\\?\\DISPLAY#SAM0D35#";
     if (device_id.size() <= prefix.size() ||
@@ -530,6 +626,184 @@ static json operate_samsung(Target& target, const std::string& control, const st
     return result;
 }
 
+struct DiscoveredMonitor {
+    unsigned index = 0;
+    std::string id;
+    std::string pnp;
+    std::string model;
+    std::string name;
+    std::string alias;
+    std::string display;
+    bool primary = false;
+    unsigned min_contrast = 0;
+    std::unique_ptr<PhysicalSet> owner;
+    HANDLE handle = nullptr;
+    bool has_handle = false; // Dxva2 handles are opaque; zero (nullptr) is valid!
+};
+
+static DisplayInterfaceInfo active_display_interface(const wchar_t* display) {
+    for (DWORD index = 0; index < 32; ++index) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(display, index, &device, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+        if (device.StateFlags & DISPLAY_DEVICE_ACTIVE) {
+            auto info = parse_display_interface(device.DeviceID);
+            if (!info.stable_id.empty()) return info;
+        }
+    }
+    return {};
+}
+
+static std::vector<DiscoveredMonitor> enumerate_all_monitors() {
+    std::vector<HMONITOR> screens;
+    if (!EnumDisplayMonitors(nullptr, nullptr, collect_monitor, reinterpret_cast<LPARAM>(&screens)))
+        throw std::runtime_error(win_error("Display enumeration"));
+    std::vector<DiscoveredMonitor> out;
+    std::map<std::string, unsigned> alias_counts;
+    unsigned idx = 0;
+    for (const auto screen : screens) {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(screen, reinterpret_cast<MONITORINFO*>(&info))) continue;
+        ++idx;
+        DiscoveredMonitor m;
+        m.index = idx;
+        m.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        for (const wchar_t* c = info.szDevice; *c; ++c) m.display.push_back(static_cast<char>(*c));
+
+        const auto iface = active_display_interface(info.szDevice);
+        m.pnp = iface.pnp;
+        m.id = !iface.stable_id.empty() ? iface.stable_id : ("DISPLAY:" + std::to_string(idx));
+        if (!iface.reg_instance.empty()) {
+            try { m.model = read_edid_model_for_instance(iface.reg_instance); } catch (...) {}
+        }
+        try {
+            auto owner = std::make_unique<PhysicalSet>(screen);
+            if (!owner->monitors.empty()) {
+                m.handle = owner->monitors[0].hPhysicalMonitor;
+                m.has_handle = true;
+                if (m.model.empty()) {
+                    DWORD length = 0;
+                    if (GetCapabilitiesStringLength(m.handle, &length) && length >= 2 && length <= 16384) {
+                        std::vector<char> text(length + 1, '\0');
+                        if (CapabilitiesRequestAndCapabilitiesReply(m.handle, text.data(), length)) {
+                            text[length] = '\0';
+                            try { m.model = parse_capabilities(text.data()).model; } catch (...) {}
+                        }
+                    }
+                }
+                m.owner = std::move(owner);
+            }
+        } catch (...) {}
+
+        m.name = friendly_monitor_name(m.pnp, m.model, idx);
+        m.min_contrast = min_contrast_for_monitor(m.pnp, m.model);
+        std::string base_alias = alias_for_monitor(m.pnp, idx);
+        unsigned seen = ++alias_counts[base_alias];
+        m.alias = (seen == 1) ? base_alias : (base_alias + std::to_string(seen));
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+static json probe_generic_vcp(HANDLE handle, bool has_handle, BYTE code) {
+    if (!has_handle) return {{"supported", false}, {"error", "No physical DDC/CI handle"}};
+    try {
+        DWORD maximum = 0;
+        const DWORD value = read_samsung_value(handle, code, &maximum);
+        if (maximum == 0 || maximum > 100 || value > maximum)
+            throw std::runtime_error("Unexpected VCP range");
+        return {{"supported", true}, {"current", value}, {"maximum", maximum}};
+    } catch (const std::runtime_error& error) {
+        return {{"supported", false}, {"error", error.what()}};
+    }
+}
+
+static json snapshot_generic(const DiscoveredMonitor& m) {
+    const json b = probe_generic_vcp(m.handle, m.has_handle, 0x10);
+    const json c = probe_generic_vcp(m.handle, m.has_handle, 0x12);
+    const json v = probe_generic_vcp(m.handle, m.has_handle, 0x62);
+    const bool ddc_ok = (b["supported"] == true || c["supported"] == true || v["supported"] == true);
+    return {
+        {"schema_version", 1},
+        {"ok", true},
+        {"index", m.index},
+        {"id", m.id},
+        {"pnp", m.pnp},
+        {"model", m.model},
+        {"name", m.name},
+        {"alias", m.alias},
+        {"display", m.display},
+        {"primary", m.primary},
+        {"min_contrast", m.min_contrast},
+        {"ddc_supported", ddc_ok},
+        {"brightness", b},
+        {"contrast", c},
+        {"volume", v},
+    };
+}
+
+static json discover_all_json() {
+    auto list = enumerate_all_monitors();
+    json arr = json::array();
+    for (auto& m : list) {
+        arr.push_back(snapshot_generic(m));
+        if (m.owner) m.owner->close();
+    }
+    return {{"schema_version", 1}, {"ok", true}, {"monitors", arr}};
+}
+
+static json operate_generic(const std::string& target_id, unsigned target_index,
+                            const std::string& control, const std::string& value,
+                            bool& may_have_changed) {
+    auto list = enumerate_all_monitors();
+    DiscoveredMonitor* found = nullptr;
+    for (auto& m : list) {
+        if (!target_id.empty()) {
+            if (_stricmp(m.id.c_str(), target_id.c_str()) == 0 ||
+                _stricmp(m.alias.c_str(), target_id.c_str()) == 0) {
+                found = &m;
+                break;
+            }
+        } else if (target_index > 0 && m.index == target_index) {
+            found = &m;
+            break;
+        }
+    }
+    if (!found) {
+        for (auto& m : list) if (m.owner) m.owner->close();
+        throw std::runtime_error("Requested monitor was not found; run --discover to refresh");
+    }
+    const bool write = (control != "read");
+    if (write) {
+        validate_generic_change(control, value, found->min_contrast);
+        if (!found->has_handle) throw std::runtime_error("Monitor does not expose a DDC/CI handle");
+        const auto& spec = find_samsung_control(control);
+        const json state = probe_generic_vcp(found->handle, found->has_handle, spec.code);
+        if (state["supported"] != true) throw std::runtime_error(state["error"].get<std::string>());
+        const DWORD wanted = number(value);
+        {
+            SamsungDdcPaceGuard pace;
+            may_have_changed = true;
+            if (!SetVCPFeature(found->handle, spec.code, wanted))
+                throw std::runtime_error(win_error("Monitor DDC/CI write"));
+        }
+        confirm_samsung_readback(found->handle, spec.code, wanted,
+            [](HANDLE h, BYTE c) { return read_samsung_value(h, c); },
+            [](DWORD ms) { Sleep(ms); });
+    }
+    json result = snapshot_generic(*found);
+    if (write) {
+        if (result.contains(control) && result[control]["supported"] == true) {
+            if (result[control]["current"] != number(value))
+                throw std::runtime_error("Monitor value changed again before confirmation; refresh");
+        }
+        result["changed"] = {{"control", control}, {"requested", value}, {"verified", true}};
+    }
+    for (auto& m : list) if (m.owner) m.owner->close();
+    return result;
+}
+
 static DWORD dark_level(DWORD wire_value) {
     if (wire_value < 0x30 || wire_value > 0x33)
         throw std::runtime_error("Unknown Dark Stabilizer gaming reply");
@@ -840,6 +1114,25 @@ static json self_test() {
             [](DWORD) {});
     });
     check(fail_attempts == 5);
+
+    // Universal EDID discovery & generic VESA DDC/CI offline checks
+    const auto lg_iface = parse_display_interface(L"\\\\?\\DISPLAY#GSM5B8F#5&12345&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}");
+    check(lg_iface.pnp == "GSM5B8F" && lg_iface.reg_instance == L"DISPLAY\\GSM5B8F\\5&12345&0&UID256" &&
+          lg_iface.stable_id == "GSM5B8F:5&12345&0&UID256");
+    check(vendor_name_from_pnp("GSM5B8F") == "LG");
+    check(vendor_name_from_pnp("AUS27A1") == "ASUS");
+    check(vendor_name_from_pnp("DELA1C2") == "Dell");
+    check(min_contrast_for_monitor("DELA1C2", "S2522HG") == 25u);
+    check(min_contrast_for_monitor("GSM5B8F", "27GP850") == 0u);
+    check(friendly_monitor_name("GSM5B8F", "27GP850", 1) == "LG 27GP850");
+    check(friendly_monitor_name("DELA1C2", "DELL S2522HG", 1) == "DELL S2522HG");
+    check(parse_display_interface(L"\\\\?\\DISPLAY#BAD\\ID#inst#guid").stable_id.empty());
+    validate_generic_change("brightness", "0", 0u);
+    validate_generic_change("contrast", "0", 0u);
+    validate_generic_change("contrast", "25", 25u);
+    rejects([]() { validate_generic_change("contrast", "24", 25u); });
+    rejects([]() { validate_generic_change("brightness", "101", 0u); });
+
     return {{"schema_version", 1}, {"ok", true}, {"self_test", "passed"}};
 }
 
@@ -932,6 +1225,28 @@ int main(int argc, char** argv) {
             std::cout << self_test().dump() << '\n'; return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--serve") return serve();
+        if (argc == 2 && std::string(argv[1]) == "--discover") {
+            OperationLock lock;
+            std::cout << discover_all_json().dump() << '\n';
+            return 0;
+        }
+        if (argc >= 4 && (std::string(argv[1]) == "--target-id" || std::string(argv[1]) == "--target-index")) {
+            const bool by_id = (std::string(argv[1]) == "--target-id");
+            const std::string target_id = by_id ? std::string(argv[2]) : std::string{};
+            const unsigned target_index = by_id ? 0u : number(argv[2]);
+            if (!by_id && (target_index < 1u || target_index > 16u))
+                throw std::runtime_error("Monitor index must be between 1 and 16");
+            const int rem = argc - 3;
+            const bool write = rem == 3 && std::string(argv[3]) == "--set";
+            const bool read = rem == 1 && std::string(argv[3]) == "--read";
+            if (!write && !read)
+                throw std::runtime_error("Usage: desk-monitor --target-id ID | --target-index N --read | --set CONTROL VALUE");
+            if (write) validate_generic_change(argv[4], argv[5], 0u);
+            OperationLock lock;
+            auto result = operate_generic(target_id, target_index, write ? argv[4] : "read", write ? argv[5] : "", may_have_changed);
+            std::cout << result.dump() << '\n';
+            return 0;
+        }
         int argi = 1;
         MonitorTarget which = MonitorTarget::Dell;
         if (argc >= 4 && std::string(argv[1]) == "--target") {

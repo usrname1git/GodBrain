@@ -14,7 +14,10 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,11 +30,36 @@ var embeddedUI []byte
 
 const defaultCS2Message = "autismo is busy playing CS - message him because it's impossible to say when you'll be able to use his GPU"
 
+var (
+	allowedSwitchContexts    = []int{8192, 16384, 32768, 65536, 131072}
+	allowedSwitchCacheQuants = []string{"4", "8,4", "8"}
+	modelIDPattern           = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+)
+
+func isAllowedSwitchContext(v int) bool {
+	for _, c := range allowedSwitchContexts {
+		if v == c {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedSwitchCacheQuant(v string) bool {
+	for _, q := range allowedSwitchCacheQuants {
+		if v == q {
+			return true
+		}
+	}
+	return false
+}
+
 type guestKeyEntry struct {
-	Name      string `json:"name"`
-	Key       string `json:"key"`
-	Enabled   bool   `json:"enabled"`
-	MaxTokens int    `json:"max_tokens,omitempty"`
+	Name        string `json:"name"`
+	Key         string `json:"key"`
+	Enabled     bool   `json:"enabled"`
+	MaxTokens   int    `json:"max_tokens,omitempty"`
+	AllowSwitch bool   `json:"allow_switch,omitempty"`
 }
 
 type guestKeyFile struct {
@@ -126,23 +154,159 @@ type cs2PauseState struct {
 	Paused *bool `json:"paused"`
 }
 
+type guestModelDefaults struct {
+	Context    int    `json:"context,omitempty"`
+	CacheQuant string `json:"cache_quant,omitempty"`
+	MTP        bool   `json:"mtp"`
+}
+
+type guestModelInfo struct {
+	ID          string              `json:"id"`
+	Label       string              `json:"label"`
+	ModelID     string              `json:"model_id"`
+	SupportsMTP bool                `json:"supports_mtp"`
+	Active      bool                `json:"active"`
+	Defaults    *guestModelDefaults `json:"defaults,omitempty"`
+}
+
+type switchRequest struct {
+	Model      string `json:"model"`
+	Context    int    `json:"context,omitempty"`
+	CacheQuant string `json:"cache_quant,omitempty"`
+	MTP        *bool  `json:"mtp,omitempty"`
+}
+
+type switchResult struct {
+	Status        string `json:"status"`
+	ID            string `json:"id"`
+	Label         string `json:"label"`
+	ModelID       string `json:"model_id"`
+	ContextLength int    `json:"context_length,omitempty"`
+	CacheQuant    string `json:"cache_quant,omitempty"`
+	MTP           bool   `json:"mtp"`
+}
+
+type modelController interface {
+	ListModels(ctx context.Context) (string, []guestModelInfo, error)
+	SwitchModel(ctx context.Context, req switchRequest) (switchResult, error)
+}
+
+type psModelController struct {
+	pwshPath     string
+	switchScript string
+}
+
+func (c *psModelController) ListModels(ctx context.Context) (string, []guestModelInfo, error) {
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, c.pwshPath, "-NoProfile", "-File", c.switchScript, "-List", "-Json")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", nil, fmt.Errorf("list models failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	raw := bytes.TrimSpace(bytes.TrimPrefix(stdout.Bytes(), []byte{0xEF, 0xBB, 0xBF}))
+	var parsed struct {
+		ActiveModel string `json:"active_model"`
+		Models      []struct {
+			ID       string              `json:"Id"`
+			Label    string              `json:"Label"`
+			Kind     string              `json:"Kind"`
+			ModelID  string              `json:"ModelId"`
+			MTP      bool                `json:"Mtp"`
+			Active   bool                `json:"Active"`
+			Defaults *guestModelDefaults `json:"Defaults"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", nil, fmt.Errorf("parse model list: %w", err)
+	}
+	out := make([]guestModelInfo, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if !strings.EqualFold(m.Kind, "exl3") || strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		out = append(out, guestModelInfo{
+			ID:          m.ID,
+			Label:       m.Label,
+			ModelID:     m.ModelID,
+			SupportsMTP: m.MTP,
+			Active:      m.Active,
+			Defaults:    m.Defaults,
+		})
+	}
+	return parsed.ActiveModel, out, nil
+}
+
+func (c *psModelController) SwitchModel(ctx context.Context, req switchRequest) (switchResult, error) {
+	tctx, cancel := context.WithTimeout(ctx, 200*time.Second)
+	defer cancel()
+	args := []string{"-NoProfile", "-File", c.switchScript, req.Model, "-Json", "-TimeoutSeconds", "180"}
+	if req.Context > 0 {
+		args = append(args, "-Context", strconv.Itoa(req.Context))
+	}
+	if req.CacheQuant != "" {
+		args = append(args, "-CacheQuant", req.CacheQuant)
+	}
+	if req.MTP != nil {
+		if *req.MTP {
+			args = append(args, "-Mtp", "on")
+		} else {
+			args = append(args, "-Mtp", "off")
+		}
+	}
+	cmd := exec.CommandContext(tctx, c.pwshPath, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errTxt := strings.TrimSpace(stderr.String())
+		if errTxt == "" {
+			errTxt = strings.TrimSpace(stdout.String())
+		}
+		return switchResult{}, fmt.Errorf("switch model failed: %w (%s)", err, errTxt)
+	}
+	raw := bytes.TrimSpace(bytes.TrimPrefix(stdout.Bytes(), []byte{0xEF, 0xBB, 0xBF}))
+	// Parse the last JSON line in case PowerShell emitted incidental text before it.
+	if idx := bytes.LastIndexByte(raw, '\n'); idx >= 0 {
+		tail := bytes.TrimSpace(raw[idx+1:])
+		if len(tail) > 0 && tail[0] == '{' {
+			raw = tail
+		}
+	}
+	var res switchResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return switchResult{}, fmt.Errorf("parse switch receipt: %w", err)
+	}
+	return res, nil
+}
+
 type proxyConfig struct {
-	UpstreamURL   string
-	KeysPath      string
-	CS2PausePath  string
-	MaxTokens     int
-	MaxBodyBytes  int64
-	CS2Message    string
-	BusyMessage   string
-	OfflineMsg    string
-	HTTPClient    *http.Client
-	HealthClient  *http.Client
+	UpstreamURL    string
+	KeysPath       string
+	CS2PausePath   string
+	SwitchScript   string
+	PwshPath       string
+	SwitchCooldown time.Duration
+	MaxTokens      int
+	MaxBodyBytes   int64
+	CS2Message     string
+	BusyMessage    string
+	OfflineMsg     string
+	HTTPClient     *http.Client
+	HealthClient   *http.Client
+	Controller     modelController
 }
 
 type guestProxy struct {
-	cfg      proxyConfig
-	keys     *keyStore
-	inFlight atomic.Bool
+	cfg        proxyConfig
+	keys       *keyStore
+	controller modelController
+	inFlight   atomic.Bool
+	switching  atomic.Bool
+	switchMu   sync.Mutex
+	lastSwitch time.Time
 }
 
 func newGuestProxy(cfg proxyConfig) *guestProxy {
@@ -151,6 +315,9 @@ func newGuestProxy(cfg proxyConfig) *guestProxy {
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 2 * 1024 * 1024
+	}
+	if cfg.SwitchCooldown == 0 {
+		cfg.SwitchCooldown = 15 * time.Second
 	}
 	if cfg.CS2Message == "" {
 		cfg.CS2Message = defaultCS2Message
@@ -171,10 +338,22 @@ func newGuestProxy(cfg proxyConfig) *guestProxy {
 			Timeout: 2 * time.Second,
 		}
 	}
+	ctrl := cfg.Controller
+	if ctrl == nil && strings.TrimSpace(cfg.SwitchScript) != "" {
+		pwsh := strings.TrimSpace(cfg.PwshPath)
+		if pwsh == "" {
+			pwsh = "pwsh"
+		}
+		ctrl = &psModelController{
+			pwshPath:     pwsh,
+			switchScript: strings.TrimSpace(cfg.SwitchScript),
+		}
+	}
 	cfg.UpstreamURL = strings.TrimRight(cfg.UpstreamURL, "/")
 	return &guestProxy{
-		cfg:  cfg,
-		keys: newKeyStore(cfg.KeysPath),
+		cfg:        cfg,
+		keys:       newKeyStore(cfg.KeysPath),
+		controller: ctrl,
 	}
 }
 
@@ -197,31 +376,38 @@ func (p *guestProxy) isCS2Paused() (bool, error) {
 	return *st.Paused, nil
 }
 
-type upstreamHealth struct {
-	Busy  bool   `json:"busy"`
-	Model string `json:"model"`
+type upstreamDrafting struct {
+	Mode           string `json:"mode"`
+	NumDraftTokens int    `json:"num_draft_tokens"`
 }
 
-func (p *guestProxy) probeUpstream(ctx context.Context) (ready bool, busy bool, modelID string) {
+type upstreamHealth struct {
+	Busy          bool             `json:"busy"`
+	Model         string           `json:"model"`
+	ContextLength int              `json:"context_length"`
+	CacheQuant    string           `json:"cache_quant"`
+	Drafting      upstreamDrafting `json:"drafting"`
+}
+
+func (p *guestProxy) probeUpstream(ctx context.Context) (bool, upstreamHealth) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.UpstreamURL+"/health", nil)
 	if err != nil {
-		return false, false, ""
+		return false, upstreamHealth{}
 	}
 	resp, err := p.cfg.HealthClient.Do(req)
 	if err != nil {
-		return false, false, ""
+		return false, upstreamHealth{}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, false, ""
+		return false, upstreamHealth{}
 	}
 	var h upstreamHealth
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&h)
-	modelID = h.Model
-	if modelID == "" {
-		modelID = p.fetchFirstModelID(ctx)
+	if h.Model == "" {
+		h.Model = p.fetchFirstModelID(ctx)
 	}
-	return true, h.Busy, modelID
+	return true, h
 }
 
 func (p *guestProxy) fetchFirstModelID(ctx context.Context) string {
@@ -316,6 +502,32 @@ func (p *guestProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleStatus(w, r, friend)
 		return
 
+	case "/api/guest/models":
+		if r.Method != http.MethodGet {
+			writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed.")
+			return
+		}
+		friend, ok := p.requireAuth(w, r)
+		if !ok {
+			return
+		}
+		status := p.handleGuestModels(w, r, friend)
+		log.Printf("friend=%s path=%s status=%d ms=%d", friend.Name, r.URL.Path, status, time.Since(start).Milliseconds())
+		return
+
+	case "/api/guest/switch":
+		if r.Method != http.MethodPost {
+			writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed.")
+			return
+		}
+		friend, ok := p.requireAuth(w, r)
+		if !ok {
+			return
+		}
+		status := p.handleGuestSwitch(w, r, friend)
+		log.Printf("friend=%s path=%s status=%d ms=%d", friend.Name, r.URL.Path, status, time.Since(start).Milliseconds())
+		return
+
 	case "/v1/models":
 		if r.Method != http.MethodGet {
 			writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed.")
@@ -347,41 +559,252 @@ func (p *guestProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (p *guestProxy) effectiveTokenCap(friend guestKeyEntry) int {
+	capTokens := p.cfg.MaxTokens
+	if friend.MaxTokens > 0 && friend.MaxTokens < capTokens {
+		capTokens = friend.MaxTokens
+	}
+	return capTokens
+}
+
 func (p *guestProxy) handleStatus(w http.ResponseWriter, r *http.Request, friend guestKeyEntry) {
 	setSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	canSwitch := friend.AllowSwitch && p.controller != nil
+	capTokens := p.effectiveTokenCap(friend)
 	paused, err := p.isCS2Paused()
 	if err != nil || paused {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "cs2",
-			"friend":  friend.Name,
-			"message": p.cfg.CS2Message,
+			"status":       "cs2",
+			"friend":       friend.Name,
+			"allow_switch": canSwitch,
+			"max_tokens":   capTokens,
+			"message":      p.cfg.CS2Message,
 		})
 		return
 	}
-	ready, busy, modelID := p.probeUpstream(r.Context())
+	if p.switching.Load() {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":       "switching",
+			"friend":       friend.Name,
+			"allow_switch": canSwitch,
+			"max_tokens":   capTokens,
+			"message":      "GPU is currently switching models - try again in a few seconds",
+		})
+		return
+	}
+	ready, h := p.probeUpstream(r.Context())
 	if !ready {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "offline",
-			"friend":  friend.Name,
-			"message": p.cfg.OfflineMsg,
+			"status":       "offline",
+			"friend":       friend.Name,
+			"allow_switch": canSwitch,
+			"max_tokens":   capTokens,
+			"message":      p.cfg.OfflineMsg,
 		})
 		return
 	}
-	if busy || p.inFlight.Load() {
+	mtpActive := strings.EqualFold(h.Drafting.Mode, "mtp")
+	if h.Busy || p.inFlight.Load() {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "busy",
-			"model":   modelID,
-			"friend":  friend.Name,
-			"message": p.cfg.BusyMessage,
+			"status":         "busy",
+			"model":          h.Model,
+			"context_length": h.ContextLength,
+			"cache_quant":    h.CacheQuant,
+			"mtp":            mtpActive,
+			"friend":         friend.Name,
+			"allow_switch":   canSwitch,
+			"max_tokens":     capTokens,
+			"message":        p.cfg.BusyMessage,
 		})
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status": "ready",
-		"model":  modelID,
-		"friend": friend.Name,
+		"status":         "ready",
+		"model":          h.Model,
+		"context_length": h.ContextLength,
+		"cache_quant":    h.CacheQuant,
+		"mtp":            mtpActive,
+		"friend":         friend.Name,
+		"allow_switch":   canSwitch,
+		"max_tokens":     capTokens,
 	})
+}
+
+func (p *guestProxy) handleGuestModels(w http.ResponseWriter, r *http.Request, friend guestKeyEntry) int {
+	if !friend.AllowSwitch {
+		writeOpenAIError(w, http.StatusForbidden, "permission_error", "Model switching is not enabled for this access key.")
+		return http.StatusForbidden
+	}
+	if p.controller == nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", "Model switching is not configured on this host.")
+		return http.StatusServiceUnavailable
+	}
+	paused, err := p.isCS2Paused()
+	if err != nil || paused {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", p.cfg.CS2Message)
+		return http.StatusServiceUnavailable
+	}
+	activeModel, models, err := p.controller.ListModels(r.Context())
+	if err != nil {
+		log.Printf("friend=%s list-models error: %v", friend.Name, err)
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Failed to read EXL3 model catalog.")
+		return http.StatusBadGateway
+	}
+	ready, h := p.probeUpstream(r.Context())
+	if ready && h.Model != "" {
+		activeModel = h.Model
+	}
+	setSecurityHeaders(w)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"active_model":         activeModel,
+		"context_length":       h.ContextLength,
+		"cache_quant":          h.CacheQuant,
+		"mtp":                  strings.EqualFold(h.Drafting.Mode, "mtp"),
+		"allowed_contexts":     allowedSwitchContexts,
+		"allowed_cache_quants": allowedSwitchCacheQuants,
+		"models":               models,
+	})
+	return http.StatusOK
+}
+
+func (p *guestProxy) handleGuestSwitch(w http.ResponseWriter, r *http.Request, friend guestKeyEntry) int {
+	if !friend.AllowSwitch {
+		writeOpenAIError(w, http.StatusForbidden, "permission_error", "Model switching is not enabled for this access key.")
+		return http.StatusForbidden
+	}
+	if p.controller == nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", "Model switching is not configured on this host.")
+		return http.StatusServiceUnavailable
+	}
+	paused, err := p.isCS2Paused()
+	if err != nil || paused {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", p.cfg.CS2Message)
+		return http.StatusServiceUnavailable
+	}
+
+	// Read and strictly validate body BEFORE acquiring the GPU lock.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+	limited := http.MaxBytesReader(w, r.Body, 64*1024)
+	rawBody, err := io.ReadAll(limited)
+	_ = rc.SetReadDeadline(time.Time{})
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Request body too large, timed out, or unreadable.")
+		return http.StatusBadRequest
+	}
+	var req switchRequest
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Invalid switch payload. Allowed fields: model, context, cache_quant, mtp.")
+		return http.StatusBadRequest
+	}
+	req.Model = strings.TrimSpace(req.Model)
+	req.CacheQuant = strings.TrimSpace(req.CacheQuant)
+	if !modelIDPattern.MatchString(req.Model) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Invalid or missing 'model' id. Call GET /api/guest/models for valid ids.")
+		return http.StatusBadRequest
+	}
+	if req.Context != 0 && !isAllowedSwitchContext(req.Context) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Unsupported 'context'. Allowed values: 8192, 16384, 32768, 65536, 131072.")
+		return http.StatusBadRequest
+	}
+	if req.CacheQuant != "" && !isAllowedSwitchCacheQuant(req.CacheQuant) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "Unsupported 'cache_quant'. Allowed values: 4, 8,4, 8.")
+		return http.StatusBadRequest
+	}
+
+	if p.cfg.SwitchCooldown > 0 {
+		p.switchMu.Lock()
+		hasLast := !p.lastSwitch.IsZero()
+		wait := p.cfg.SwitchCooldown - time.Since(p.lastSwitch)
+		p.switchMu.Unlock()
+		if hasLast && wait > 0 {
+			secs := int(math.Ceil(wait.Seconds()))
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", fmt.Sprintf("Model switch cooldown active - retry in %ds.", secs))
+			return http.StatusTooManyRequests
+		}
+	}
+
+	if !p.inFlight.CompareAndSwap(false, true) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", p.cfg.BusyMessage)
+		return http.StatusServiceUnavailable
+	}
+	p.switching.Store(true)
+	defer func() {
+		p.switching.Store(false)
+		p.inFlight.Store(false)
+	}()
+
+	// Re-check live upstream busy state so a guest switch never kills an active local generation.
+	if ready, h := p.probeUpstream(r.Context()); ready && h.Busy {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", p.cfg.BusyMessage)
+		return http.StatusServiceUnavailable
+	}
+
+	// Verify target model exists in the EXL3 catalog and supports MTP if requested.
+	_, models, err := p.controller.ListModels(r.Context())
+	if err != nil {
+		log.Printf("friend=%s switch list-models error: %v", friend.Name, err)
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Failed to read EXL3 model catalog.")
+		return http.StatusBadGateway
+	}
+	var matched *guestModelInfo
+	for i := range models {
+		if strings.EqualFold(models[i].ID, req.Model) {
+			matched = &models[i]
+			break
+		}
+	}
+	if matched == nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("Unknown EXL3 model '%s'. Call GET /api/guest/models for available models.", req.Model))
+		return http.StatusBadRequest
+	}
+	req.Model = matched.ID
+	if req.MTP != nil && *req.MTP && !matched.SupportsMTP {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("Model '%s' does not support MTP drafting.", matched.ID))
+		return http.StatusBadRequest
+	}
+
+	res, err := p.controller.SwitchModel(r.Context(), req)
+	if err != nil {
+		log.Printf("friend=%s switch model=%s ctx=%d kv=%s error: %v", friend.Name, req.Model, req.Context, req.CacheQuant, err)
+		p.switchMu.Lock()
+		p.lastSwitch = time.Now()
+		p.switchMu.Unlock()
+		msg := "Model switch failed or timed out — requested context/KV may exceed 16GB VRAM."
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "busy") {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", p.cfg.BusyMessage)
+			return http.StatusServiceUnavailable
+		}
+		if strings.Contains(lower, "cs2") {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", p.cfg.CS2Message)
+			return http.StatusServiceUnavailable
+		}
+		if strings.Contains(lower, "8871") || strings.Contains(lower, "8000") {
+			msg = "Another GPU workload is active on the host — try again later."
+			writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", msg)
+			return http.StatusServiceUnavailable
+		}
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", msg)
+		return http.StatusBadGateway
+	}
+
+	if res.Status != "already_running" {
+		p.switchMu.Lock()
+		p.lastSwitch = time.Now()
+		p.switchMu.Unlock()
+	}
+
+	setSecurityHeaders(w)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(res)
+	return http.StatusOK
 }
 
 func (p *guestProxy) handleModels(w http.ResponseWriter, r *http.Request) int {
@@ -534,21 +957,18 @@ func (p *guestProxy) handleChatCompletions(w http.ResponseWriter, r *http.Reques
 	}
 	defer p.inFlight.Store(false)
 
-	ready, busy, modelID := p.probeUpstream(r.Context())
+	ready, h := p.probeUpstream(r.Context())
 	if !ready {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", p.cfg.OfflineMsg)
 		return http.StatusServiceUnavailable
 	}
-	if busy {
+	if h.Busy {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "gpu_busy", p.cfg.BusyMessage)
 		return http.StatusServiceUnavailable
 	}
 
-	capTokens := p.cfg.MaxTokens
-	if friend.MaxTokens > 0 && friend.MaxTokens < capTokens {
-		capTokens = friend.MaxTokens
-	}
-	sanitized, isStream, err := sanitizeChatPayload(rawBody, modelID, capTokens)
+	capTokens := p.effectiveTokenCap(friend)
+	sanitized, isStream, err := sanitizeChatPayload(rawBody, h.Model, capTokens)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return http.StatusBadRequest
@@ -612,18 +1032,29 @@ func main() {
 	upstream := flag.String("upstream", "http://127.0.0.1:8888", "Local EXL3 OpenAI upstream URL")
 	keysPath := flag.String("keys", `logs\guest-keys.json`, "Path to per-friend guest keys JSON")
 	cs2Path := flag.String("cs2-pause", `logs\cs2-pause.json`, "Path to cs2-pause.json")
+	switchScript := flag.String("switch-script", "", "Optional path to Switch-GodBrainModel.ps1 for allow_switch keys")
+	pwshPath := flag.String("pwsh", "pwsh", "Path to pwsh executable for model switching")
+	switchCooldown := flag.Int("switch-cooldown", 15, "Minimum seconds between guest-initiated model switches")
 	maxTokens := flag.Int("max-tokens", 4096, "Global maximum completion tokens per guest request")
 	maxBody := flag.Int64("max-body-bytes", 2*1024*1024, "Maximum request body bytes")
 	cs2Msg := flag.String("cs2-message", defaultCS2Message, "Message returned when CS2 pause hold is active")
 	flag.Parse()
 
+	cooldown := time.Duration(*switchCooldown) * time.Second
+	if *switchCooldown <= 0 {
+		cooldown = -1
+	}
+
 	proxy := newGuestProxy(proxyConfig{
-		UpstreamURL:  *upstream,
-		KeysPath:     *keysPath,
-		CS2PausePath: *cs2Path,
-		MaxTokens:    *maxTokens,
-		MaxBodyBytes: *maxBody,
-		CS2Message:   *cs2Msg,
+		UpstreamURL:    *upstream,
+		KeysPath:       *keysPath,
+		CS2PausePath:   *cs2Path,
+		SwitchScript:   *switchScript,
+		PwshPath:       *pwshPath,
+		SwitchCooldown: cooldown,
+		MaxTokens:      *maxTokens,
+		MaxBodyBytes:   *maxBody,
+		CS2Message:     *cs2Msg,
 	})
 
 	srv := &http.Server{

@@ -859,19 +859,243 @@ ParsedQuery parse_query(const std::wstring& raw) {
     return {QueryMode::FilesAndHome, q};
 }
 
-std::vector<PaletteItem> build_home_items() {
-    return {
-        {ItemKind::Action, L"FILES", L"Type anything to search files via Everything", L"Instant NTFS search (es.exe beside app, C:\\Tools\\Everything, or PATH) · Shift+Enter reveals", L"", L"", false},
-        {ItemKind::Action, L"VAULT", L"r <query>  —  0-GPU MongoDB Vault Recall", L"Search Golden Records + Research shelf on 127.0.0.1:8083/api/context", L"r ", L"", true},
-        {ItemKind::Action, L"AAI",   L"aai <prompt>  —  Ask Local AI (0-GPU Vault/Sensors first, Qwen fallback)", L"0-GPU host & MongoDB first; use 'aai! <prompt>' to force GPU Qwen", L"aai ", L"", false},
-        {ItemKind::Action, L"MON",   L"mon  —  Dell & Samsung DDC/CI Controls", L"Brightness, Dark Stabilizer cycle, live readback via desk-monitor.exe", L"mon ", L"", false},
-        {ItemKind::Action, L"SVC",   L"svc <name>  —  Windows Services Search", L"Read-only Win32 SCM query (Running/Stopped/PID)", L"svc ", L"", false},
-        {ItemKind::Action, L"SSH",   L"ssh <host>  —  SSH Config Launcher", L"Connect to hosts from ~/.ssh/config in Windows Terminal", L"ssh ", L"", false},
-        {ItemKind::Action, L"ERR",   L"err <code|text>  —  NTSTATUS / HRESULT / Win32 Lookup", L"Try: 0x80070424, 0xC0000005, or -2147023836", L"err ", L"", false},
-    };
+std::wstring resolve_tool_exe(const std::wstring& exe_name, const std::wstring& repo_root) {
+    fs::path beside = fs::path(get_exe_dir()) / exe_name;
+    if (GetFileAttributesW(beside.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return beside.wstring();
+    }
+    if (!repo_root.empty()) {
+        fs::path in_repo = fs::path(repo_root) / L"godbrain_core" / L"cpp_tools" / exe_name;
+        if (GetFileAttributesW(in_repo.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return in_repo.wstring();
+        }
+    }
+    return beside.wstring();
 }
 
-std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
+struct DiscoveredMonitorInfo {
+    unsigned index = 0;
+    std::string id;
+    std::string pnp;
+    std::string model;
+    std::string name;
+    std::string alias;
+    bool primary = false;
+    bool ddc_supported = false;
+    unsigned min_contrast = 0;
+    int brightness = -1;
+    int contrast = -1;
+};
+
+struct SceneMonitorStep {
+    std::string id;
+    std::string name;
+    int brightness = -1;
+    int contrast = -1;
+};
+
+struct MonitorScene {
+    std::string name;
+    std::string display_profile;
+    std::vector<SceneMonitorStep> monitors;
+};
+
+bool is_valid_scene_name(const std::string& name) {
+    if (name.empty() || name.size() > 48) return false;
+    if (name.front() == ' ' || name.back() == ' ') return false;
+    for (unsigned char c : name) {
+        if (c < 32 || c == 127) return false;
+        if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*')
+            return false;
+    }
+    return true;
+}
+
+fs::path get_scenes_file_path() {
+    std::wstring local_app = get_env_w(L"LOCALAPPDATA");
+    if (!local_app.empty()) {
+        return fs::path(local_app) / L"DeskPalette" / L"monitor-scenes.json";
+    }
+    return fs::path(get_exe_dir()) / L"monitor-scenes.json";
+}
+
+std::vector<MonitorScene> load_monitor_scenes_from(const fs::path& path) {
+    std::vector<MonitorScene> out;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return out;
+    try {
+        json root = json::parse(ifs);
+        if (!root.is_object() || root.value("schema_version", 0) != 1 ||
+            !root.contains("scenes") || !root["scenes"].is_array()) {
+            return out;
+        }
+        for (const auto& s : root["scenes"]) {
+            if (!s.is_object()) continue;
+            std::string name = s.value("name", std::string{});
+            if (!is_valid_scene_name(name)) continue;
+            MonitorScene sc;
+            sc.name = name;
+            sc.display_profile = s.value("display_profile", std::string{});
+            if (s.contains("monitors") && s["monitors"].is_array()) {
+                for (const auto& m : s["monitors"]) {
+                    if (!m.is_object()) continue;
+                    SceneMonitorStep st;
+                    st.id = m.value("id", std::string{});
+                    st.name = m.value("name", std::string{});
+                    st.brightness = m.value("brightness", -1);
+                    st.contrast = m.value("contrast", -1);
+                    if (!st.id.empty() && st.brightness >= -1 && st.brightness <= 100 &&
+                        st.contrast >= -1 && st.contrast <= 100) {
+                        sc.monitors.push_back(std::move(st));
+                    }
+                }
+            }
+            out.push_back(std::move(sc));
+            if (out.size() >= 32) break;
+        }
+    } catch (...) {
+        return {};
+    }
+    return out;
+}
+
+bool save_monitor_scenes_to(const fs::path& path, const std::vector<MonitorScene>& scenes) {
+    try {
+        if (path.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(path.parent_path(), ec);
+        }
+        json arr = json::array();
+        for (const auto& sc : scenes) {
+            if (!is_valid_scene_name(sc.name)) continue;
+            json marr = json::array();
+            for (const auto& m : sc.monitors) {
+                marr.push_back({
+                    {"id", m.id},
+                    {"name", m.name},
+                    {"brightness", m.brightness},
+                    {"contrast", m.contrast},
+                });
+            }
+            arr.push_back({
+                {"name", sc.name},
+                {"display_profile", sc.display_profile},
+                {"monitors", marr},
+            });
+        }
+        json doc = {{"schema_version", 1}, {"scenes", arr}};
+        fs::path tmp = path;
+        tmp += L".tmp";
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            ofs << doc.dump(2) << "\n";
+            ofs.flush();
+            if (!ofs) return false;
+        }
+        return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::vector<DiscoveredMonitorInfo> parse_discovered_monitors(const std::string& json_text) {
+    std::vector<DiscoveredMonitorInfo> out;
+    try {
+        json doc = json::parse(json_text);
+        if (!doc.is_object() || doc.value("ok", false) != true ||
+            !doc.contains("monitors") || !doc["monitors"].is_array()) {
+            return out;
+        }
+        for (const auto& m : doc["monitors"]) {
+            if (!m.is_object()) continue;
+            DiscoveredMonitorInfo info;
+            info.index = m.value("index", 0u);
+            info.id = m.value("id", std::string{});
+            info.pnp = m.value("pnp", std::string{});
+            info.model = m.value("model", std::string{});
+            info.name = m.value("name", std::string{});
+            info.alias = m.value("alias", std::string{});
+            info.primary = m.value("primary", false);
+            info.ddc_supported = m.value("ddc_supported", false);
+            info.min_contrast = m.value("min_contrast", 0u);
+            if (m.contains("brightness") && m["brightness"].is_object() && m["brightness"].value("supported", false)) {
+                info.brightness = m["brightness"].value("current", -1);
+            }
+            if (m.contains("contrast") && m["contrast"].is_object() && m["contrast"].value("supported", false)) {
+                info.contrast = m["contrast"].value("current", -1);
+            }
+            if (!info.id.empty() && info.index > 0) out.push_back(std::move(info));
+        }
+    } catch (...) {
+        return {};
+    }
+    return out;
+}
+
+std::vector<std::string> parse_display_profile_names(const std::string& json_text) {
+    std::vector<std::string> out;
+    try {
+        json doc = json::parse(json_text);
+        if (!doc.is_object() || doc.value("ok", false) != true ||
+            !doc.contains("profiles") || !doc["profiles"].is_array()) {
+            return out;
+        }
+        for (const auto& p : doc["profiles"]) {
+            if (p.is_object() && p.contains("name") && p["name"].is_string()) {
+                out.push_back(p["name"].get<std::string>());
+            }
+        }
+    } catch (...) {
+        return {};
+    }
+    return out;
+}
+
+std::vector<PaletteItem> build_home_items(bool standalone = false) {
+    std::vector<PaletteItem> items;
+    items.push_back({ItemKind::Action, L"FILES", L"Type anything to search files via Everything",
+                     L"Instant NTFS search (es.exe beside app, C:\\Tools\\Everything, or PATH) · Shift+Enter reveals", L"", L"", false});
+    if (!standalone) {
+        items.push_back({ItemKind::Action, L"VAULT", L"r <query>  —  0-GPU MongoDB Vault Recall",
+                         L"Search Golden Records + Research shelf on 127.0.0.1:8083/api/context", L"r ", L"", true});
+        items.push_back({ItemKind::Action, L"AAI", L"aai <prompt>  —  Ask Local AI (0-GPU Vault/Sensors first, Qwen fallback)",
+                         L"0-GPU host & MongoDB first; use 'aai! <prompt>' to force GPU Qwen", L"aai ", L"", false});
+    }
+    items.push_back({ItemKind::Action, L"MON", L"mon  —  Hardware DDC/CI Monitors & Scenes",
+                     L"Any monitor: 'mon 50', 'mon save Sleep', layouts & live readback via desk-monitor.exe", L"mon ", L"", standalone});
+    items.push_back({ItemKind::Action, L"SVC", L"svc <name>  —  Windows Services Search",
+                     L"Read-only Win32 SCM query (Running/Stopped/PID)", L"svc ", L"", false});
+    items.push_back({ItemKind::Action, L"SSH", L"ssh <host>  —  SSH Config Launcher",
+                     L"Connect to hosts from ~/.ssh/config in Windows Terminal", L"ssh ", L"", false});
+    items.push_back({ItemKind::Action, L"ERR", L"err <code|text>  —  NTSTATUS / HRESULT / Win32 Lookup",
+                     L"Try: 0x80070424, 0xC0000005, or -2147023836", L"err ", L"", false});
+    return items;
+}
+
+std::wstring badge_for_monitor(const DiscoveredMonitorInfo& m) {
+    std::string a = m.alias;
+    if (a.empty()) a = "MON" + std::to_string(m.index);
+    std::wstring w = utf8_to_wide(a);
+    for (wchar_t& c : w) c = static_cast<wchar_t>(towupper(c));
+    if (w.size() > 4) w.resize(4);
+    return w;
+}
+
+bool monitor_matches_token(const DiscoveredMonitorInfo& m, const std::wstring& tok) {
+    if (tok == std::to_wstring(m.index) || tok == (L"mon" + std::to_wstring(m.index))) return true;
+    std::wstring alias_l = lower_w(utf8_to_wide(m.alias));
+    if (!alias_l.empty() && (tok == alias_l || (alias_l.size() >= 3 && tok.size() >= 3 && alias_l.compare(0, tok.size(), tok) == 0)))
+        return true;
+    std::wstring name_l = lower_w(utf8_to_wide(m.name));
+    if (tok.size() >= 2 && name_l.find(tok) != std::wstring::npos) return true;
+    return false;
+}
+
+std::vector<PaletteItem> build_monitor_items(const std::wstring& arg,
+                                             const std::vector<DiscoveredMonitorInfo>& discovered = {},
+                                             const std::vector<MonitorScene>& scenes = {},
+                                             const std::vector<std::string>& layouts = {}) {
     std::vector<PaletteItem> out;
     std::wstring a = trim_w(arg);
     std::wstring al = lower_w(a);
@@ -886,19 +1110,56 @@ std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
         return false;
     };
 
-    auto push_bright = [&](const std::wstring& target, const std::wstring& badge, const std::wstring& label, int pct, bool green) {
-        out.push_back({ItemKind::MonitorCmd, badge, L"Set " + label + L" Brightness to " + std::to_wstring(pct) + L"%",
-                       L"desk-monitor --target " + target + L" --set brightness " + std::to_wstring(pct),
-                       target + L"|set|brightness|" + std::to_wstring(pct), L"", green});
-    };
-    auto push_contrast = [&](const std::wstring& target, const std::wstring& badge, const std::wstring& label, int pct, bool green) {
-        if (target == L"dell" && pct < 25) return;
-        out.push_back({ItemKind::MonitorCmd, badge, L"Set " + label + L" Contrast to " + std::to_wstring(pct) + L"%",
-                       L"desk-monitor --target " + target + L" --set contrast " + std::to_wstring(pct),
-                       target + L"|set|contrast|" + std::to_wstring(pct), L"", green});
-    };
+    // Scene management commands: "mon save <Name>", "mon delete <Name>" / "mon rm <Name>", "mon refresh"
+    if (al == L"save" || (al.size() > 5 && al.compare(0, 5, L"save ") == 0)) {
+        std::wstring sname = (a.size() > 5) ? trim_w(a.substr(5)) : L"";
+        if (sname.empty()) {
+            out.push_back({ItemKind::Info, L"SAVE", L"Type a scene name: mon save Sleep",
+                           L"Snapshots your active display layout + every monitor's live DDC/CI brightness & contrast", L"", L"", true});
+        } else if (!is_valid_scene_name(wide_to_utf8(sname))) {
+            out.push_back({ItemKind::Info, L"WARN", L"Invalid scene name: " + sname,
+                           L"Use 1–48 normal characters (no \\ / : * ? \" < > |)", L"", L"", false});
+        } else {
+            out.push_back({ItemKind::MonitorCmd, L"SAVE", L"Save Current Desk as Scene '" + sname + L"'",
+                           L"Captures active display layout + every monitor's live brightness & contrast into monitor-scenes.json",
+                           L"scene_save|" + sname, L"", true});
+        }
+        return out;
+    }
 
-    // Tokenize args so "mon 50", "mon c 0", "mon contrast 75", "mon dell c 60", "mon sam 0" all work cleanly.
+    if (al == L"delete" || al == L"rm" ||
+        (al.size() > 7 && al.compare(0, 7, L"delete ") == 0) ||
+        (al.size() > 3 && al.compare(0, 3, L"rm ") == 0)) {
+        std::wstring sname = (al.compare(0, 6, L"delete") == 0)
+            ? (a.size() > 7 ? trim_w(a.substr(7)) : L"")
+            : (a.size() > 3 ? trim_w(a.substr(3)) : L"");
+        if (!sname.empty()) {
+            out.push_back({ItemKind::MonitorCmd, L"DEL", L"Delete Saved Scene '" + sname + L"'",
+                           L"Removes scene from monitor-scenes.json and deletes its saved display layout",
+                           L"scene_delete|" + sname, L"", false});
+            return out;
+        }
+        for (const auto& sc : scenes) {
+            std::wstring wn = utf8_to_wide(sc.name);
+            out.push_back({ItemKind::MonitorCmd, L"DEL", L"Delete Scene: " + wn,
+                           L"Press Enter to remove '" + wn + L"' from monitor-scenes.json",
+                           L"scene_delete|" + wn, L"", false});
+        }
+        if (out.empty()) {
+            out.push_back({ItemKind::Info, L"DEL", L"No saved scenes to delete",
+                           L"Save one first with: mon save Sleep", L"", L"", false});
+        }
+        return out;
+    }
+
+    if (al == L"refresh" || al == L"discover") {
+        out.push_back({ItemKind::MonitorCmd, L"SCAN", L"Re-scan Physical Monitors (EDID + DDC/CI)",
+                       L"Runs desk-monitor --discover and display-profiles --list",
+                       L"refresh|now", L"", true});
+        return out;
+    }
+
+    // Tokenize args so "mon 50", "mon c 0", "mon 2 40", "mon lg 60", "mon dell c 60", "mon sam 0" all work cleanly.
     std::vector<std::wstring> toks;
     {
         std::wistringstream iss(al);
@@ -906,65 +1167,218 @@ std::vector<PaletteItem> build_monitor_items(const std::wstring& arg) {
         while (iss >> t) toks.push_back(t);
     }
 
+    // Dynamic percentage routing against live discovered monitors when available!
     int pct = -1;
-    if (toks.size() == 1 && try_parse_pct(toks[0], pct)) {
-        push_bright(L"dell", L"DELL", L"Dell", pct, true);
-        push_bright(L"samsung", L"SAMS", L"Samsung", pct, false);
-        push_contrast(L"dell", L"DELL", L"Dell", pct, false);
-        push_contrast(L"samsung", L"SAMS", L"Samsung", pct, false);
-        return out;
-    }
+    if (!discovered.empty()) {
+        auto push_gen_bright = [&](const DiscoveredMonitorInfo& m, int v, bool green) {
+            std::wstring wname = utf8_to_wide(m.name);
+            std::wstring wid = utf8_to_wide(m.id);
+            out.push_back({ItemKind::MonitorCmd, badge_for_monitor(m),
+                           L"Set " + wname + L" Brightness to " + std::to_wstring(v) + L"%",
+                           L"desk-monitor --target-id " + wid + L" --set brightness " + std::to_wstring(v),
+                           L"gen|" + wid + L"|set|brightness|" + std::to_wstring(v), L"", green});
+        };
+        auto push_gen_contrast = [&](const DiscoveredMonitorInfo& m, int v, bool green) {
+            if (static_cast<unsigned>(v) < m.min_contrast) return;
+            std::wstring wname = utf8_to_wide(m.name);
+            std::wstring wid = utf8_to_wide(m.id);
+            out.push_back({ItemKind::MonitorCmd, badge_for_monitor(m),
+                           L"Set " + wname + L" Contrast to " + std::to_wstring(v) + L"%",
+                           L"desk-monitor --target-id " + wid + L" --set contrast " + std::to_wstring(v),
+                           L"gen|" + wid + L"|set|contrast|" + std::to_wstring(v), L"", green});
+        };
 
-    if (toks.size() == 2 && try_parse_pct(toks[1], pct)) {
-        if (toks[0] == L"c" || toks[0] == L"contrast") {
-            push_contrast(L"dell", L"DELL", L"Dell", pct, pct >= 25);
-            push_contrast(L"samsung", L"SAMS", L"Samsung", pct, pct < 25);
+        if (toks.size() == 1 && try_parse_pct(toks[0], pct)) {
+            bool first = true;
+            for (const auto& m : discovered) { push_gen_bright(m, pct, first); first = false; }
+            for (const auto& m : discovered) { push_gen_contrast(m, pct, false); }
             return out;
         }
-        if (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness") {
+        if (toks.size() == 2 && try_parse_pct(toks[1], pct)) {
+            if (toks[0] == L"c" || toks[0] == L"contrast") {
+                bool first = true;
+                for (const auto& m : discovered) {
+                    if (static_cast<unsigned>(pct) >= m.min_contrast) { push_gen_contrast(m, pct, first); first = false; }
+                }
+                return out;
+            }
+            if (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness") {
+                bool first = true;
+                for (const auto& m : discovered) { push_gen_bright(m, pct, first); first = false; }
+                return out;
+            }
+            bool matched = false;
+            for (const auto& m : discovered) {
+                if (monitor_matches_token(m, toks[0])) {
+                    push_gen_bright(m, pct, !matched);
+                    push_gen_contrast(m, pct, false);
+                    matched = true;
+                }
+            }
+            if (matched) return out;
+        }
+        if (toks.size() == 3 && try_parse_pct(toks[2], pct)) {
+            bool is_c = (toks[0] == L"c" || toks[0] == L"contrast" || toks[1] == L"c" || toks[1] == L"contrast");
+            bool is_b = (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness" ||
+                         toks[1] == L"b" || toks[1] == L"bright" || toks[1] == L"brightness");
+            const std::wstring& mtok = (toks[0] == L"c" || toks[0] == L"contrast" || toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness")
+                ? toks[1] : toks[0];
+            bool matched = false;
+            for (const auto& m : discovered) {
+                if (monitor_matches_token(m, mtok)) {
+                    if (is_c) { push_gen_contrast(m, pct, !matched); matched = true; }
+                    else if (is_b) { push_gen_bright(m, pct, !matched); matched = true; }
+                }
+            }
+            if (matched) return out;
+        }
+    } else {
+        auto push_bright = [&](const std::wstring& target, const std::wstring& badge, const std::wstring& label, int v, bool green) {
+            out.push_back({ItemKind::MonitorCmd, badge, L"Set " + label + L" Brightness to " + std::to_wstring(v) + L"%",
+                           L"desk-monitor --target " + target + L" --set brightness " + std::to_wstring(v),
+                           target + L"|set|brightness|" + std::to_wstring(v), L"", green});
+        };
+        auto push_contrast = [&](const std::wstring& target, const std::wstring& badge, const std::wstring& label, int v, bool green) {
+            if (target == L"dell" && v < 25) return;
+            out.push_back({ItemKind::MonitorCmd, badge, L"Set " + label + L" Contrast to " + std::to_wstring(v) + L"%",
+                           L"desk-monitor --target " + target + L" --set contrast " + std::to_wstring(v),
+                           target + L"|set|contrast|" + std::to_wstring(v), L"", green});
+        };
+
+        if (toks.size() == 1 && try_parse_pct(toks[0], pct)) {
             push_bright(L"dell", L"DELL", L"Dell", pct, true);
             push_bright(L"samsung", L"SAMS", L"Samsung", pct, false);
-            return out;
-        }
-        if (toks[0] == L"dell") {
-            push_bright(L"dell", L"DELL", L"Dell", pct, true);
             push_contrast(L"dell", L"DELL", L"Dell", pct, false);
-            return out;
-        }
-        if (toks[0] == L"samsung" || toks[0] == L"sam") {
-            push_bright(L"samsung", L"SAMS", L"Samsung", pct, true);
             push_contrast(L"samsung", L"SAMS", L"Samsung", pct, false);
             return out;
         }
+        if (toks.size() == 2 && try_parse_pct(toks[1], pct)) {
+            if (toks[0] == L"c" || toks[0] == L"contrast") {
+                push_contrast(L"dell", L"DELL", L"Dell", pct, pct >= 25);
+                push_contrast(L"samsung", L"SAMS", L"Samsung", pct, pct < 25);
+                return out;
+            }
+            if (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness") {
+                push_bright(L"dell", L"DELL", L"Dell", pct, true);
+                push_bright(L"samsung", L"SAMS", L"Samsung", pct, false);
+                return out;
+            }
+            if (toks[0] == L"dell") {
+                push_bright(L"dell", L"DELL", L"Dell", pct, true);
+                push_contrast(L"dell", L"DELL", L"Dell", pct, false);
+                return out;
+            }
+            if (toks[0] == L"samsung" || toks[0] == L"sam") {
+                push_bright(L"samsung", L"SAMS", L"Samsung", pct, true);
+                push_contrast(L"samsung", L"SAMS", L"Samsung", pct, false);
+                return out;
+            }
+        }
+        if (toks.size() == 3 && try_parse_pct(toks[2], pct)) {
+            bool is_dell = (toks[0] == L"dell" || toks[1] == L"dell");
+            bool is_sam = (toks[0] == L"samsung" || toks[0] == L"sam" || toks[1] == L"samsung" || toks[1] == L"sam");
+            bool is_c = (toks[0] == L"c" || toks[0] == L"contrast" || toks[1] == L"c" || toks[1] == L"contrast");
+            bool is_b = (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness" ||
+                         toks[1] == L"b" || toks[1] == L"bright" || toks[1] == L"brightness");
+            if (is_dell && is_c) { push_contrast(L"dell", L"DELL", L"Dell", pct, true); return out; }
+            if (is_sam && is_c) { push_contrast(L"samsung", L"SAMS", L"Samsung", pct, true); return out; }
+            if (is_dell && is_b) { push_bright(L"dell", L"DELL", L"Dell", pct, true); return out; }
+            if (is_sam && is_b) { push_bright(L"samsung", L"SAMS", L"Samsung", pct, true); return out; }
+        }
     }
 
-    if (toks.size() == 3 && try_parse_pct(toks[2], pct)) {
-        bool is_dell = (toks[0] == L"dell" || toks[1] == L"dell");
-        bool is_sam = (toks[0] == L"samsung" || toks[0] == L"sam" || toks[1] == L"samsung" || toks[1] == L"sam");
-        bool is_c = (toks[0] == L"c" || toks[0] == L"contrast" || toks[1] == L"c" || toks[1] == L"contrast");
-        bool is_b = (toks[0] == L"b" || toks[0] == L"bright" || toks[0] == L"brightness" ||
-                     toks[1] == L"b" || toks[1] == L"bright" || toks[1] == L"brightness");
-        if (is_dell && is_c) { push_contrast(L"dell", L"DELL", L"Dell", pct, true); return out; }
-        if (is_sam && is_c) { push_contrast(L"samsung", L"SAMS", L"Samsung", pct, true); return out; }
-        if (is_dell && is_b) { push_bright(L"dell", L"DELL", L"Dell", pct, true); return out; }
-        if (is_sam && is_b) { push_bright(L"samsung", L"SAMS", L"Samsung", pct, true); return out; }
+    std::vector<PaletteItem> presets;
+
+    // 1. User's custom saved scenes always appear first!
+    for (const auto& sc : scenes) {
+        std::wstring wn = utf8_to_wide(sc.name);
+        std::wostringstream sub;
+        if (!sc.display_profile.empty()) sub << L"Layout: " << utf8_to_wide(sc.display_profile);
+        for (const auto& ms : sc.monitors) {
+            if (sub.tellp() > 0) sub << L"  ·  ";
+            sub << utf8_to_wide(ms.name.empty() ? ms.id : ms.name);
+            if (ms.brightness >= 0) sub << L" " << ms.brightness << L"%";
+            if (ms.contrast >= 0) sub << L"/" << ms.contrast << L"%";
+        }
+        if (sub.tellp() == 0) sub << L"Saved monitor scene (monitor-scenes.json)";
+        presets.push_back({ItemKind::MonitorCmd, L"SCENE", L"Scene: " + wn, sub.str(), L"scene|" + wn, L"", true});
     }
 
-    std::vector<PaletteItem> presets = {
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Cycle Dark Stabilizer", L"desk-monitor --target dell --cycle-dark", L"dell|cycle-dark", L"", true},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 100%", L"Tip: 'mon 65' or 'mon c 75' for exact Brightness/Contrast", L"dell|set|brightness|100", L"", false},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 50%", L"Hardware DDC/CI with readback confirmation", L"dell|set|brightness|50", L"", false},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 15% (Night)", L"Low-glare night brightness", L"dell|set|brightness|15", L"", false},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Contrast 75%", L"Dell contrast range: 25–100 (try 'mon dell c 75')", L"dell|set|contrast|75", L"", false},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Contrast 25% (Min)", L"Lowest Dell S2522HG contrast", L"dell|set|contrast|25", L"", false},
-        {ItemKind::MonitorCmd, L"DELL", L"Dell: Read live monitor state", L"desk-monitor --target dell --read", L"dell|read", L"", false},
-        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 100%", L"desk-monitor --target samsung --set brightness 100", L"samsung|set|brightness|100", L"", false},
-        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 40%", L"desk-monitor --target samsung --set brightness 40", L"samsung|set|brightness|40", L"", false},
-        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 0% (Min)", L"desk-monitor --target samsung --set brightness 0", L"samsung|set|brightness|0", L"", false},
-        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 75%", L"Samsung contrast range: 0–100 (try 'mon sam c 0')", L"samsung|set|contrast|75", L"", false},
-        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 0% (Min)", L"desk-monitor --target samsung --set contrast 0", L"samsung|set|contrast|0", L"", false},
-        {ItemKind::MonitorCmd, L"SAMS", L"Samsung: Read live monitor state", L"desk-monitor --target samsung --read", L"samsung|read", L"", false},
-    };
+    if (!discovered.empty()) {
+        // 2. Interactive Save Scene action so any user discovers customization immediately
+        presets.push_back({ItemKind::Action, L"SAVE", L"Save Current Desk as Scene (type 'mon save Sleep')",
+                           L"Set monitors/brightness how you want them, then snapshot layout + DDC/CI in 1 step",
+                           L"mon save ", L"", false});
+
+        // 3. Saved display layouts from display-profiles --list
+        for (const auto& prof : layouts) {
+            std::wstring wp = utf8_to_wide(prof);
+            presets.push_back({ItemKind::MonitorCmd, L"DISP", L"Layout: " + wp,
+                               L"display-profiles --apply \"" + wp + L"\" --no-confirm",
+                               L"layout|" + wp, L"", false});
+        }
+
+        // 4. Universal controls for each live discovered physical monitor
+        bool has_dell_s2522hg = false;
+        for (const auto& m : discovered) {
+            if (m.model.find("S2522HG") != std::string::npos) has_dell_s2522hg = true;
+            std::wstring badge = badge_for_monitor(m);
+            std::wstring wname = utf8_to_wide(m.name);
+            std::wstring wid = utf8_to_wide(m.id);
+            std::wostringstream cur;
+            cur << L"#" << m.index << L" (" << utf8_to_wide(m.alias) << L")";
+            if (m.brightness >= 0) cur << L"  ·  Current: " << m.brightness << L"% bright";
+            if (m.contrast >= 0) cur << L" / " << m.contrast << L"% contrast";
+            cur << L"  ·  Try 'mon " << utf8_to_wide(m.alias) << L" 50'";
+
+            presets.push_back({ItemKind::MonitorCmd, badge, wname + L": Brightness 100%", cur.str(),
+                               L"gen|" + wid + L"|set|brightness|100", L"", false});
+            presets.push_back({ItemKind::MonitorCmd, badge, wname + L": Brightness 50%",
+                               L"Hardware DDC/CI with verified readback",
+                               L"gen|" + wid + L"|set|brightness|50", L"", false});
+            presets.push_back({ItemKind::MonitorCmd, badge, wname + L": Brightness 15% (Night)",
+                               L"Low-glare night brightness",
+                               L"gen|" + wid + L"|set|brightness|15", L"", false});
+            presets.push_back({ItemKind::MonitorCmd, badge, wname + L": Read live DDC/CI state",
+                               L"desk-monitor --target-id " + wid + L" --read",
+                               L"gen|" + wid + L"|read", L"", false});
+        }
+
+        // 5. Dell S2522HG vendor extras only when that physical monitor is actually present
+        if (has_dell_s2522hg) {
+            presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: ComfortView Preset",
+                               L"desk-monitor --target dell --set preset comfortview", L"dell|set|preset|comfortview", L"", false});
+            presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Standard Preset",
+                               L"desk-monitor --target dell --set preset standard", L"dell|set|preset|standard", L"", false});
+            presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Cycle Dark Stabilizer",
+                               L"desk-monitor --target dell --cycle-dark", L"dell|cycle-dark", L"", true});
+        }
+
+        presets.push_back({ItemKind::MonitorCmd, L"SCAN", L"Re-scan Physical Monitors (mon refresh)",
+                           L"Refreshes EDID discovery and saved display layouts", L"refresh|now", L"", false});
+    } else {
+        // Legacy / offline capture presets when no live discovery cache is populated yet
+        presets.push_back({ItemKind::MonitorCmd, L"SLEEP", L"Sleep Mode: Dell Only + ComfortView + 0% / 25%", L"Turns off Samsung (DELL layout), sets Dell ComfortView + 0% brightness + 25% contrast", L"sleep|DELL", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DISP", L"Display: Dell Only (Turn Off Samsung)", L"display-profiles --apply DELL --no-confirm", L"layout|DELL", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DISP", L"Display: Dell + Samsung (Both Monitors)", L"display-profiles --apply \"DELL SAMSUNG\" --no-confirm", L"layout|DELL SAMSUNG", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: ComfortView Preset", L"desk-monitor --target dell --set preset comfortview", L"dell|set|preset|comfortview", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Standard Preset", L"desk-monitor --target dell --set preset standard", L"dell|set|preset|standard", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Cycle Dark Stabilizer", L"desk-monitor --target dell --cycle-dark", L"dell|cycle-dark", L"", true});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 100%", L"Tip: 'mon 50', 'mon save Sleep', or 'mon c 25'", L"dell|set|brightness|100", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 50%", L"Hardware DDC/CI with readback confirmation", L"dell|set|brightness|50", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 15% (Night)", L"Low-glare night brightness", L"dell|set|brightness|15", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Brightness 0% (Min)", L"Lowest Dell S2522HG brightness (0–100)", L"dell|set|brightness|0", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Contrast 75%", L"Dell contrast range: 25–100 (try 'mon dell c 75')", L"dell|set|contrast|75", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Contrast 25% (Min)", L"Lowest Dell S2522HG contrast", L"dell|set|contrast|25", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"DELL", L"Dell: Read live monitor state", L"desk-monitor --target dell --read", L"dell|read", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 100%", L"desk-monitor --target samsung --set brightness 100", L"samsung|set|brightness|100", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 40%", L"desk-monitor --target samsung --set brightness 40", L"samsung|set|brightness|40", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"SAMS", L"Samsung: Brightness 0% (Min)", L"desk-monitor --target samsung --set brightness 0", L"samsung|set|brightness|0", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 75%", L"Samsung contrast range: 0–100 (try 'mon sam c 0')", L"samsung|set|contrast|75", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"SAMS", L"Samsung: Contrast 0% (Min)", L"desk-monitor --target samsung --set contrast 0", L"samsung|set|contrast|0", L"", false});
+        presets.push_back({ItemKind::MonitorCmd, L"SAMS", L"Samsung: Read live monitor state", L"desk-monitor --target samsung --read", L"samsung|read", L"", false});
+    }
+
     if (al.empty()) return presets;
     for (const auto& p : presets) {
         if (lower_w(p.title + L" " + p.subtitle).find(al) != std::wstring::npos) out.push_back(p);
@@ -1073,6 +1487,10 @@ struct AsyncResult {
     bool set_detail = false;
     std::wstring detail_text;
     std::wstring status_text;
+    bool update_monitors = false;
+    std::vector<DiscoveredMonitorInfo> discovered_monitors;
+    std::vector<std::string> discovered_layouts;
+    bool invalidate_monitors = false;
 };
 
 struct AsyncSink {
@@ -1116,8 +1534,13 @@ struct AppState {
     bool hotkey_ok = false;
 
     std::wstring repo_root;
+    bool standalone = false;
     std::wstring mode_hint = L"ALT+SPACE  |  FILES · r VAULT · aai AI · mon · svc · ssh · err";
     std::vector<PaletteItem> items;
+    std::vector<DiscoveredMonitorInfo> cached_monitors;
+    std::vector<std::string> cached_layouts;
+    ULONGLONG monitors_discovered_ms = 0;
+    bool monitor_discovery_inflight = false;
     int selected = 0;
     int scroll_top = 0;
     bool detail_visible = false;
@@ -1189,8 +1612,10 @@ void run_query_now() {
     g_app.scroll_top = 0;
 
     if (pq.mode == QueryMode::FilesAndHome && pq.arg.empty()) {
-        g_app.mode_hint = L"GODBRAIN PALETTE (0 MB VRAM)  |  Enter: Run  ·  Shift+Enter: Reveal  ·  Ctrl+C: Copy  ·  Esc: Hide";
-        g_app.items = build_home_items();
+        g_app.mode_hint = g_app.standalone
+            ? L"DESK PALETTE (0 MB VRAM)  |  Enter: Run  ·  Shift+Enter: Reveal  ·  Ctrl+C: Copy  ·  Esc: Hide"
+            : L"GODBRAIN PALETTE (0 MB VRAM)  |  Enter: Run  ·  Shift+Enter: Reveal  ·  Ctrl+C: Copy  ·  Esc: Hide";
+        g_app.items = build_home_items(g_app.standalone);
         g_app.detail_visible = false;
         update_layout();
         return;
@@ -1253,10 +1678,30 @@ void run_query_now() {
     }
 
     if (pq.mode == QueryMode::Monitor) {
-        g_app.mode_hint = L"MONITOR DDC/CI (desk-monitor.exe)  |  Enter: Apply  ·  Try 'mon 60' or 'mon samsung 40'";
-        g_app.items = build_monitor_items(pq.arg);
+        auto scenes = load_monitor_scenes_from(get_scenes_file_path());
+        g_app.mode_hint = L"MONITORS & SCENES (DDC/CI)  |  'mon 50'  ·  'mon save Sleep'  ·  'mon delete <name>'  ·  'mon refresh'";
+        g_app.items = build_monitor_items(pq.arg, g_app.cached_monitors, scenes, g_app.cached_layouts);
         g_app.detail_visible = false;
         update_layout();
+
+        const ULONGLONG now = GetTickCount64();
+        const bool stale = (g_app.monitors_discovered_ms == 0 || (now - g_app.monitors_discovered_ms) > 30000);
+        if (stale && !g_app.monitor_discovery_inflight) {
+            g_app.monitor_discovery_inflight = true;
+            std::wstring repo = g_app.repo_root;
+            auto sink = g_app.sink;
+            std::thread([sink, repo]() {
+                AsyncResult r;
+                r.update_monitors = true;
+                const std::wstring mon_exe = resolve_tool_exe(L"desk-monitor.exe", repo);
+                const std::wstring disp_exe = resolve_tool_exe(L"display-profiles.exe", repo);
+                ProcOutput mp = run_child_capture(mon_exe, {L"--discover"}, 10000, 65536);
+                if (mp.ok) r.discovered_monitors = parse_discovered_monitors(mp.stdout_text);
+                ProcOutput dp = run_child_capture(disp_exe, {L"--list"}, 5000, 65536);
+                if (dp.ok) r.discovered_layouts = parse_display_profile_names(dp.stdout_text);
+                if (sink) sink->post(std::move(r));
+            }).detach();
+        }
         return;
     }
 
@@ -1359,7 +1804,7 @@ void execute_selected(bool shift_held) {
             std::wstring repo = g_app.repo_root;
             std::wstring payload = item.payload;
             auto sink = g_app.sink;
-            set_detail_text(L"Running desk-monitor.exe...");
+            set_detail_text(L"Applying monitor / display command...");
             std::thread([sink, my_seq, repo, payload]() {
                 std::vector<std::wstring> parts;
                 size_t start = 0;
@@ -1369,32 +1814,166 @@ void execute_selected(bool shift_held) {
                     if (bar == std::wstring::npos) break;
                     start = bar + 1;
                 }
-                std::wstring exe = (fs::path(repo) / L"godbrain_core" / L"cpp_tools" / L"desk-monitor.exe").wstring();
-                std::vector<std::wstring> args;
-                if (parts.size() >= 2) {
-                    args.push_back(L"--target");
-                    args.push_back(parts[0]);
-                    if (parts[1] == L"read") args.push_back(L"--read");
-                    else if (parts[1] == L"cycle-dark") args.push_back(L"--cycle-dark");
-                    else if (parts[1] == L"set" && parts.size() >= 4) {
-                        args.push_back(L"--set");
-                        args.push_back(parts[2]);
-                        args.push_back(parts[3]);
+                const std::wstring mon_exe = resolve_tool_exe(L"desk-monitor.exe", repo);
+                const std::wstring disp_exe = resolve_tool_exe(L"display-profiles.exe", repo);
+                auto fmt_output = [](const std::string& label, const ProcOutput& pr) -> std::string {
+                    if (pr.ok) {
+                        try {
+                            return label + ":\n" + json::parse(pr.stdout_text).dump(2);
+                        } catch (...) {
+                            return label + ":\n" + pr.stdout_text;
+                        }
                     }
-                }
-                ProcOutput pr = run_child_capture(exe, args, 15000, 65536);
+                    return label + " FAILED (" + pr.error + "):\n" + pr.stdout_text;
+                };
+
                 AsyncResult r;
                 r.seq = my_seq;
                 r.set_detail = true;
-                if (pr.ok) {
-                    try {
-                        json j = json::parse(pr.stdout_text);
-                        r.detail_text = utf8_to_wide(j.dump(2));
-                    } catch (...) {
-                        r.detail_text = utf8_to_wide(pr.stdout_text);
+                if (parts.size() >= 2 && parts[0] == L"refresh") {
+                    ProcOutput mp = run_child_capture(mon_exe, {L"--discover"}, 12000, 65536);
+                    ProcOutput dp = run_child_capture(disp_exe, {L"--list"}, 5000, 65536);
+                    r.update_monitors = true;
+                    if (mp.ok) r.discovered_monitors = parse_discovered_monitors(mp.stdout_text);
+                    if (dp.ok) r.discovered_layouts = parse_display_profile_names(dp.stdout_text);
+                    r.detail_text = utf8_to_wide(fmt_output("desk-monitor --discover", mp) + "\n\n" +
+                                                 fmt_output("display-profiles --list", dp));
+                } else if (parts.size() >= 2 && parts[0] == L"scene_save") {
+                    const std::string sname = wide_to_utf8(parts[1]);
+                    const std::string prof_name = "Scene - " + sname;
+                    std::string log;
+                    ProcOutput dp = run_child_capture(disp_exe, {L"--save", utf8_to_wide(prof_name), L"--overwrite"}, 10000, 65536);
+                    log += fmt_output("1. Snapshot display layout (" + prof_name + ")", dp) + "\n\n";
+                    ProcOutput mp = run_child_capture(mon_exe, {L"--discover"}, 12000, 65536);
+                    auto mons = mp.ok ? parse_discovered_monitors(mp.stdout_text) : std::vector<DiscoveredMonitorInfo>{};
+                    log += "2. Snapshot active DDC/CI monitors: found " + std::to_string(mons.size()) + "\n";
+
+                    MonitorScene sc;
+                    sc.name = sname;
+                    sc.display_profile = dp.ok ? prof_name : "";
+                    for (const auto& m : mons) {
+                        if (m.ddc_supported && (m.brightness >= 0 || m.contrast >= 0)) {
+                            sc.monitors.push_back({m.id, m.name, m.brightness, m.contrast});
+                            log += "   - " + m.name + " [" + m.id + "]: brightness=" + std::to_string(m.brightness) +
+                                   ", contrast=" + std::to_string(m.contrast) + "\n";
+                        }
                     }
+                    const fs::path spath = get_scenes_file_path();
+                    auto scenes = load_monitor_scenes_from(spath);
+                    bool replaced = false;
+                    for (auto& existing : scenes) {
+                        if (lower_a(existing.name) == lower_a(sname)) {
+                            existing = sc;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) scenes.push_back(sc);
+                    bool saved = save_monitor_scenes_to(spath, scenes);
+                    log += "\n3. Saved to " + wide_to_utf8(spath.wstring()) + ": " + (saved ? "OK" : "FAILED");
+                    r.invalidate_monitors = true;
+                    r.detail_text = utf8_to_wide(log);
+                } else if (parts.size() >= 2 && parts[0] == L"scene_delete") {
+                    const std::string sname = wide_to_utf8(parts[1]);
+                    const fs::path spath = get_scenes_file_path();
+                    auto scenes = load_monitor_scenes_from(spath);
+                    std::string prof_to_del;
+                    auto it = std::remove_if(scenes.begin(), scenes.end(), [&](const MonitorScene& sc) {
+                        if (lower_a(sc.name) == lower_a(sname)) {
+                            prof_to_del = sc.display_profile;
+                            return true;
+                        }
+                        return false;
+                    });
+                    bool removed = (it != scenes.end());
+                    scenes.erase(it, scenes.end());
+                    bool saved = removed ? save_monitor_scenes_to(spath, scenes) : false;
+                    std::string log = removed
+                        ? ("Removed scene '" + sname + "': " + (saved ? "OK" : "SAVE FAILED") + "\n")
+                        : ("Scene '" + sname + "' not found.\n");
+                    if (!prof_to_del.empty()) {
+                        ProcOutput dp = run_child_capture(disp_exe, {L"--delete", utf8_to_wide(prof_to_del)}, 5000, 65536);
+                        log += fmt_output("Delete display layout (" + prof_to_del + ")", dp);
+                    }
+                    r.invalidate_monitors = true;
+                    r.detail_text = utf8_to_wide(log);
+                } else if (parts.size() >= 2 && parts[0] == L"scene") {
+                    const std::string sname = wide_to_utf8(parts[1]);
+                    auto scenes = load_monitor_scenes_from(get_scenes_file_path());
+                    const MonitorScene* target_sc = nullptr;
+                    for (const auto& sc : scenes) {
+                        if (lower_a(sc.name) == lower_a(sname)) { target_sc = &sc; break; }
+                    }
+                    if (!target_sc) {
+                        r.detail_text = L"Saved scene not found: " + parts[1];
+                    } else {
+                        std::string log;
+                        int step = 1;
+                        if (!target_sc->display_profile.empty()) {
+                            ProcOutput dp = run_child_capture(disp_exe, {L"--apply", utf8_to_wide(target_sc->display_profile), L"--no-confirm"}, 25000, 65536);
+                            log += fmt_output(std::to_string(step++) + ". Apply Layout (" + target_sc->display_profile + ")", dp) + "\n\n";
+                            if (dp.ok && !target_sc->monitors.empty()) Sleep(400);
+                        }
+                        for (const auto& ms : target_sc->monitors) {
+                            const std::wstring wid = utf8_to_wide(ms.id);
+                            const std::string mlabel = ms.name.empty() ? ms.id : ms.name;
+                            if (ms.brightness >= 0) {
+                                ProcOutput pb = run_child_capture(mon_exe, {L"--target-id", wid, L"--set", L"brightness", std::to_wstring(ms.brightness)}, 15000, 65536);
+                                log += fmt_output(std::to_string(step++) + ". " + mlabel + " Brightness " + std::to_string(ms.brightness) + "%", pb) + "\n\n";
+                            }
+                            if (ms.contrast >= 0) {
+                                ProcOutput pc = run_child_capture(mon_exe, {L"--target-id", wid, L"--set", L"contrast", std::to_wstring(ms.contrast)}, 15000, 65536);
+                                log += fmt_output(std::to_string(step++) + ". " + mlabel + " Contrast " + std::to_string(ms.contrast) + "%", pc) + "\n\n";
+                            }
+                        }
+                        r.invalidate_monitors = true;
+                        r.detail_text = utf8_to_wide(log);
+                    }
+                } else if (parts.size() >= 3 && parts[0] == L"gen") {
+                    std::vector<std::wstring> args = {L"--target-id", parts[1]};
+                    if (parts[2] == L"read") {
+                        args.push_back(L"--read");
+                    } else if (parts[2] == L"set" && parts.size() >= 5) {
+                        args.push_back(L"--set");
+                        args.push_back(parts[3]);
+                        args.push_back(parts[4]);
+                    }
+                    ProcOutput pr = run_child_capture(mon_exe, args, 15000, 65536);
+                    r.invalidate_monitors = true;
+                    r.detail_text = utf8_to_wide(fmt_output("desk-monitor", pr));
+                } else if (parts.size() >= 2 && parts[0] == L"layout") {
+                    ProcOutput pr = run_child_capture(disp_exe, {L"--apply", parts[1], L"--no-confirm"}, 25000, 65536);
+                    r.invalidate_monitors = true;
+                    r.detail_text = utf8_to_wide(fmt_output("display-profiles", pr));
+                } else if (parts.size() >= 2 && parts[0] == L"sleep") {
+                    // Apply ComfortView preset first (presets can reset brightness/contrast), then 0%/25%, then Dell-only layout.
+                    std::string log;
+                    ProcOutput p1 = run_child_capture(mon_exe, {L"--target", L"dell", L"--set", L"preset", L"comfortview"}, 15000, 65536);
+                    log += fmt_output("1. Dell ComfortView", p1) + "\n\n";
+                    ProcOutput p2 = run_child_capture(mon_exe, {L"--target", L"dell", L"--set", L"brightness", L"0"}, 15000, 65536);
+                    log += fmt_output("2. Dell Brightness 0%", p2) + "\n\n";
+                    ProcOutput p3 = run_child_capture(mon_exe, {L"--target", L"dell", L"--set", L"contrast", L"25"}, 15000, 65536);
+                    log += fmt_output("3. Dell Contrast 25%", p3) + "\n\n";
+                    ProcOutput p4 = run_child_capture(disp_exe, {L"--apply", parts[1], L"--no-confirm"}, 25000, 65536);
+                    log += fmt_output("4. Display Layout (" + wide_to_utf8(parts[1]) + ")", p4);
+                    r.invalidate_monitors = true;
+                    r.detail_text = utf8_to_wide(log);
                 } else {
-                    r.detail_text = utf8_to_wide("Monitor command failed (" + pr.error + "):\r\n" + pr.stdout_text);
+                    std::vector<std::wstring> args;
+                    if (parts.size() >= 2) {
+                        args.push_back(L"--target");
+                        args.push_back(parts[0]);
+                        if (parts[1] == L"read") args.push_back(L"--read");
+                        else if (parts[1] == L"cycle-dark") args.push_back(L"--cycle-dark");
+                        else if (parts[1] == L"set" && parts.size() >= 4) {
+                            args.push_back(L"--set");
+                            args.push_back(parts[2]);
+                            args.push_back(parts[3]);
+                        }
+                    }
+                    ProcOutput pr = run_child_capture(mon_exe, args, 15000, 65536);
+                    r.invalidate_monitors = true;
+                    r.detail_text = utf8_to_wide(fmt_output("desk-monitor", pr));
                 }
                 r.detail_text = normalize_crlf(r.detail_text);
                 if (sink) sink->post(std::move(r));
@@ -1758,6 +2337,28 @@ LRESULT CALLBACK PaletteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             uint64_t cur = g_app.seq.load();
             for (auto& r : ready) {
+                if (r.invalidate_monitors) {
+                    g_app.monitors_discovered_ms = 0;
+                }
+                if (r.update_monitors) {
+                    g_app.monitor_discovery_inflight = false;
+                    g_app.cached_monitors = std::move(r.discovered_monitors);
+                    g_app.cached_layouts = std::move(r.discovered_layouts);
+                    g_app.monitors_discovered_ms = GetTickCount64();
+                    if (!r.set_detail) {
+                        int ilen = GetWindowTextLengthW(g_app.input);
+                        std::wstring itext(static_cast<size_t>(ilen), L'\0');
+                        if (ilen > 0) GetWindowTextW(g_app.input, itext.data(), ilen + 1);
+                        ParsedQuery cur_pq = parse_query(itext);
+                        if (cur_pq.mode == QueryMode::Monitor) {
+                            auto scenes = load_monitor_scenes_from(get_scenes_file_path());
+                            g_app.items = build_monitor_items(cur_pq.arg, g_app.cached_monitors, scenes, g_app.cached_layouts);
+                            g_app.selected = std::clamp(g_app.selected, 0, std::max(0, static_cast<int>(g_app.items.size()) - 1));
+                            update_layout();
+                        }
+                        continue;
+                    }
+                }
                 if (r.seq != cur) continue;
                 if (r.set_detail) {
                     set_detail_text(r.detail_text);
@@ -1900,10 +2501,58 @@ int run_self_test() {
     auto svcs = query_services_readonly();
     check(!svcs.empty(), "Read-only SCM enumeration returned services");
 
+    // 6. Standalone mode home filtering
+    auto full_home = build_home_items(false);
+    auto standalone_home = build_home_items(true);
+    check(full_home.size() == 7 && standalone_home.size() == 5, "Standalone home should omit VAULT and AAI");
+
+    // 7. Universal monitor discovery, scene validation, persistence roundtrip & dynamic routing
+    check(is_valid_scene_name("Sleep") && is_valid_scene_name("Night Movie 2"), "Valid scene names accepted");
+    check(!is_valid_scene_name("") && !is_valid_scene_name(" Sleep") && !is_valid_scene_name("../bad") &&
+          !is_valid_scene_name("a:b"), "Invalid scene names rejected");
+
+    const std::string disc_fixture =
+        "{\"schema_version\":1,\"ok\":true,\"monitors\":["
+        "{\"index\":1,\"id\":\"GSM5B8F:uid1\",\"pnp\":\"GSM5B8F\",\"model\":\"27GP850\",\"name\":\"LG 27GP850\",\"alias\":\"lg\",\"primary\":true,\"ddc_supported\":true,\"min_contrast\":0,\"brightness\":{\"supported\":true,\"current\":80,\"maximum\":100},\"contrast\":{\"supported\":true,\"current\":70,\"maximum\":100}},"
+        "{\"index\":2,\"id\":\"AUS27A1:uid2\",\"pnp\":\"AUS27A1\",\"model\":\"PA278QV\",\"name\":\"ASUS PA278QV\",\"alias\":\"asus\",\"primary\":false,\"ddc_supported\":true,\"min_contrast\":0,\"brightness\":{\"supported\":true,\"current\":35,\"maximum\":100},\"contrast\":{\"supported\":true,\"current\":50,\"maximum\":100}}"
+        "]}";
+    auto disc = parse_discovered_monitors(disc_fixture);
+    check(disc.size() == 2 && disc[0].alias == "lg" && disc[1].alias == "asus" && disc[0].brightness == 80, "Monitor discovery JSON parse");
+
+    const fs::path tmp_scenes = fs::temp_directory_path() / (L"desk-palette-scenes-test-" + std::to_wstring(GetCurrentProcessId()) + L".json");
+    std::vector<MonitorScene> fixture_scenes = {
+        {"Sleep", "Scene - Sleep", {{"AUS27A1:uid2", "ASUS PA278QV", 10, 40}}}
+    };
+    check(save_monitor_scenes_to(tmp_scenes, fixture_scenes), "Save monitor-scenes.json");
+    auto loaded_scenes = load_monitor_scenes_from(tmp_scenes);
+    std::error_code rm_ec;
+    fs::remove(tmp_scenes, rm_ec);
+    check(loaded_scenes.size() == 1 && loaded_scenes[0].name == "Sleep" &&
+          loaded_scenes[0].display_profile == "Scene - Sleep" &&
+          loaded_scenes[0].monitors.size() == 1 && loaded_scenes[0].monitors[0].brightness == 10,
+          "Monitor scenes JSON roundtrip");
+
+    auto dyn_default = build_monitor_items(L"", disc, loaded_scenes, {"Scene - Sleep", "Dual Work"});
+    check(!dyn_default.empty() && dyn_default[0].badge == L"SCENE" && dyn_default[0].payload == L"scene|Sleep",
+          "Saved scene must appear first in mon list");
+    auto dyn_50 = build_monitor_items(L"50", disc, loaded_scenes);
+    check(dyn_50.size() == 4 && dyn_50[0].payload == L"gen|GSM5B8F:uid1|set|brightness|50" &&
+          dyn_50[1].payload == L"gen|AUS27A1:uid2|set|brightness|50", "mon 50 targets all discovered monitors");
+    auto dyn_idx = build_monitor_items(L"2 15", disc, loaded_scenes);
+    check(dyn_idx.size() == 2 && dyn_idx[0].payload == L"gen|AUS27A1:uid2|set|brightness|15", "mon 2 15 targets monitor index 2");
+    auto dyn_lg = build_monitor_items(L"lg c 10", disc, loaded_scenes);
+    check(dyn_lg.size() == 1 && dyn_lg[0].payload == L"gen|GSM5B8F:uid1|set|contrast|10", "mon lg c 10 allows 0-100 contrast on LG");
+    auto dyn_save = build_monitor_items(L"save Night", disc, loaded_scenes);
+    check(dyn_save.size() == 1 && dyn_save[0].payload == L"scene_save|Night", "mon save Night routes to scene_save");
+    auto dyn_del = build_monitor_items(L"delete Sleep", disc, loaded_scenes);
+    check(dyn_del.size() == 1 && dyn_del[0].payload == L"scene_delete|Sleep", "mon delete Sleep routes to scene_delete");
+
     json receipt = {
         {"status", "pass"},
         {"ssh_parsed", ssh.size()},
         {"services_enumerated", svcs.size()},
+        {"discovered_fixture", disc.size()},
+        {"scenes_roundtrip", loaded_scenes.size()},
         {"error_sample", wide_to_utf8(errs[0].title)},
     };
     std::string out = receipt.dump() + "\n";
@@ -1916,6 +2565,7 @@ int run_self_test() {
 
 int wmain(int argc, wchar_t** argv) {
     bool open_on_start = false;
+    bool force_standalone = false;
     std::wstring capture_png;
     std::wstring capture_query;
     for (int i = 1; i < argc; ++i) {
@@ -1930,6 +2580,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (wcscmp(argv[i], L"--show") == 0) open_on_start = true;
+        if (wcscmp(argv[i], L"--standalone") == 0) force_standalone = true;
         if (wcscmp(argv[i], L"--capture-png") == 0 && i + 1 < argc) capture_png = argv[++i];
         if (wcscmp(argv[i], L"--capture-query") == 0 && i + 1 < argc) capture_query = argv[++i];
     }
@@ -1950,7 +2601,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     g_app.repo_root = get_repo_root();
-    g_app.items = build_home_items();
+    g_app.standalone = force_standalone || get_env_w(L"GODBRAIN_API_TOKEN").empty();
+    g_app.items = build_home_items(g_app.standalone);
     init_gdi_resources();
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
