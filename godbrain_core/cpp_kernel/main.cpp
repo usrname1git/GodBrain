@@ -5508,6 +5508,7 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         std::string sanitized;
         if (trim_copy(message).empty() || message.size() > 12000 || system.size() > 4096 ||
             speaker.empty() || speaker.size() > 128 ||
+            speaker.find('\0') != std::string::npos ||
             !godbrain_rag::sanitize_value(message, sanitized) ||
             !godbrain_rag::sanitize_value(system, sanitized) ||
             !godbrain_rag::sanitize_value(speaker, sanitized) ||

@@ -67,10 +67,24 @@ $hostIp = [string]$cfg.host
 if ([string]::IsNullOrWhiteSpace($hostIp)) { throw "Missing 'host' in $ConfigPath." }
 $user = if ($cfg.user) { [string]$cfg.user } else { "root" }
 $keyPath = [Environment]::ExpandEnvironmentVariables([string]$cfg.key_path)
-$remotePort = if ($cfg.remote_port) { [int]$cfg.remote_port } else { 8890 }
-$localPort = if ($cfg.local_port) { [int]$cfg.local_port } else { 8890 }
-$sshReversePort = if ($cfg.PSObject.Properties['ssh_reverse_port'] -and [int]$cfg.ssh_reverse_port -gt 0) { [int]$cfg.ssh_reverse_port } else { 0 }
-$sshLocalPort = if ($cfg.PSObject.Properties['ssh_local_port'] -and [int]$cfg.ssh_local_port -gt 0) { [int]$cfg.ssh_local_port } else { 2222 }
+$remotePort = if ($null -ne $cfg.remote_port) { [int]$cfg.remote_port } else { 8890 }
+$localPort = if ($null -ne $cfg.local_port) { [int]$cfg.local_port } else { 8890 }
+if ($remotePort -lt 1 -or $remotePort -gt 65535 -or $localPort -lt 1 -or $localPort -gt 65535) {
+    throw "Invalid remote_port ($remotePort) or local_port ($localPort); expected 1..65535."
+}
+$sshReversePort = if ($cfg.PSObject.Properties['ssh_reverse_port'] -and $null -ne $cfg.ssh_reverse_port) { [int]$cfg.ssh_reverse_port } else { 0 }
+$sshLocalPort = if ($cfg.PSObject.Properties['ssh_local_port'] -and $null -ne $cfg.ssh_local_port) { [int]$cfg.ssh_local_port } else { 2222 }
+if ($sshReversePort -lt 0 -or $sshReversePort -gt 65535) {
+    throw "Invalid ssh_reverse_port ($sshReversePort); expected 0 (disabled) or 1..65535."
+}
+if ($sshReversePort -gt 0) {
+    if ($sshLocalPort -lt 1 -or $sshLocalPort -gt 65535) {
+        throw "Invalid ssh_local_port ($sshLocalPort); expected 1..65535."
+    }
+    if ($sshReversePort -eq $remotePort) {
+        throw "ssh_reverse_port ($sshReversePort) cannot equal remote_port ($remotePort)."
+    }
+}
 $ssh = "C:\Program Files\OpenSSH\ssh.exe"
 if (-not (Test-Path -LiteralPath $ssh)) { $ssh = (Get-Command ssh -ErrorAction Stop).Source }
 if (-not (Test-Path -LiteralPath $keyPath)) { throw "SSH key not found: $keyPath" }

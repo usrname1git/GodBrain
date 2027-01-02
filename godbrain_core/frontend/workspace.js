@@ -736,7 +736,11 @@ $('add-note').addEventListener('click', () => {
   $('note-heading').textContent = state.shelf === 'personal' ? 'Add a personal working note' : 'Add a working note';
   $('note-title').value = ''; $('note-text').value = ''; $('note-error').textContent = '';
   if ($('note-thread')) $('note-thread').value = state.project !== 'all' ? state.project : 'workspace';
-  if ($('note-speaker')) $('note-speaker').value = localStorage.getItem('godbrain_workspace_speaker') || '';
+  if ($('note-speaker')) {
+    let savedSpeaker = '';
+    try { savedSpeaker = localStorage.getItem('godbrain_workspace_speaker') || ''; } catch {}
+    $('note-speaker').value = savedSpeaker;
+  }
   $('note-dialog').showModal();
 });
 $('note-cancel').addEventListener('click', () => $('note-dialog').close());

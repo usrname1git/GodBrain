@@ -236,6 +236,10 @@ function Import-GodBrainSharedHandoff {
     if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
         throw "Handoff file not found: $sourcePath"
     }
+    $fileLen = ([IO.FileInfo]::new($sourcePath)).Length
+    if ($fileLen -eq 0 -or $fileLen -gt 65536) {
+        throw "Shared handoff file exceeds the 64 KiB import bound ($fileLen bytes)."
+    }
     $bytes = [IO.File]::ReadAllBytes($sourcePath)
     if ($bytes.Length -eq 0 -or $bytes.Length -gt 65536) {
         throw "Shared handoff file exceeds the 64 KiB import bound ($($bytes.Length) bytes)."
@@ -243,12 +247,14 @@ function Import-GodBrainSharedHandoff {
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $fileSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
     try {
-        $handoff = ($utf8.GetString($bytes) | ConvertFrom-Json -ErrorAction Stop)
+        $handoff = ConvertFrom-Json -InputObject $utf8.GetString($bytes) -NoEnumerate -ErrorAction Stop
     } catch {
         throw "Shared handoff file is not valid UTF-8 JSON: $($_.Exception.Message)"
     }
-    if ($handoff.schema_version -cne "shared-handoff-v1" -or
+    if ($handoff -isnot [pscustomobject] -or
+        $handoff.schema_version -cne "shared-handoff-v1" -or
         $handoff.trust -cne "untrusted_reference" -or
+        $handoff.promoted -isnot [bool] -or
         $handoff.promoted -ne $false) {
         throw "Unsupported or untrusted-invariant-violating shared handoff envelope."
     }
@@ -265,7 +271,8 @@ function Import-GodBrainSharedHandoff {
     $fileTag = "handoff-import:" + [IO.Path]::GetFileName($sourcePath)
     $importedIds = [System.Collections.Generic.List[string]]::new()
     foreach ($entry in $handoff.research) {
-        if ($entry.trust -cne "untrusted" -or
+        if ($entry -isnot [pscustomobject] -or
+            $entry.trust -cne "untrusted" -or
             $entry.title -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.title) -or
             $entry.text -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.text)) {
             throw "Invalid research entry inside shared handoff (requires untrusted trust, title, and text)."
@@ -275,7 +282,8 @@ function Import-GodBrainSharedHandoff {
         if ($titleBytes -gt 512 -or $textBytes -gt 32768) {
             throw "Research entry exceeds working-shelf byte limits (title=$titleBytes, text=$textBytes)."
         }
-        if ($entry.source_hash -and ($entry.source_hash -isnot [string] -or $entry.source_hash -cnotmatch '^[a-f0-9]{64}$')) {
+        $hasSourceHash = $entry.PSObject.Properties.Match('source_hash').Count -gt 0 -and $null -ne $entry.source_hash
+        if ($hasSourceHash -and ($entry.source_hash -isnot [string] -or $entry.source_hash -cnotmatch '^[a-f0-9]{64}$')) {
             throw "Research entry carries an invalid source_hash."
         }
         $sources = [System.Collections.Generic.List[string]]::new()
@@ -313,8 +321,15 @@ function Import-GodBrainSharedHandoff {
             Get-GodBrainResolvedSpeaker -Speaker "" -Fallback "imported"
         }
 
-        $keyMaterial = "$Scope|$targetThread|$($entry.id)|$($entry.source_hash)|$($entry.title)|$($entry.text)"
-        $reqHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($keyMaterial))).ToLowerInvariant()
+        $keyPayload = [ordered]@{
+            scope     = $Scope
+            thread_id = $targetThread
+            speaker   = $targetSpeaker
+            title     = $entry.title
+            text      = $entry.text
+            sources   = @($sources)
+        } | ConvertTo-Json -Depth 6 -Compress
+        $reqHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($keyPayload))).ToLowerInvariant()
         $requestId = "import-" + $reqHash.Substring(0, 32)
 
         $receipt = Save-GodBrainResearchHandoff `
@@ -325,6 +340,9 @@ function Import-GodBrainSharedHandoff {
             -Sources @($sources) `
             -RequestId $requestId `
             -Speaker $targetSpeaker
+        if ($hasSourceHash -and $receipt.record.source_hash -cne $entry.source_hash) {
+            throw "Imported research entry source_hash mismatch (expected '$($entry.source_hash)', computed '$($receipt.record.source_hash)')."
+        }
         $importedIds.Add([string]$receipt.record._id)
     }
 
