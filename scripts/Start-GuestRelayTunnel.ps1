@@ -69,6 +69,8 @@ $user = if ($cfg.user) { [string]$cfg.user } else { "root" }
 $keyPath = [Environment]::ExpandEnvironmentVariables([string]$cfg.key_path)
 $remotePort = if ($cfg.remote_port) { [int]$cfg.remote_port } else { 8890 }
 $localPort = if ($cfg.local_port) { [int]$cfg.local_port } else { 8890 }
+$sshReversePort = if ($cfg.PSObject.Properties['ssh_reverse_port'] -and [int]$cfg.ssh_reverse_port -gt 0) { [int]$cfg.ssh_reverse_port } else { 0 }
+$sshLocalPort = if ($cfg.PSObject.Properties['ssh_local_port'] -and [int]$cfg.ssh_local_port -gt 0) { [int]$cfg.ssh_local_port } else { 2222 }
 $ssh = "C:\Program Files\OpenSSH\ssh.exe"
 if (-not (Test-Path -LiteralPath $ssh)) { $ssh = (Get-Command ssh -ErrorAction Stop).Source }
 if (-not (Test-Path -LiteralPath $keyPath)) { throw "SSH key not found: $keyPath" }
@@ -82,11 +84,17 @@ if ($Background) {
 }
 
 Set-Content -LiteralPath $pidFile -Value "$PID" -Encoding ASCII
-$forward = "127.0.0.1:${remotePort}:127.0.0.1:${localPort}"
+$forwardArgs = @("-R", "127.0.0.1:${remotePort}:127.0.0.1:${localPort}")
+$forwardLabel = "127.0.0.1:${remotePort}:127.0.0.1:${localPort}"
+if ($sshReversePort -gt 0) {
+    $sshForward = "127.0.0.1:${sshReversePort}:127.0.0.1:${sshLocalPort}"
+    $forwardArgs += @("-R", $sshForward)
+    $forwardLabel += ", $sshForward"
+}
 try {
     while ($true) {
         $ts = (Get-Date).ToString("s")
-        Add-Content -LiteralPath $logFile -Value "[$ts] connecting $user@$hostIp ($forward)"
+        Add-Content -LiteralPath $logFile -Value "[$ts] connecting $user@$hostIp ($forwardLabel)"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
@@ -96,7 +104,7 @@ try {
                 -o ServerAliveInterval=15 `
                 -o ServerAliveCountMax=3 `
                 -o ExitOnForwardFailure=yes `
-                -R $forward `
+                @forwardArgs `
                 -- "$user@$hostIp" 2>> $logFile
             $exitCode = $LASTEXITCODE
         } finally {
