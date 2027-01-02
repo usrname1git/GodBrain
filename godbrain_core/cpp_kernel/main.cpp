@@ -5484,7 +5484,8 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         for (const auto& field : payload.items()) {
             if (field.key() != "message" && field.key() != "system_prompt" &&
                 field.key() != "scope" && field.key() != "thread_id" &&
-                field.key() != "allow_exec" && field.key() != "force_gpu") {
+                field.key() != "allow_exec" && field.key() != "force_gpu" &&
+                field.key() != "speaker") {
                 throw std::invalid_argument("unsupported aai field: " + field.key());
             }
         }
@@ -5494,17 +5495,25 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         if (payload.contains("force_gpu") && !payload["force_gpu"].is_boolean()) {
             throw std::invalid_argument("force_gpu must be a boolean");
         }
+        if (payload.contains("speaker") && !payload["speaker"].is_string()) {
+            throw std::invalid_argument("speaker must be a string");
+        }
         const auto message = payload.at("message").get<std::string>();
         const auto scope = payload.value("scope", "technical");
         const auto thread = payload.value("thread_id", "powershell");
         const auto system = payload.value("system_prompt", "");
+        const auto speaker = payload.contains("speaker")
+                                 ? trim_copy(payload.at("speaker").get<std::string>())
+                                 : std::string("operator-and-assistant");
         std::string sanitized;
         if (trim_copy(message).empty() || message.size() > 12000 || system.size() > 4096 ||
+            speaker.empty() || speaker.size() > 128 ||
             !godbrain_rag::sanitize_value(message, sanitized) ||
             !godbrain_rag::sanitize_value(system, sanitized) ||
+            !godbrain_rag::sanitize_value(speaker, sanitized) ||
             (scope != "technical" && scope != "personal") ||
             thread.size() > 128 || !godbrain_shared::identity(thread, true)) {
-            throw std::invalid_argument("invalid aai message, response preference, scope or thread");
+            throw std::invalid_argument("invalid aai message, response preference, speaker, scope or thread");
         }
     } catch (const std::exception& failure) {
         res.status = 400;
@@ -5637,9 +5646,12 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
             }
         }
         const std::string text = "Operator:\n" + message + "\n\nAssistant:\n" + answer;
+        const std::string speaker = payload.contains("speaker")
+                                        ? trim_copy(payload.at("speaker").get<std::string>())
+                                        : std::string("operator-and-assistant");
         const auto saved = memory::working_shelf({
             {"action", "post"}, {"shelf", "discussion"}, {"scope", scope.memory_scope},
-            {"thread_id", scope.memory_thread}, {"speaker", "operator-and-assistant"}, {"text", text}});
+            {"thread_id", scope.memory_thread}, {"speaker", speaker}, {"text", text}});
         if (saved.at("trust") != "untrusted" || saved.at("promoted") != false ||
             saved.at("record").at("text") != text) {
             throw std::runtime_error("generated answer was not confirmed saved to Discussion");

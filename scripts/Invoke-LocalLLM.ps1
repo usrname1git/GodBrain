@@ -10,6 +10,7 @@ param(
     [switch]$Ansi,
     [switch]$Stats,
     [string]$Steer,
+    [string]$Speaker = "",
     [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "desk"
 )
 
@@ -110,6 +111,14 @@ if (-not $NoSharedMemory -and $Prompt -notmatch '^\s*(?i)no tools\b') {
     $requestBody = @{
         message = $Prompt; system_prompt = $SystemPrompt; scope = $Scope; thread_id = $ThreadId
     }
+    $resolvedSpeaker = if (-not [string]::IsNullOrWhiteSpace($Speaker)) {
+        $Speaker.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:GODBRAIN_SPEAKER)) {
+        $env:GODBRAIN_SPEAKER.Trim()
+    } else {
+        ""
+    }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedSpeaker)) { $requestBody.speaker = $resolvedSpeaker }
     if ($AllowExec) { $requestBody.allow_exec = $true }
     if ($Gpu) { $requestBody.force_gpu = $true }
     $request = @{
