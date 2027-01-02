@@ -398,45 +398,46 @@ dialog input { width: 100%; background: #112028; color: #dde6df; border: 1px sol
   .assistant-panel { right: 20px; }
 }
 @media (max-width: 600px) {
-  .app { padding: 20px 16px 0; }
-  .brand { font-size: 23px; }
-  .brand svg { width: 35px; height: 35px; }
-  .brand small { font-size: 8px; }
-  .connection-badge { font-size: 8px; letter-spacing: .8px; max-width: 130px; }
-  .connection-badge span { font-size: 9px; }
-  .masthead { gap: 19px 8px; }
+  .app { padding: 18px 14px 0; }
+  .brand { font-size: 22px; }
+  .brand svg { width: 34px; height: 34px; }
+  .brand small { font-size: 10px; }
+  .connection-badge { font-size: 10px; letter-spacing: .6px; max-width: 165px; }
+  .connection-badge span { font-size: 11px; }
+  .masthead { gap: 16px 8px; }
   .search-bar { gap: 7px; padding-left: 11px; }
-  .search-bar input { font-size: 12px; }
-  .search-bar button { font-size: 10px; padding: 10px 9px; }
+  .search-bar input { font-size: 16px; }
+  .search-bar button { font-size: 12px; padding: 10px 11px; }
   kbd { display: none; }
-  .shelf-rail { gap: 7px 6px; padding: 18px 0 23px; }
-  .shelf-button { font-size: 10px; padding: 9px 11px; gap: 6px; }
-  .shelf-count { font-size: 9px; }
-  .workspace-heading { align-items: flex-start; flex-wrap: wrap; gap: 15px; }
-  .subtitle { font-size: 12px; }
-  .eyebrow { font-size: 8px; letter-spacing: 1.4px; }
-  .view-switch button { font-size: 11px; padding: 7px 13px; }
-  .explorer-toolbar { padding: 14px; gap: 6px; }
-  .explorer-options { gap: 5px; }
-  #result-count { font-size: 10px; }
-  .status-filter { font-size: 10px; gap: 5px; }
-  select { font-size: 10px; padding: 5px; max-width: 134px; }
-  .map-region { min-height: 520px; }
-  .list-region { min-height: 360px; padding: 9px; }
-  .record-row { padding: 14px; gap: 7px; }
-  .record-row strong { font-size: 13px; }
-  .record-row small { font-size: 10px; }
-  .record-row .badge { font-size: 8px; }
-  .map-legend { left: 14px; gap: 12px; font-size: 8px; }
-  .explorer-footnote { padding: 12px 14px; font-size: 9px; }
-  .reader { padding: 20px; }
-  .empty-state { min-height: 360px; padding: 60px 20px; }
-  .status-strip { padding: 18px 0 23px; gap: 12px; font-size: 10px; }
-  .footer-actions { width: 100%; justify-content: space-between; gap: 4px; }
-  .footer-actions button, .footer-actions a { font-size: 10px; padding: 7px 6px; }
+  .shelf-rail { gap: 8px 6px; padding: 16px 0 20px; }
+  .shelf-button { font-size: 12px; padding: 10px 12px; gap: 6px; }
+  .shelf-count { font-size: 11px; }
+  .workspace-heading { align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+  .subtitle { font-size: 13px; }
+  .eyebrow { font-size: 10px; letter-spacing: 1.2px; }
+  .view-switch button { font-size: 12px; padding: 8px 14px; }
+  .explorer-toolbar { padding: 14px; gap: 8px; flex-wrap: wrap; }
+  .explorer-options { gap: 8px; flex-wrap: wrap; width: 100%; }
+  #result-count { font-size: 12px; }
+  .status-filter { font-size: 12px; gap: 6px; }
+  select { font-size: 12px; padding: 6px 8px; max-width: 160px; }
+  .map-region { min-height: 460px; }
+  .list-region { min-height: 360px; padding: 10px; }
+  .record-row { padding: 15px 14px; gap: 8px; }
+  .record-row strong { font-size: 15px; }
+  .record-row small { font-size: 12px; line-height: 1.5; }
+  .record-row .badge { font-size: 11px; }
+  .map-legend { left: 14px; gap: 12px; font-size: 10px; }
+  .explorer-footnote { padding: 12px 14px; font-size: 11px; }
+  .reader { padding: 18px 16px; }
+  .record-body { font-size: 14px; line-height: 1.65; }
+  .empty-state { min-height: 320px; padding: 48px 18px; }
+  .status-strip { padding: 16px 0 22px; gap: 12px; font-size: 12px; }
+  .footer-actions { width: 100%; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .footer-actions button, .footer-actions a { font-size: 11px; padding: 8px 8px; }
   .assistant-toggle span { margin-left: 7px; }
-  .assistant-panel { right: 16px; bottom: 18px; max-height: calc(100dvh - 36px); }
+  .assistant-panel { right: 14px; bottom: 16px; max-height: calc(100dvh - 32px); }
   .assistant-messages { max-height: 210px; min-height: 100px; }
-  dialog { padding: 21px; }
+  dialog { padding: 20px; }
 }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }

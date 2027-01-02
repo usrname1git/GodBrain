@@ -48,7 +48,7 @@ function Invoke-RestMethod {
                 title = $payload.title; scope = $payload.scope; sources = @($payload.sources)
                 schema_version = "working-shelf-v1"; trust = "untrusted"; source_hash = ("b" * 64)
                 shelf = $payload.shelf; thread_id = $payload.thread_id; request_id = $payload.request_id
-                host_id = "private-fixture-host" }
+                speaker = $payload.speaker; host_id = "private-fixture-host" }
             $script:shelfRecords += $row
             $reply = $row.Clone()
             if ($script:badResearchReceipt) { $reply.text = "Not the requested handoff." }
@@ -248,7 +248,28 @@ try {
     $env:GODBRAIN_API_TOKEN = $null; $script:calls = @()
     Assert-Fails { Export-GodBrainSharedHandoff -Query "fixture" -Path $invalidPath } "*requires GODBRAIN_API_TOKEN*"
     Assert ($script:calls.Count -eq 0 -and -not (Test-Path -LiteralPath $invalidPath)) "Unauthorized export wrote data or made a request."
-    Write-Host "PASS: Shared-memory clients (authorization, modes, scopes, threads, research handoffs, bounded exports, UTF-8)"
+
+    # Speaker attribution & Export -> Import handoff roundtrip (untrusted, idempotent, scope-isolated)
+    $env:GODBRAIN_API_TOKEN = "fixture-token"
+    $script:calls = @(); $script:shelfRecords = @()
+    [void](. $client "Attributed question" -ThreadId "ondalo" -Speaker "Micha / Claude")
+    Assert ($script:calls[0].payload.speaker -ceq "Micha / Claude" -and $script:calls[0].payload.thread_id -ceq "ondalo") "aai did not forward explicit -Speaker and -ThreadId."
+    $script:calls = @()
+    $attributed = Save-GodBrainResearchHandoff -Title "Ondalo architecture note" -Text "Verified draft findings." `
+        -ThreadId "ondalo" -Speaker "Micha / Claude" -Sources @("ondalo-spec.md") -RequestId "ondalo-req-1"
+    Assert ($attributed.record.speaker -ceq "Micha / Claude") "Research handoff lost speaker attribution."
+    $roundtripPath = Join-Path $testFolder "ondalo-handoff.json"
+    $exp2 = Export-GodBrainSharedHandoff -Query "Ondalo" -Path $roundtripPath -ThreadId "ondalo"
+    $exp2Obj = Get-Content -LiteralPath $roundtripPath -Raw | ConvertFrom-Json
+    Assert ($exp2Obj.research[0].speaker -ceq "Micha / Claude" -and $exp2Obj.research[0].thread_id -ceq "ondalo") "Export did not preserve speaker and thread_id."
+    $script:calls = @()
+    $imp1 = Import-GodBrainSharedHandoff -Path $roundtripPath
+    $imp2 = Import-GodBrainSharedHandoff -Path $roundtripPath
+    Assert ($imp1.state -ceq "imported" -and $imp1.trust -ceq "untrusted" -and $imp1.promoted -eq $false -and $imp1.imported_count -eq 1) "Import receipt failed untrusted invariants."
+    Assert ($script:calls[0].payload.speaker -ceq "Micha / Claude" -and $script:calls[0].payload.thread_id -ceq "ondalo") "Import did not preserve exported speaker/thread."
+    Assert ($script:calls[0].payload.request_id -ceq $script:calls[1].payload.request_id) "Repeat import did not use deterministic idempotent request_id."
+    Assert-Fails { Import-GodBrainSharedHandoff -Path $personal.path -Scope technical } "*Cross-scope import refused*"
+    Write-Host "PASS: Shared-memory clients (authorization, modes, scopes, threads, speaker attribution, research handoffs, export/import roundtrip, UTF-8)"
 } finally {
     $env:GODBRAIN_API_TOKEN = $previous
     foreach ($file in [IO.Directory]::GetFiles($testFolder)) { [IO.File]::Delete($file) }

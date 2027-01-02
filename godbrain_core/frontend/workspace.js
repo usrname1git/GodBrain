@@ -12,7 +12,7 @@ const shelves = [
 const $ = id => document.getElementById(id);
 const utf8 = new TextEncoder();
 const state = {
-  shelf: 'sre', records: [], graph: [], links: [], selected: null, query: '', filter: 'all',
+  shelf: 'sre', records: [], graph: [], links: [], selected: null, query: '', filter: 'all', project: 'all',
   view: matchMedia('(max-width: 760px)').matches ? 'list' : 'map', tab: 'record',
   loading: false, error: '', notice: '', scale: 1, x: 0, y: 0, mapHeight: 720, page: 0,
 };
@@ -72,12 +72,18 @@ async function api(path, options = {}) {
 }
 function currentShelf() { return shelves.find(shelf => shelf.id === state.shelf); }
 function selectedRecord() { return state.records.find(record => record.id === state.selected); }
+function recordProjectKey(record) {
+  if (record.kind === 'working') return (record.threadId || '').trim();
+  if (record.kind === 'canonical') return (record.sector || '').trim();
+  return '';
+}
 function visibleRecords() {
   const query = state.query.trim().toLowerCase();
   return state.records.filter(record =>
     (state.filter === 'all' || state.filter === 'verified' && record.status === 'verified' && !record.readError ||
       state.filter === 'review' && record.status === 'candidate') &&
-    (!query || [record.title, record.summary, record.type].join(' ').toLowerCase().includes(query)));
+    (state.project === 'all' || recordProjectKey(record) === state.project) &&
+    (!query || [record.title, record.summary, record.type, record.speaker || '', recordProjectKey(record)].join(' ').toLowerCase().includes(query)));
 }
 function statusLabel(record) {
   if (record.readError) return 'Unread / status not confirmed';
@@ -112,6 +118,8 @@ function workingRecords(data, scope) {
     const evaluation = /^model[- ]evaluation\b/i.test(title);
     return {id: row._id, title, type: evaluation ? 'Model evaluation' : 'Working record', summary: row.text.slice(0, 170),
       status: 'candidate', kind: 'working', scope, evaluation, content: row.text, sources: row.sources,
+      speaker: typeof row.speaker === 'string' ? row.speaker.trim() : '',
+      threadId: typeof row.thread_id === 'string' ? row.thread_id.trim() : '',
       created: row.created_at || row.at || '', sourceHash: row.source_hash};
   });
 }
@@ -134,10 +142,12 @@ async function switchShelf(id) {
   state.shelf = id;
   state.query = '';
   state.filter = 'all';
+  state.project = 'all';
   state.page = 0;
   state.tab = 'record';
   $('search').value = '';
   $('status-filter').value = state.filter;
+  if ($('project-filter')) $('project-filter').value = 'all';
   await loadShelf();
 }
 async function loadShelf(serverQuery = '') {
@@ -250,7 +260,25 @@ function render() {
   renderExplorer();
   renderReader();
 }
+function syncProjectFilter() {
+  const wrap = $('project-filter-wrap');
+  const select = $('project-filter');
+  if (!wrap || !select) return;
+  const projects = [...new Set(state.records.map(recordProjectKey).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  if (state.project !== 'all' && !projects.includes(state.project)) state.project = 'all';
+  wrap.hidden = projects.length === 0;
+  const opts = [element('option', '', 'All projects')];
+  opts[0].value = 'all';
+  for (const proj of projects) {
+    const opt = element('option', '', proj);
+    opt.value = proj;
+    opts.push(opt);
+  }
+  select.replaceChildren(...opts);
+  select.value = state.project;
+}
 function renderExplorer() {
+  syncProjectFilter();
   const visible = visibleRecords();
   if (!visible.some(record => record.id === state.selected)) state.selected = visible[0]?.id || null;
   state.page = Math.min(state.page, Math.max(0, Math.ceil(visible.length / 8) - 1));
@@ -364,10 +392,17 @@ function renderReader() {
   const badges = element('div', 'record-badges');
   badges.append(element('span', `badge ${record.readError ? 'stale' : record.status}`, statusLabel(record)));
   if (record.kind === 'working') badges.append(element('span', 'badge', record.scope === 'personal' ? 'Personal / isolated' : 'Not SRE RAG'));
+  const groupKey = recordProjectKey(record);
+  if (groupKey) badges.append(element('span', 'badge', `Project: ${groupKey}`));
+  if (record.speaker) badges.append(element('span', 'badge', `By: ${record.speaker}`));
   $('record-heading').append(element('p', 'record-type', record.type), element('h2', '', record.title), badges);
   if (state.tab === 'record') {
     section(record.readError ? 'Read failed / content withheld' : 'Content', record.readError || (record.content === null ? 'Reading the current canonical document...' : record.content));
-    $('record-content').append(element('p', 'record-id', `ID: ${record.id}${record.stableId ? `\nStable ID: ${record.stableId}` : ''}`));
+    const metaLines = [`ID: ${record.id}`];
+    if (record.stableId) metaLines.push(`Stable ID: ${record.stableId}`);
+    if (groupKey) metaLines.push(`Project / Thread: ${groupKey}`);
+    if (record.speaker) metaLines.push(`Speaker: ${record.speaker}`);
+    $('record-content').append(element('p', 'record-id', metaLines.join('\n')));
   } else if (state.tab === 'evidence') {
     section('Trust and provenance', record.kind === 'canonical' ? 'Status is read from the canonical service. This adapter does not expose a full raw-source export; no missing source hash is invented.' : 'Working shelf records remain untrusted. Their declared references are not verification verdicts.');
     if (record.sourceHash) section('Immutable working-source hash', record.sourceHash);
@@ -517,7 +552,11 @@ async function storeWorking(payload) {
   assert(utf8.encode(payload.text).length <= 32768 && utf8.encode(payload.title).length <= 512, 'Note exceeds the working-shelf byte limit; no write sent.');
   const signature = JSON.stringify(payload);
   if (!pendingPost || pendingPost.signature !== signature) pendingPost = {signature, id: crypto.randomUUID()};
-  const request = {...payload, action: 'post', request_id: pendingPost.id, thread_id: 'workspace', speaker: 'operator'};
+  const threadId = (payload.thread_id || 'workspace').trim();
+  const speaker = (payload.speaker || 'operator').trim();
+  assert(/^[A-Za-z0-9._:-]{1,128}$/.test(threadId), 'Project / thread must use 1..128 letters, digits, or . _ : - characters.');
+  assert(speaker.length > 0 && utf8.encode(speaker).length <= 128, 'Author / speaker must be 1..128 UTF-8 bytes.');
+  const request = {...payload, action: 'post', request_id: pendingPost.id, thread_id: threadId, speaker};
   const receipt = await api('/api/shelf', {auth: true, body: request});
   assert(receipt.schema_version === 'working-shelf-v1' && receipt.status === 'stored' &&
     receipt.trust === 'untrusted' && receipt.promoted === false && receipt.record?.text === payload.text &&
@@ -644,7 +683,10 @@ $('search-form').addEventListener('submit', async event => {
 $('ask-search').addEventListener('click', () => { openAssistant(); $('assistant-input').value = $('search').value; $('assistant-input').focus(); });
 $('refresh-shelf').addEventListener('click', () => loadShelf());
 $('status-filter').addEventListener('change', event => { state.filter = event.target.value; state.page = 0; renderExplorer(); renderReader(); fitMap(); if (selectedRecord()?.content === null) selectRecord(state.selected); });
-$('clear-search').addEventListener('click', () => { state.query = ''; state.filter = 'all'; $('search').value = ''; $('status-filter').value = 'all'; render(); fitMap(); if (selectedRecord()?.content === null) selectRecord(state.selected); });
+if ($('project-filter')) {
+  $('project-filter').addEventListener('change', event => { state.project = event.target.value; state.page = 0; renderExplorer(); renderReader(); fitMap(); if (selectedRecord()?.content === null) selectRecord(state.selected); });
+}
+$('clear-search').addEventListener('click', () => { state.query = ''; state.filter = 'all'; state.project = 'all'; $('search').value = ''; $('status-filter').value = 'all'; if ($('project-filter')) $('project-filter').value = 'all'; render(); fitMap(); if (selectedRecord()?.content === null) selectRecord(state.selected); });
 for (const view of ['map', 'list']) $(view + '-view').addEventListener('click', () => { state.view = view; renderExplorer(); fitMap(); });
 for (const tab of ['record', 'evidence', 'history']) $('tab-' + tab).addEventListener('click', () => { state.tab = tab; renderReader(); });
 const tabs = [...document.querySelectorAll('.reader-tabs [role="tab"]')];
@@ -693,6 +735,12 @@ $('add-note').addEventListener('click', () => {
   try { requireToken(); } catch (error) { notify(error.message); return; }
   $('note-heading').textContent = state.shelf === 'personal' ? 'Add a personal working note' : 'Add a working note';
   $('note-title').value = ''; $('note-text').value = ''; $('note-error').textContent = '';
+  if ($('note-thread')) $('note-thread').value = state.project !== 'all' ? state.project : 'workspace';
+  if ($('note-speaker')) {
+    let savedSpeaker = '';
+    try { savedSpeaker = localStorage.getItem('godbrain_workspace_speaker') || ''; } catch {}
+    $('note-speaker').value = savedSpeaker;
+  }
   $('note-dialog').showModal();
 });
 $('note-cancel').addEventListener('click', () => $('note-dialog').close());
@@ -700,8 +748,12 @@ $('note-form').addEventListener('submit', async event => {
   event.preventDefault();
   $('note-save').disabled = true;
   try {
+    const threadVal = $('note-thread') ? $('note-thread').value.trim() : '';
+    const speakerVal = $('note-speaker') ? $('note-speaker').value.trim() : '';
+    if (speakerVal) { try { localStorage.setItem('godbrain_workspace_speaker', speakerVal); } catch {} }
     await storeWorking({shelf: state.shelf === 'discussion' ? 'discussion' : 'research', scope: state.shelf === 'personal' ? 'personal' : 'technical',
-      title: $('note-title').value.trim(), text: $('note-text').value.trim(), sources: []});
+      title: $('note-title').value.trim(), text: $('note-text').value.trim(),
+      thread_id: threadVal || 'workspace', speaker: speakerVal || 'operator', sources: []});
     $('note-dialog').close(); notify('Working note stored and read back. Not promoted to RAG.'); await loadShelf();
   } catch (error) { $('note-error').textContent = error.message; }
   finally { $('note-save').disabled = false; }

@@ -338,5 +338,52 @@ test('Workspace real-contract UI, trust boundaries and responsive interactions',
         assert.deepEqual(data.cspViolations, []);
       } finally { await page.close(); }
     });
+    await t.test('Project filter, speaker attribution in reader/note modal, and mobile readability work cleanly', async () => {
+      const {page, data} = await setup(browser, {auth: true, viewport: {width: 390, height: 844}});
+      try {
+        data.rows.push(
+          {_id: stable(150), schema_version: 'working-shelf-v1', scope: 'technical', shelf: 'research', trust: 'untrusted',
+            title: 'Ondalo note', text: 'Ondalo project detail.', sources: [], request_id: 'ondalo-1',
+            source_hash: stable(1150), created_at: '2026-01-01T00:00:00Z', thread_id: 'ondalo', speaker: 'Micha / Claude'},
+          {_id: stable(151), schema_version: 'working-shelf-v1', scope: 'technical', shelf: 'research', trust: 'untrusted',
+            title: 'BIOS 1801 note', text: 'BIOS memory timing detail.', sources: [], request_id: 'bios-1',
+            source_hash: stable(1151), created_at: '2026-01-01T00:00:00Z', thread_id: 'bios-sre', speaker: 'Joel / Neon'},
+        );
+        // Mobile viewport defaults to List view with legible font sizes and no horizontal overflow
+        assert.equal(await page.locator('#list-view').getAttribute('aria-pressed'), 'true');
+        const mobileMetrics = await page.evaluate(() => ({
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          searchFont: parseFloat(getComputedStyle(document.getElementById('search')).fontSize),
+          rowTitleFont: parseFloat(getComputedStyle(document.querySelector('.record-row strong')).fontSize),
+        }));
+        assert.equal(mobileMetrics.overflow, false, 'Mobile viewport should not overflow horizontally');
+        assert.ok(mobileMetrics.searchFont >= 16, `Expected mobile search font >= 16px, got ${mobileMetrics.searchFont}`);
+        assert.ok(mobileMetrics.rowTitleFont >= 14, `Expected mobile title font >= 14px, got ${mobileMetrics.rowTitleFont}`);
+
+        // Switch to Research shelf: Project filter isolates ondalo from bios-sre & shows speaker badge
+        await page.locator('#shelves button', {hasText: 'Research'}).click();
+        await waitShelf(page, 'Research');
+        assert.equal(await page.locator('#project-filter-wrap').isVisible(), true);
+        await page.locator('#project-filter').selectOption('ondalo');
+        assert.equal(await page.locator('.record-row').count(), 1);
+        assert.match(await page.locator('.record-row').first().textContent(), /Ondalo note/);
+        assert.match(await page.locator('#record-heading').textContent(), /Project: ondalo/);
+        assert.match(await page.locator('#record-heading').textContent(), /By: Micha \/ Claude/);
+
+        // Add Note dialog forwards custom project thread_id and speaker
+        await page.locator('#add-note').click();
+        assert.equal(await page.locator('#note-thread').inputValue(), 'ondalo');
+        await page.locator('#note-title').fill('Second Ondalo note');
+        await page.locator('#note-speaker').fill('Micha / Claude');
+        await page.locator('#note-text').fill('Attributed project note.');
+        await page.locator('#note-save').click();
+        await page.waitForFunction(() => !document.getElementById('note-dialog').open);
+        const posts = data.requests.filter(r => r.pathname === '/api/shelf' && r.body?.action === 'post');
+        assert.equal(posts.at(-1).body.thread_id, 'ondalo');
+        assert.equal(posts.at(-1).body.speaker, 'Micha / Claude');
+        assert.deepEqual(data.errors, []);
+        assert.deepEqual(data.cspViolations, []);
+      } finally { await page.close(); }
+    });
   } finally { await browser.close(); }
 });

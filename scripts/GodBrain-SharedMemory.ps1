@@ -63,6 +63,28 @@ function Get-GodBrainWorkingExcerpt([string]$Text, [int]$MaximumBytes) {
         "`n[excerpt truncated; complete_utf8_bytes=$($bytes.Length); complete_sha256=$hash]"
 }
 
+function Get-GodBrainResolvedSpeaker {
+    param(
+        [string]$Speaker,
+        [Parameter(Mandatory = $true)][string]$Fallback
+    )
+    $candidate = if (-not [string]::IsNullOrWhiteSpace($Speaker)) {
+        $Speaker.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:GODBRAIN_SPEAKER)) {
+        $env:GODBRAIN_SPEAKER.Trim()
+    } else {
+        $Fallback
+    }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        throw "Speaker must be a non-empty string."
+    }
+    $byteCount = [Text.Encoding]::UTF8.GetByteCount($candidate)
+    if ($byteCount -gt 128) {
+        throw "Speaker exceeds the 128-byte UTF-8 limit ($byteCount bytes)."
+    }
+    return $candidate
+}
+
 function Save-GodBrainWorkingTurn {
     param(
         [string]$Prompt,
@@ -70,18 +92,21 @@ function Save-GodBrainWorkingTurn {
         [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "desk",
         [ValidateSet("technical", "personal")][string]$Scope = "technical",
         [string[]]$Sources = @(),
-        [string]$RequestId = ([guid]::NewGuid().ToString("N"))
+        [string]$RequestId = ([guid]::NewGuid().ToString("N")),
+        [string]$Speaker = ""
     )
+    $resolvedSpeaker = Get-GodBrainResolvedSpeaker -Speaker $Speaker -Fallback "operator-and-assistant"
     $text = "Operator:`n" + (Get-GodBrainWorkingExcerpt $Prompt 12000) +
         "`n`nAssistant:`n" + (Get-GodBrainWorkingExcerpt $Response 16000)
     $receipt = Invoke-GodBrainMemoryRequest -Route shelf -Payload @{
         action = "post"; shelf = "discussion"; scope = $Scope; thread_id = $ThreadId
-        request_id = $RequestId; speaker = "operator-and-assistant"; text = $text; sources = @($Sources)
+        request_id = $RequestId; speaker = $resolvedSpeaker; text = $text; sources = @($Sources)
     }
     if ($receipt.schema_version -cne "working-shelf-v1" -or $receipt.trust -cne "untrusted" -or
         $receipt.promoted -ne $false -or $receipt.shelf -cne "discussion" -or
         $receipt.record.text -cne $text -or $receipt.record.thread_id -cne $ThreadId -or
         $receipt.record.request_id -cne $RequestId -or $receipt.record.scope -cne $Scope -or
+        ($receipt.record.speaker -and $receipt.record.speaker -cne $resolvedSpeaker) -or
         [string]::IsNullOrWhiteSpace($receipt.record._id)) {
         throw "Kernel did not confirm the requested discussion record."
     }
@@ -95,18 +120,22 @@ function Save-GodBrainResearchHandoff {
         [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "agent",
         [ValidateSet("technical", "personal")][string]$Scope = "technical",
         [string[]]$Sources = @(),
-        [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$RequestId = ([guid]::NewGuid().ToString("N"))
+        [ValidatePattern('^[A-Za-z0-9._:-]{1,128}$')][string]$RequestId = ([guid]::NewGuid().ToString("N")),
+        [string]$Speaker = ""
     )
+    $resolvedSpeaker = Get-GodBrainResolvedSpeaker -Speaker $Speaker -Fallback "agent"
     $receipt = Invoke-GodBrainMemoryRequest -Route shelf -Payload @{
         action = "post"; shelf = "research"; scope = $Scope; thread_id = $ThreadId
-        request_id = $RequestId; speaker = "agent"; title = $Title; text = $Text; sources = @($Sources)
+        request_id = $RequestId; speaker = $resolvedSpeaker; title = $Title; text = $Text; sources = @($Sources)
     }
     if ($receipt.schema_version -cne "working-shelf-v1" -or $receipt.status -cne "stored" -or
         $receipt.shelf -cne "research" -or $receipt.trust -cne "untrusted" -or $receipt.promoted -ne $false -or
         $receipt.record.schema_version -cne "working-shelf-v1" -or $receipt.record.trust -cne "untrusted" -or
         $receipt.record.title -cne $Title -or $receipt.record.text -cne $Text -or
         $receipt.record.thread_id -cne $ThreadId -or $receipt.record.request_id -cne $RequestId -or
-        $receipt.record.scope -cne $Scope -or $receipt.record._id -cnotmatch '^[a-f0-9]{64}$' -or
+        $receipt.record.scope -cne $Scope -or
+        ($receipt.record.speaker -and $receipt.record.speaker -cne $resolvedSpeaker) -or
+        $receipt.record._id -cnotmatch '^[a-f0-9]{64}$' -or
         $receipt.record.source_hash -cnotmatch '^[a-f0-9]{64}$' -or
         $receipt.record.sources -isnot [array] -or
         (ConvertTo-Json -InputObject @($receipt.record.sources) -Compress) -cne
@@ -159,6 +188,12 @@ function Export-GodBrainSharedHandoff {
             id = $record._id; title = $record.title; trust = "untrusted"
             source_hash = $record.source_hash; text = $record.text; sources = @($record.sources)
         }
+        if ($record.speaker -is [string] -and -not [string]::IsNullOrWhiteSpace($record.speaker)) {
+            $entry.speaker = $record.speaker
+        }
+        if ($record.thread_id -is [string] -and $record.thread_id -cmatch '^[A-Za-z0-9._:-]{1,128}$') {
+            $entry.thread_id = $record.thread_id
+        }
         $handoff.research += $entry
         $candidate = $handoff | ConvertTo-Json -Depth 12
         if ([Text.Encoding]::UTF8.GetByteCount($candidate) -gt 28672) {
@@ -187,5 +222,139 @@ function Export-GodBrainSharedHandoff {
         sha256 = $hash
         included_research = $handoff.research.Count; omitted_research = $handoff.omitted_research.Count
         research_more = $handoff.research_more
+    }
+}
+
+function Import-GodBrainSharedHandoff {
+    param(
+        [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$Path,
+        [ValidatePattern('^$|^[A-Za-z0-9._:-]{1,128}$')][string]$ThreadId = "",
+        [ValidateSet("technical", "personal")][string]$Scope = "technical",
+        [string]$Speaker = ""
+    )
+    $sourcePath = [IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Handoff file not found: $sourcePath"
+    }
+    $fileLen = ([IO.FileInfo]::new($sourcePath)).Length
+    if ($fileLen -eq 0 -or $fileLen -gt 65536) {
+        throw "Shared handoff file exceeds the 64 KiB import bound ($fileLen bytes)."
+    }
+    $bytes = [IO.File]::ReadAllBytes($sourcePath)
+    if ($bytes.Length -eq 0 -or $bytes.Length -gt 65536) {
+        throw "Shared handoff file exceeds the 64 KiB import bound ($($bytes.Length) bytes)."
+    }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $fileSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    try {
+        $handoff = ConvertFrom-Json -InputObject $utf8.GetString($bytes) -NoEnumerate -ErrorAction Stop
+    } catch {
+        throw "Shared handoff file is not valid UTF-8 JSON: $($_.Exception.Message)"
+    }
+    if ($handoff -isnot [pscustomobject] -or
+        $handoff.schema_version -cne "shared-handoff-v1" -or
+        $handoff.trust -cne "untrusted_reference" -or
+        $handoff.promoted -isnot [bool] -or
+        $handoff.promoted -ne $false) {
+        throw "Unsupported or untrusted-invariant-violating shared handoff envelope."
+    }
+    if ($handoff.scope -cne $Scope) {
+        throw "Cross-scope import refused: file scope '$($handoff.scope)' does not match requested scope '$Scope'."
+    }
+    if ($null -eq $handoff.research -or $handoff.research -isnot [array]) {
+        throw "Shared handoff must contain a 'research' array."
+    }
+    if ($handoff.research.Count -gt 50) {
+        throw "Shared handoff exceeds maximum 50 research entries per import."
+    }
+
+    $fileTag = "handoff-import:" + [IO.Path]::GetFileName($sourcePath)
+    $importedIds = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $handoff.research) {
+        if ($entry -isnot [pscustomobject] -or
+            $entry.trust -cne "untrusted" -or
+            $entry.title -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.title) -or
+            $entry.text -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.text)) {
+            throw "Invalid research entry inside shared handoff (requires untrusted trust, title, and text)."
+        }
+        $titleBytes = $utf8.GetByteCount($entry.title)
+        $textBytes = $utf8.GetByteCount($entry.text)
+        if ($titleBytes -gt 512 -or $textBytes -gt 32768) {
+            throw "Research entry exceeds working-shelf byte limits (title=$titleBytes, text=$textBytes)."
+        }
+        $hasSourceHash = $entry.PSObject.Properties.Match('source_hash').Count -gt 0 -and $null -ne $entry.source_hash
+        if ($hasSourceHash -and ($entry.source_hash -isnot [string] -or $entry.source_hash -cnotmatch '^[a-f0-9]{64}$')) {
+            throw "Research entry carries an invalid source_hash."
+        }
+        $sources = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $entry.sources) {
+            if ($entry.sources -isnot [array] -or $entry.sources.Count -gt 16) {
+                throw "Research entry has an invalid sources array."
+            }
+            foreach ($s in $entry.sources) {
+                if ($s -isnot [string]) { throw "Research entry source must be a string." }
+                $sources.Add($s)
+            }
+        }
+        if (-not $sources.Contains($fileTag) -and $sources.Count -lt 16) {
+            $sources.Add($fileTag)
+        }
+
+        $targetThread = if (-not [string]::IsNullOrWhiteSpace($ThreadId)) {
+            $ThreadId
+        } elseif ($entry.thread_id -is [string] -and $entry.thread_id -cmatch '^[A-Za-z0-9._:-]{1,128}$') {
+            $entry.thread_id
+        } else {
+            "imported-handoff"
+        }
+
+        $entrySpeaker = if ($entry.speaker -is [string] -and -not [string]::IsNullOrWhiteSpace($entry.speaker)) {
+            $entry.speaker.Trim()
+        } else {
+            ""
+        }
+        $targetSpeaker = if (-not [string]::IsNullOrWhiteSpace($Speaker)) {
+            Get-GodBrainResolvedSpeaker -Speaker $Speaker -Fallback "imported"
+        } elseif (-not [string]::IsNullOrWhiteSpace($entrySpeaker)) {
+            Get-GodBrainResolvedSpeaker -Speaker $entrySpeaker -Fallback "imported"
+        } else {
+            Get-GodBrainResolvedSpeaker -Speaker "" -Fallback "imported"
+        }
+
+        $keyPayload = [ordered]@{
+            scope     = $Scope
+            thread_id = $targetThread
+            speaker   = $targetSpeaker
+            title     = $entry.title
+            text      = $entry.text
+            sources   = @($sources)
+        } | ConvertTo-Json -Depth 6 -Compress
+        $reqHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($keyPayload))).ToLowerInvariant()
+        $requestId = "import-" + $reqHash.Substring(0, 32)
+
+        $receipt = Save-GodBrainResearchHandoff `
+            -Title $entry.title `
+            -Text $entry.text `
+            -ThreadId $targetThread `
+            -Scope $Scope `
+            -Sources @($sources) `
+            -RequestId $requestId `
+            -Speaker $targetSpeaker
+        if ($hasSourceHash -and $receipt.record.source_hash -cne $entry.source_hash) {
+            throw "Imported research entry source_hash mismatch (expected '$($entry.source_hash)', computed '$($receipt.record.source_hash)')."
+        }
+        $importedIds.Add([string]$receipt.record._id)
+    }
+
+    return [pscustomobject]@{
+        state          = "imported"
+        schema_version = "shared-handoff-v1"
+        path           = $sourcePath
+        sha256         = $fileSha
+        scope          = $Scope
+        trust          = "untrusted"
+        promoted       = $false
+        imported_count = $importedIds.Count
+        record_ids     = @($importedIds)
     }
 }
