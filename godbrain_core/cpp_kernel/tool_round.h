@@ -8,15 +8,31 @@
 constexpr size_t kToolContextBytes = 12000;
 constexpr size_t kResearchToolContextBytes = 32768;
 
-inline bool append_tool_context(std::string& ledger, const std::string& result,
-                                size_t limit = kToolContextBytes) {
+inline bool tool_context_will_retain(size_t result_size,
+                                     size_t limit = kToolContextBytes) {
     static const std::string history_omitted =
         "[Earlier tool results omitted to preserve complete current results.]\n";
-    static const std::string result_omitted =
-        "[Tool result omitted: exceeds the bounded context. No partial output "
-        "or procedure returned. Request smaller scoped output or query one skill alone.]\n";
-    const bool retained = limit >= history_omitted.size() &&
-                          result.size() <= limit - history_omitted.size();
+    return limit >= history_omitted.size() &&
+           result_size <= limit - history_omitted.size();
+}
+
+inline bool append_tool_context(std::string& ledger, const std::string& result,
+                                size_t limit = kToolContextBytes,
+                                const std::string& artifact_note = "") {
+    static const std::string history_omitted =
+        "[Earlier tool results omitted to preserve complete current results.]\n";
+    std::string result_omitted =
+        "[Tool result omitted: " + std::to_string(result.size()) +
+        " bytes exceeds the bounded context (" + std::to_string(limit) +
+        " bytes). No partial output or procedure returned. "
+        "Request smaller scoped output (e.g. read_local_file with offset= and limit=100 lines) "
+        "or query one skill alone.";
+    if (!artifact_note.empty()) {
+        result_omitted += " ";
+        result_omitted += artifact_note;
+    }
+    result_omitted += "]\n";
+    const bool retained = tool_context_will_retain(result.size(), limit);
     const std::string& next = retained ? result : result_omitted;
     if (ledger.empty()) {
         ledger = next;
@@ -154,6 +170,26 @@ inline bool fix_test_stayed_up(const std::string& ledger) {
         }
     }
     return false;
+}
+
+inline std::string flatten_fix_prompt(const std::string& ledger,
+                                      bool speak_only) {
+    std::string out = "TOOL_RESULT\n";
+    out += ledger;
+    if (speak_only) {
+        out +=
+            "\nLast round. Answer the operator's request directly using the "
+            "observations above (and list exact file paths only if you created "
+            "or changed files). Do not call tools.";
+    } else {
+        out +=
+            "\nTool results above are complete. Do not repeat identical "
+            "list_local_dir or read_local_file calls. If a file read was omitted "
+            "for size, paginate with smaller offset/limit chunks. Now answer the "
+            "operator's request directly, or execute the requested create/write/edit "
+            "tool calls if changes were asked for.";
+    }
+    return out;
 }
 
 inline std::string flatten_continue_prompt(const std::string& ledger,

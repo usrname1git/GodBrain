@@ -60,7 +60,8 @@ inline void handle_sse_event(
     const std::function<void(const std::string&)>& on_finish = {},
     std::string* spoken = nullptr,
     nlohmann::json* tool_calls = nullptr,
-    std::string* reasoning = nullptr) {
+    std::string* reasoning = nullptr,
+    nlohmann::json* usage_out = nullptr) {
     std::istringstream lines(event);
     std::string line;
     while (std::getline(lines, line)) {
@@ -76,6 +77,10 @@ inline void handle_sse_event(
                     error.value("message", "Backend generation failed.");
                 if (on_finish) on_finish("error:" + text);
                 continue;
+            }
+            if (usage_out && parsed.contains("usage") &&
+                parsed["usage"].is_object()) {
+                *usage_out = parsed["usage"];
             }
             if (!parsed.contains("choices") || !parsed["choices"].is_array() ||
                 parsed["choices"].empty()) {
@@ -136,7 +141,8 @@ inline void feed_sse(
     const std::function<void(const std::string&)>& on_finish = {},
     std::string* spoken = nullptr,
     nlohmann::json* tool_calls = nullptr,
-    std::string* reasoning = nullptr) {
+    std::string* reasoning = nullptr,
+    nlohmann::json* usage_out = nullptr) {
     buf.append(data, len);
     for (;;) {
         const auto pos = buf.find("\n\n");
@@ -145,7 +151,7 @@ inline void feed_sse(
         buf.erase(0, pos + 2);
         handle_sse_event(
             event, assembled, on_token, on_ping, on_finish, spoken, tool_calls,
-            reasoning);
+            reasoning, usage_out);
     }
 }
 

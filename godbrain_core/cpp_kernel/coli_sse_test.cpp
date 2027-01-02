@@ -175,6 +175,23 @@ int main() {
         return 1;
     }
 
+    std::string usage_buf;
+    std::string usage_assembled;
+    nlohmann::json usage_out;
+    const std::string usage_stream =
+        R"SSE(data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})SSE" "\n\n"
+        R"SSE(data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":45}})SSE" "\n\n"
+        "data: [DONE]\n\n";
+    godbrain_coli::feed_sse(
+        usage_buf, usage_stream.data(), usage_stream.size(), usage_assembled,
+        on_token, on_ping, {}, nullptr, nullptr, nullptr, &usage_out);
+    if (!expect(usage_assembled == "ok" && usage_out.is_object() &&
+                    usage_out.value("prompt_tokens", 0) == 1200 &&
+                    usage_out.value("completion_tokens", 0) == 45,
+                "final usage-only SSE chunk is captured without losing content")) {
+        return 1;
+    }
+
     std::cout << "coli_sse_test ok" << std::endl;
     return 0;
 }

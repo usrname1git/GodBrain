@@ -12,7 +12,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot "Show-DeskMenu.ps1"), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join "`n") }
 $script:fixtureRoot = $PSScriptRoot
-foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-ImageRateLine", "Get-LyricsRateLine", "Get-LibrespotLine", "Get-WhisperLine", "Get-VoiceBridgeLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
+foreach ($name in @("Get-ModelLine", "Get-TokLine", "Get-GpuLine", "Format-DeskGpuStatusRow", "Get-ImageRateLine", "Get-LyricsRateLine", "Get-LibrespotLine", "Get-WhisperLine", "Get-VoiceBridgeLine", "Get-ModelPickFile", "Start-SelectedModel", "Invoke-StopModel8888Core", "Stop-ActiveModel",
     "Invoke-DeskTailscale", "Get-DeskServeMapping", "Read-DeskServeMapping", "Get-TailscaleServeLine", "Start-DeskPhoneServe",
     "Get-DeskJailRoots", "ConvertTo-DeskAskPath", "Test-DeskGrantedPath", "Test-DeskPathToken", "Read-DeskGrantedBytes", "Get-DeskImagePayload", "Wait-DeskImageResult", "Test-DeskWriteSlash", "Test-DeskVisionImage", "Test-DeskNeedsCompleteReview", "Invoke-DeskVisionAsk", "Invoke-DeskAsk", "Show-Page")) {
     $definition = $ast.Find({
@@ -450,8 +450,18 @@ Assert-Equal (Get-TokLine) "lyrics: 148 T/s (24.1x, cuda)"
 $script:response.status = "idle"
 Assert-Equal (Get-TokLine) "idle"
 $script:ports = @()
-if ($ast.Extent.Text -notmatch '\$rowTok = Add-Row \$pageStatus "Rate"') {
-    throw "Image diffusion speed still has a misleading Tok/s label."
+if ($ast.Extent.Text -notmatch '\$rowGpu = Add-Row \$pageStatus "GPU / Rate"') {
+    throw "Merged GPU / Rate status row is missing or mislabeled."
+}
+& {
+    function nvidia-smi { return "67, 15900, 16376, 3015, 25100, 92, 365.4" }
+    Assert-Equal (Get-GpuLine) ("GPU 67{0}C · 15.5/16.0G · 3015/25100 MHz · 92% · 365W" -f [char]0x00B0)
+    Assert-Equal (Format-DeskGpuStatusRow ((Get-GpuLine) -replace "^GPU ", "") "42 T/s") ("67{0}C · 15.5/16.0G · 3015/25100 MHz · 92% · 365W | 42 T/s" -f [char]0x00B0)
+    function nvidia-smi { return "33, 1302, 16376, [N/A], [N/A], [Not Supported], 33.7" }
+    Assert-Equal (Get-GpuLine) ("GPU 33{0}C · 1.3/16.0G · 34W" -f [char]0x00B0)
+    function nvidia-smi { throw "nvml unavailable" }
+    Assert-Equal (Get-GpuLine) "GPU unread"
+    Assert-Equal (Format-DeskGpuStatusRow "" "") "unread | idle"
 }
 if ($ast.Extent.Text -notmatch 'Add-Pair \$pageStatus "Speech/OCR" \d+ \{ Start-VoiceDoor \} \{ Stop-VoiceDoor \}') {
     throw "Speech/OCR is missing its shared Start and Stop actions."
@@ -944,6 +954,44 @@ if ($receiptAnswer -notlike "*Mode: research; model tool attempts: 2*" -or
 $script:askResponses["http://127.0.0.1:8083/api/chat"].request_receipt.tool_attempts[0].context_supplied = $false
 if ((Invoke-DeskAsk $request) -notlike "*1 observation(s) omitted from model context*") {
     throw "Ask hid an executed observation that was not supplied to the model."
+}
+$script:askResponses["http://127.0.0.1:8083/api/chat"].shared_saved = $true
+$script:askResponses["http://127.0.0.1:8083/api/chat"].shared_record_id = "mongo-rec-123"
+if ((Invoke-DeskAsk $request) -notlike "*memory: Mongo mongo-rec-123*") {
+    throw "Ask hid confirmed Mongo discussion receipt."
+}
+$script:askResponses["http://127.0.0.1:8083/api/chat"].Remove("shared_saved")
+$script:askResponses["http://127.0.0.1:8083/api/chat"].Remove("shared_record_id")
+if ((Invoke-DeskAsk $request) -notlike "*memory: local-only (last_oracle.json)*") {
+    throw "Ask did not distinguish local-only turns from Mongo-saved turns."
+}
+& {
+    $savedTok = $env:GODBRAIN_API_TOKEN
+    $script:replySaves = [System.Collections.Generic.List[string]]::new()
+    function Save-GodBrainWorkingTurn {
+        param($Prompt, $Response, $ThreadId)
+        $script:replySaves.Add("$ThreadId|$Prompt|$Response")
+        return @{ record = @{ _id = ("saved-" + $script:replySaves.Count) } }
+    }
+    try {
+        $env:GODBRAIN_API_TOKEN = "fixture-reply-token"
+        $replyReq = [pscustomobject]@{
+            Message = "execute step 1"; Path = ""; ImageModel = $false; ReviewFile = $false; Mode = "fix"
+            Reply = $true; PriorPrompt = "check install"; PriorReply = "confirmed cs2.exe"; SavePriorToMongo = $true
+        }
+        $repOut = Invoke-DeskAsk $replyReq
+        Assert-Equal $script:replySaves.Count 2
+        if ($repOut -notlike "*memory: Mongo saved-2 (prior saved: saved-1)*") {
+            throw "Reply lost Mongo persistence receipts: $repOut"
+        }
+        $postedMsg = ($script:lastBody | ConvertFrom-Json).message
+        if ($postedMsg -notlike "*confirmed cs2.exe*" -or $postedMsg -notlike "*execute step 1*") {
+            throw "Reply did not carry prior confirmed context into the follow-up."
+        }
+    } finally {
+        if ([string]::IsNullOrEmpty($savedTok)) { Remove-Item Env:GODBRAIN_API_TOKEN -ErrorAction SilentlyContinue }
+        else { $env:GODBRAIN_API_TOKEN = $savedTok }
+    }
 }
 $script:askResponses["http://127.0.0.1:8083/api/chat"].Remove("request_receipt")
 Assert-Equal (Test-DeskWriteSlash "/yolo") $false

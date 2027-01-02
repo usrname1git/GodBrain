@@ -879,11 +879,31 @@ static std::string make_continue_prompt(const std::string& prior) {
            last_anchor(prior);
 }
 
+static bool is_explicit_slash_edit(const std::string& msg) {
+    size_t i = 0;
+    while (i < msg.size() && std::isspace(static_cast<unsigned char>(msg[i]))) ++i;
+    if (msg.size() - i < 5) return false;
+    std::string head = msg.substr(i, 5);
+    for (char& ch : head) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return head == "/edit" && (msg.size() - i == 5 || std::isspace(static_cast<unsigned char>(msg[i + 5])));
+}
+
+static bool is_legacy_edit_request(const std::string& msg, local_tools::ToolMode mode) {
+    if (mode == local_tools::ToolMode::Answer || mode == local_tools::ToolMode::Research) {
+        return false;
+    }
+    if (mode == local_tools::ToolMode::Fix) {
+        return is_explicit_slash_edit(msg);
+    }
+    return local_edit::looks_like_edit_request(msg);
+}
+
 static bool wants_apply_continue(
-    const std::string& system, const std::string& user) {
+    const std::string& system, const std::string& user,
+    local_tools::ToolMode mode = local_tools::ToolMode::Legacy) {
     if (system.find("apply blocks") != std::string::npos) return true;
     if (system.find("local file editor") != std::string::npos) return true;
-    return local_edit::looks_like_edit_request(user);
+    return is_legacy_edit_request(user, mode);
 }
 
 static bool looks_unfinished(const std::string& text) {
@@ -2331,6 +2351,28 @@ static std::string chain_path() {
 }
 
 static std::mutex g_chain_mu;
+static std::string g_active_steer_task_id;
+static std::vector<std::string> g_steer_queue;
+constexpr size_t kMaxSteerNotes = 4;
+constexpr size_t kMaxSteerNoteBytes = 1024;
+
+struct ActiveSteerGuard {
+    std::string task_id;
+    explicit ActiveSteerGuard(const std::string& id) : task_id(id) {
+        if (task_id.empty()) return;
+        std::lock_guard<std::mutex> lock(g_chain_mu);
+        g_active_steer_task_id = task_id;
+        g_steer_queue.clear();
+    }
+    ~ActiveSteerGuard() {
+        if (task_id.empty()) return;
+        std::lock_guard<std::mutex> lock(g_chain_mu);
+        if (g_active_steer_task_id == task_id) {
+            g_active_steer_task_id.clear();
+            g_steer_queue.clear();
+        }
+    }
+};
 
 static json read_chain_unlocked() {
     std::ifstream in(chain_path(), std::ios::binary);
@@ -2460,6 +2502,165 @@ static std::vector<json> load_core_event_tail(size_t n) {
     return all;
 }
 
+static int enqueue_steer_note(const std::string& raw_note,
+                              const std::string& requested_task_id,
+                              std::string& active_id_out,
+                              size_t& queued_out,
+                              std::string& error_out) {
+    const std::string note = trim_copy(raw_note);
+    if (note.empty()) {
+        error_out = "note must be non-empty";
+        return 400;
+    }
+    if (note.size() > kMaxSteerNoteBytes) {
+        error_out = "note exceeds 1024-byte limit";
+        return 400;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_chain_mu);
+        if (g_active_steer_task_id.empty()) {
+            error_out = "no active multi-round run to steer";
+            return 409;
+        }
+        if (!requested_task_id.empty() && requested_task_id != g_active_steer_task_id) {
+            error_out = "task_id does not match active run";
+            return 409;
+        }
+        if (g_steer_queue.size() >= kMaxSteerNotes) {
+            error_out = "steering queue full (max 4 notes)";
+            return 429;
+        }
+        g_steer_queue.push_back(note);
+        active_id_out = g_active_steer_task_id;
+        queued_out = g_steer_queue.size();
+    }
+    append_core_event("steer", "queued mid-run operator note", active_id_out,
+                      {{"note_bytes", note.size()}, {"queued", queued_out}});
+    return 200;
+}
+
+static std::vector<std::string> drain_steer_notes(const std::string& task_id) {
+    std::lock_guard<std::mutex> lock(g_chain_mu);
+    if (task_id.empty() || task_id != g_active_steer_task_id || g_steer_queue.empty()) {
+        return {};
+    }
+    std::vector<std::string> out;
+    out.swap(g_steer_queue);
+    return out;
+}
+
+struct ToolArtifact {
+    bool ok = false;
+    std::string path;
+    uint64_t bytes = 0;
+    size_t lines = 0;
+};
+
+static std::mutex g_artifacts_mu;
+
+static bool artifact_spill_allowed(const json& row) {
+    if (!row.is_object() || !row.contains("requested_tool_names") ||
+        !row["requested_tool_names"].is_array()) {
+        return true;
+    }
+    for (const auto& item : row["requested_tool_names"]) {
+        if (!item.is_string()) continue;
+        const std::string name = item.get<std::string>();
+        if (name == "query_godbrain_skills" ||
+            name == "query_protected_path" ||
+            name == "inspect_protected_directory") {
+            return false;
+        }
+    }
+    return true;
+}
+
+static ToolArtifact spill_tool_artifact(const std::string& task_id,
+                                        size_t ordinal,
+                                        const std::string& result) {
+    ToolArtifact out;
+    constexpr size_t kMaxSingleArtifactBytes = 8ULL * 1024ULL * 1024ULL;
+    constexpr size_t kMaxArtifactFiles = 64;
+    constexpr uint64_t kMaxArtifactTotalBytes = 16ULL * 1024ULL * 1024ULL;
+    if (result.empty() || result.size() > kMaxSingleArtifactBytes) return out;
+    std::lock_guard<std::mutex> lock(g_artifacts_mu);
+    std::error_code ec;
+    const std::filesystem::path dir =
+        std::filesystem::path(repo_root_from_exe()) / "logs" / "artifacts";
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return out;
+
+    std::string safe_id;
+    for (char ch : task_id) {
+        if (safe_id.size() >= 32) break;
+        if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-') {
+            safe_id.push_back(ch);
+        }
+    }
+    if (safe_id.empty()) safe_id = "turn";
+    const std::string filename =
+        safe_id + "-" + std::to_string(ordinal == 0 ? 1 : ordinal) + ".txt";
+    const std::filesystem::path target = dir / filename;
+    const std::filesystem::path tmp = dir / (filename + ".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return out;
+        f.write(result.data(), static_cast<std::streamsize>(result.size()));
+        f.flush();
+        if (!f) return out;
+    }
+    if (!MoveFileExA(tmp.string().c_str(), target.string().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
+        return out;
+    }
+    size_t lines = 0;
+    for (char ch : result) {
+        if (ch == '\n') ++lines;
+    }
+    if (!result.empty() && result.back() != '\n') ++lines;
+
+    struct Entry {
+        std::filesystem::path path;
+        std::filesystem::file_time_type mtime;
+        uint64_t size = 0;
+    };
+    std::vector<Entry> entries;
+    uint64_t total_bytes = 0;
+    for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::error_code entry_ec;
+        if (!de.is_regular_file(entry_ec) || entry_ec) continue;
+        if (de.path().extension() != ".txt") continue;
+        const uint64_t sz = de.file_size(entry_ec);
+        if (entry_ec) continue;
+        const auto mt = de.last_write_time(entry_ec);
+        if (entry_ec) continue;
+        entries.push_back({de.path(), mt, sz});
+        total_bytes += sz;
+    }
+    if (entries.size() > kMaxArtifactFiles || total_bytes > kMaxArtifactTotalBytes) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
+        size_t remaining = entries.size();
+        for (const auto& e : entries) {
+            if (remaining <= kMaxArtifactFiles && total_bytes <= kMaxArtifactTotalBytes) break;
+            if (e.path == target) continue;
+            std::filesystem::remove(e.path, ec);
+            if (!ec) {
+                --remaining;
+                total_bytes = total_bytes > e.size ? total_bytes - e.size : 0;
+            }
+        }
+    }
+
+    out.ok = true;
+    out.path = target.string();
+    out.bytes = static_cast<uint64_t>(result.size());
+    out.lines = lines;
+    return out;
+}
+
 struct ChainEvidence {
     std::string task_id;
     std::string attempt_id;
@@ -2473,7 +2674,7 @@ struct ChainEvidence {
 static void record_tool_evidence(
     ChainEvidence& evidence, const std::vector<local_tools::Call>& calls,
     const std::unordered_set<std::string>& advertised, bool executor_ok,
-    const std::string& result) {
+    const std::string& result, uint64_t wall_ms = 0) {
     json names = json::array();
     for (const auto& call : calls) {
         if (names.size() >= 16) break;
@@ -2485,6 +2686,7 @@ static void record_tool_evidence(
         {"requested_calls", calls.size()},
         {"requested_tool_names", names},
         {"executor_ok", executor_ok},
+        {"wall_ms", wall_ms},
         {"result_bytes", result.size()},
         {"result_keccak256", browser_evidence::keccak_hex(result)},
         {"content_retained", false},
@@ -2505,7 +2707,8 @@ static void save_chain(const std::string& goal, const std::string& ledger,
                        const std::string& phase = "", bool hops_ok = true,
                        const ChainEvidence* evidence = nullptr) {
     const auto context_limit = evidence &&
-        (evidence->tool_mode == "research" || evidence->tool_mode == "answer")
+        (evidence->tool_mode == "research" || evidence->tool_mode == "answer" ||
+         evidence->tool_mode == "fix")
                                    ? kResearchToolContextBytes : kToolContextBytes;
     if (ledger.size() > context_limit) {
         throw std::runtime_error("task context exceeds its bound; no partial result saved");
@@ -2597,7 +2800,8 @@ static json revalidate_chain_references(json chain, const godbrain_rag::Client& 
     if (!chain.contains("ledger") || !chain["ledger"].is_string()) return chain;
     const auto ledger = chain["ledger"].get<std::string>();
     const auto context_limit = (chain.value("tool_mode", "") == "research" ||
-                                chain.value("tool_mode", "") == "answer")
+                                chain.value("tool_mode", "") == "answer" ||
+                                chain.value("tool_mode", "") == "fix")
                                    ? kResearchToolContextBytes : kToolContextBytes;
     if (ledger.size() > context_limit)
         throw std::runtime_error("saved tool context exceeds its bound");
@@ -2647,7 +2851,8 @@ static std::string resume_chain_prompt(const json& chain, const std::string& con
     if (!chain.contains("ledger") || !chain["ledger"].is_string()) return continuation;
     const std::string ledger = chain["ledger"];
     const auto context_limit = (chain.value("tool_mode", "") == "research" ||
-                                chain.value("tool_mode", "") == "answer")
+                                chain.value("tool_mode", "") == "answer" ||
+                                chain.value("tool_mode", "") == "fix")
                                    ? kResearchToolContextBytes : kToolContextBytes;
     if (ledger.size() > context_limit) {
         throw std::runtime_error("saved tool context exceeds its bound");
@@ -2885,6 +3090,7 @@ static std::string format_brief_text() {
         const bool cs2sleep = cs2.value("sleep", false);
         const bool live_rag = rag.value("ready", false);
         const bool live_mouth = coli.value("up", false) ||
+            st.value("exl3", json::object()).value("up", false) ||
             st.value("mouth_restarting", false) ||
             process_running_ci(L"llama-server.exe") ||
             process_running_ci(L"coli.exe");
@@ -2949,17 +3155,10 @@ static std::string format_brief_text() {
     }
     reply << "\n";
     if (!last.empty() && last.contains("answer")) {
-        auto clip = [](std::string text, size_t max) {
-            if (text.size() > max) {
-                text.resize(max);
-                text += "...";
-            }
-            return text;
-        };
         reply << "last "
               << (last.value("complete", true) ? "" : "partial ")
-              << clip(last.value("question", ""), 80) << "\n  "
-              << clip(last.value("answer", ""), 160);
+              << clip_pending_line(last.value("question", ""), 80) << "\n  "
+              << clip_pending_line(last.value("answer", ""), 160);
     } else {
         reply << "No Oracle turn on disk yet.";
     }
@@ -2996,7 +3195,7 @@ static std::string format_brief_text() {
     }
     MoveFileExA(tmp.c_str(), path.c_str(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    append_core_event("brief", text.substr(0, 120));
+    append_core_event("brief", clip_pending_line(text, 120));
     return text;
 }
 
@@ -3219,6 +3418,7 @@ static void handle_cancel_chain(const httplib::Request&, httplib::Response& res)
         return;
     }
     if (body.value("status", "") == "running") {
+        g_steer_queue.clear();
         body["status"] = "cancelled";
         body["execution"] = {{"outcome", "cancelled"}};
         body["verification"] = {{"status", "not_run"}, {"scope", "task_outcome"}};
@@ -3244,6 +3444,42 @@ static void handle_cancel_chain(const httplib::Request&, httplib::Response& res)
     write_chain_glance(res, body);
 }
 
+static void handle_steer(const httplib::Request& req, httplib::Response& res) {
+    if (!write_authorized(req, res)) return;
+    json payload;
+    try {
+        payload = json::parse(req.body);
+    } catch (const json::exception&) {
+        res.status = 400;
+        res.set_content(json({{"ok", false}, {"error", "invalid JSON body"}}).dump(),
+                        "application/json");
+        return;
+    }
+    if (!payload.is_object() || !payload.contains("note") || !payload["note"].is_string()) {
+        res.status = 400;
+        res.set_content(json({{"ok", false}, {"error", "string field 'note' is required"}}).dump(),
+                        "application/json");
+        return;
+    }
+    const std::string requested_task_id =
+        payload.contains("task_id") && payload["task_id"].is_string()
+            ? payload["task_id"].get<std::string>()
+            : std::string();
+    std::string active_id;
+    size_t queued = 0;
+    std::string error;
+    const int status = enqueue_steer_note(payload["note"].get<std::string>(),
+                                          requested_task_id, active_id, queued, error);
+    res.status = status;
+    if (status != 200) {
+        res.set_content(json({{"ok", false}, {"error", error}}).dump(), "application/json");
+        return;
+    }
+    res.set_content(
+        json({{"ok", true}, {"task_id", active_id}, {"queued", queued}}).dump(),
+        "application/json");
+}
+
 static std::string clip_pending_line(std::string text, size_t max) {
     for (char& ch : text) {
         if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
@@ -3251,7 +3487,27 @@ static std::string clip_pending_line(std::string text, size_t max) {
     while (!text.empty() && text.front() == ' ') text.erase(text.begin());
     while (!text.empty() && text.back() == ' ') text.pop_back();
     if (text.size() > max) {
-        text.resize(max);
+        size_t cut = max;
+        // Back up past UTF-8 continuation bytes so we never split a codepoint.
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        // Also ensure the preceding byte sequence (if cut > 0) isn't a truncated multi-byte lead.
+        if (cut > 0) {
+            size_t lead = cut - 1;
+            while (lead > 0 && (static_cast<unsigned char>(text[lead]) & 0xC0) == 0x80) {
+                --lead;
+            }
+            const unsigned char b = static_cast<unsigned char>(text[lead]);
+            size_t seq_len = 1;
+            if ((b & 0xE0) == 0xC0) seq_len = 2;
+            else if ((b & 0xF0) == 0xE0) seq_len = 3;
+            else if ((b & 0xF8) == 0xF0) seq_len = 4;
+            if (lead + seq_len > cut) {
+                cut = lead;
+            }
+        }
+        text.resize(cut);
         text += "...";
     }
     return text;
@@ -3806,6 +4062,12 @@ static json heal_status_body() {
         }
     }
     const json coli = coli_serve_status();
+    const json exl3 = exl3_desk();
+    const bool coli_up = coli.value("up", false);
+    const bool exl3_up = exl3.value("up", false);
+    const bool exl3_busy = exl3_up ? exl3_health_busy() : false;
+    const bool mouth_up = coli_up || exl3_up;
+    const bool mouth_busy = coli_up ? coli.value("busy", false) : exl3_busy;
     const json last = load_heal_last();
     const int age_min = file_age_minutes(
         get_exe_dir() + "\\..\\..\\logs\\heal-last.json");
@@ -3815,10 +4077,12 @@ static json heal_status_body() {
          {{"kernel", true},
           {"rag", rag_up},
           {"rag_ready", rag_ready},
-          {"coli", coli.value("up", false)},
+          {"coli", coli_up},
           {"coli_busy", coli.value("busy", false)},
-          {"mouth", coli.value("up", false)},
-          {"mouth_busy", coli.value("busy", false)}}},
+          {"exl3", exl3_up},
+          {"exl3_busy", exl3_busy},
+          {"mouth", mouth_up},
+          {"mouth_busy", mouth_busy}}},
         {"last", last},
         {"age_min", age_min},
     };
@@ -3899,11 +4163,12 @@ static void handle_heal(const httplib::Request&, httplib::Response& res) {
             const bool last_mouth = last.value("mouth_ready", last.value("mouth", false));
             const bool cs2sleep = last.value("cs2_sleep", false);
             const bool mouth_alive = live.value("mouth", false) ||
+                live.value("exl3", false) ||
                 process_running_ci(L"llama-server.exe") ||
                 process_running_ci(L"coli.exe");
             const bool lie = last_ok &&
                 ((last_rag && !live.value("rag_ready", live.value("rag", false))) ||
-                 (last_mouth && !mouth_alive && !cs2sleep));
+                 (last_mouth && !mouth_alive && !cs2sleep && !mouth_paused()));
             reply << " match=" << (lie ? "lie" : "live");
         }
         const json inbox = inbox_desk();
@@ -4064,13 +4329,20 @@ std::string run_colibri_serve(
     const bool read_only = local_tools::read_only_mode(tool_mode);
     json& receipt = request_receipt ? *request_receipt : local_receipt;
     receipt = {{"tool_mode", local_tools::tool_mode_name(tool_mode)},
-               {"tool_attempts", json::array()}, {"answer_retry", false},
+               {"tool_attempts", json::array()}, {"steered_notes", json::array()},
+               {"answer_retry", false},
                {"output_requests", json::array()}, {"verification", "not_run"}};
     local_tools::RequestScope scope = memory_scope ? *memory_scope : local_tools::RequestScope{};
     scope.mode = tool_mode;
     scope.operator_text = chain_goal;
     scope.protected_reads_authorized = protected_reads_authorized;
     scope.privileged_tools_authorized = protected_reads_authorized;
+    if (!memory_scope && protected_reads_authorized &&
+        (tool_mode == local_tools::ToolMode::Fix || tool_mode == local_tools::ToolMode::Research)) {
+        scope.shared_memory_authorized = true;
+        scope.memory_scope = "technical";
+        scope.memory_thread = "desk";
+    }
     scope.is_cancelled = [&] { return chain_is_cancelled(chain_goal); };
     httplib::Client client(serve_host, serve_port);
     client.set_connection_timeout(0, 500000);
@@ -4105,7 +4377,8 @@ std::string run_colibri_serve(
     const auto thinking = memory_scope ? ThinkingPreference{false, "", ""} : load_thinking_preference();
     json reasoning_models;
     const std::string apply_src = tool_hint.empty() ? user : tool_hint;
-    const bool apply_cont = wants_apply_continue(system, apply_src);
+    // /api/aai and non-/edit Fix requests use native OpenAI tools, never legacy /edit *** APPLY continuation.
+    const bool apply_cont = !memory_scope && wants_apply_continue(system, apply_src, tool_mode);
     // Colibri pings empty deltas every ~10s during prefill. llama.cpp does
     // not; a 60s read timeout on a tools prefill looks like "no body".
     client.set_read_timeout(tool_mouth ? 180 : 60, 0);
@@ -4143,7 +4416,9 @@ std::string run_colibri_serve(
     const bool fix_job = native_tools && !read_only &&
                          looks_like_fix_job(chain_goal);
     int max_tool_rounds =
-        native_tools ? ((scope.shared_memory_authorized || tool_mode == local_tools::ToolMode::Research) ? 8 :
+        native_tools ? ((scope.shared_memory_authorized ||
+                         tool_mode == local_tools::ToolMode::Research ||
+                         tool_mode == local_tools::ToolMode::Fix) ? 8 :
                         ((local_tools::yolo_active() || fix_job) ? 8 : 3)) : 1;
     if (fix_job && !base_messages.empty() &&
         base_messages.back().value("role", "") == "user") {
@@ -4172,8 +4447,51 @@ std::string run_colibri_serve(
             evidence.history_complete = false;
         }
     }
+    ActiveSteerGuard steer_guard(max_tool_rounds > 1 ? evidence.task_id : std::string());
+    const ULONGLONG turn_start_ms = GetTickCount64();
+    const auto finalize_telemetry = [&]() {
+        uint64_t prompt_tokens = 0;
+        uint64_t completion_tokens = 0;
+        uint64_t model_wall_ms = 0;
+        uint64_t tool_wall_ms = 0;
+        bool usage_available = false;
+        if (receipt.contains("output_requests") && receipt["output_requests"].is_array()) {
+            for (const auto& req_row : receipt["output_requests"]) {
+                if (!req_row.is_object()) continue;
+                model_wall_ms += req_row.value("wall_ms", static_cast<uint64_t>(0));
+                if (req_row.value("usage_available", false)) {
+                    usage_available = true;
+                    prompt_tokens += req_row.value("prompt_tokens", static_cast<uint64_t>(0));
+                    completion_tokens += req_row.value("completion_tokens", static_cast<uint64_t>(0));
+                }
+            }
+        }
+        for (const auto& tool_row : evidence.results) {
+            if (tool_row.is_object()) {
+                tool_wall_ms += tool_row.value("wall_ms", static_cast<uint64_t>(0));
+            }
+        }
+        const uint64_t total_wall_ms = static_cast<uint64_t>(GetTickCount64() - turn_start_ms);
+        double tok_per_sec = 0.0;
+        if (usage_available && completion_tokens > 0 && model_wall_ms > 0) {
+            const uint64_t tenths =
+                (completion_tokens * 10000ULL + (model_wall_ms / 2ULL)) / model_wall_ms;
+            tok_per_sec = static_cast<double>(tenths) / 10.0;
+        }
+        receipt["telemetry"] = {
+            {"wall_ms", total_wall_ms},
+            {"model_wall_ms", model_wall_ms},
+            {"tool_wall_ms", tool_wall_ms},
+            {"model_requests", receipt["output_requests"].size()},
+            {"prompt_tokens", prompt_tokens},
+            {"completion_tokens", completion_tokens},
+            {"usage_available", usage_available},
+            {"tok_per_sec", tok_per_sec},
+        };
+    };
     const auto fail_reply = [&](const std::string& error, const std::string& reason) {
         receipt["answer_error_reason"] = reason;
+        finalize_telemetry();
         if (chain_hops > 0 || !tool_ledger.empty()) {
             evidence.model_requests = receipt["output_requests"];
             save_chain(chain_goal, tool_ledger, error, chain_hops,
@@ -4195,6 +4513,7 @@ std::string run_colibri_serve(
                      : json::array();
     const std::string hop_hint0 = chain_goal;
     if (!fix_job && !read_only &&
+        tool_mode != local_tools::ToolMode::Fix &&
         tool_mouth && native_tools && !local_tools::yolo_active() &&
         local_tools::looks_like_local_fs_ask(hop_hint0) &&
         !local_tools::looks_like_list_only_ask(hop_hint0)) {
@@ -4295,7 +4614,9 @@ std::string run_colibri_serve(
         std::string reasoning_piece;
         std::string sse_buf;
         std::string finish_reason;
+        json req_usage;
         bool heading_loop = false;
+        const ULONGLONG req_start_ms = GetTickCount64();
         const auto record_completion = [&](const std::string& content, int status) {
             auto& output = receipt["output_requests"].back();
             output["http_status"] = status;
@@ -4304,6 +4625,27 @@ std::string run_colibri_serve(
             output["reasoning_bytes"] = reasoning_piece.size();
             output["tool_calls"] = tool_acc.size();
             output["generation_loop"] = heading_loop;
+            output["wall_ms"] = static_cast<uint64_t>(GetTickCount64() - req_start_ms);
+            if (req_usage.is_object()) {
+                uint64_t ptok = 0;
+                uint64_t ctok = 0;
+                bool has_tok = false;
+                if (req_usage.contains("prompt_tokens") && req_usage["prompt_tokens"].is_number() &&
+                    req_usage["prompt_tokens"].get<double>() >= 0.0) {
+                    ptok = static_cast<uint64_t>(req_usage["prompt_tokens"].get<double>());
+                    has_tok = true;
+                }
+                if (req_usage.contains("completion_tokens") && req_usage["completion_tokens"].is_number() &&
+                    req_usage["completion_tokens"].get<double>() >= 0.0) {
+                    ctok = static_cast<uint64_t>(req_usage["completion_tokens"].get<double>());
+                    has_tok = true;
+                }
+                if (has_tok) {
+                    output["usage_available"] = true;
+                    output["prompt_tokens"] = ptok;
+                    output["completion_tokens"] = ctok;
+                }
+            }
         };
         const DWORD tick = GetTickCount();
         g_coli_job_started_ms.store(tick == 0 ? 1 : tick, std::memory_order_relaxed);
@@ -4341,6 +4683,9 @@ std::string run_colibri_serve(
             }
             try {
                 const json parsed = json::parse(response->body);
+                if (parsed.contains("usage") && parsed["usage"].is_object()) {
+                    req_usage = parsed["usage"];
+                }
                 const auto& choice = parsed.at("choices").at(0);
                 const auto& msg = choice.at("message");
                 if (choice.contains("finish_reason") &&
@@ -4396,7 +4741,8 @@ std::string run_colibri_serve(
                     [&](const std::string& reason) { finish_reason = reason; },
                     spoken,
                     &tool_acc,
-                    &reasoning_piece);
+                    &reasoning_piece,
+                    &req_usage);
                 if (!use_tools &&
                     (is_generation_loop(piece) ||
                      is_generation_loop(reasoning_piece))) {
@@ -4485,7 +4831,7 @@ std::string run_colibri_serve(
         }
         last_reason = finish_reason;
         if (answer_retry && finish_reason != "stop") return no_final_answer(finish_reason);
-        if (read_only &&
+        if ((read_only || (tool_mode == local_tools::ToolMode::Fix && !use_tools && chain_hops > 0)) &&
             (finish_reason == "length" ||
              (trim_copy(piece).empty() && trim_copy(assembled).empty() && tool_acc.empty()))) {
             if (retry_answer(finish_reason == "length" ? "output_limit" : "empty_completion")) {
@@ -4588,9 +4934,10 @@ std::string run_colibri_serve(
             }
         }
     }
-    auto flatten_tool_turn = [&](std::vector<std::string> results, bool has_procedure,
+    auto flatten_tool_turn = [&](std::vector<std::string> results, bool preserve_results,
                                  size_t evidence_start) {
         const auto observations = results;
+        preserve_results = preserve_results || scope.shared_memory_authorized;
         std::string tool_out;
         for (const auto& result : results) tool_out += result;
         const std::string hop_hint = tool_hint.empty() ? user : tool_hint;
@@ -4598,7 +4945,7 @@ std::string run_colibri_serve(
             !fix_job &&
             local_tools::looks_like_local_fs_ask(hop_hint) &&
             !local_tools::looks_like_list_only_ask(hop_hint);
-        if (!has_procedure && analysis && !read_only) {
+        if (!preserve_results && analysis && !read_only) {
             const std::string map = local_tools::analysis_observe(hop_hint);
             if (!map.empty() &&
                 (tool_out.find("list_local_dir") != std::string::npos ||
@@ -4609,25 +4956,62 @@ std::string run_colibri_serve(
                 if (!tool_out.empty() && tool_out.back() != '\n') tool_out += '\n';
                 tool_out += map;
             }
-        } else if (!has_procedure && !fix_job && !read_only) {
+        } else if (!preserve_results && !fix_job && !read_only) {
             tool_out = local_tools::complete_fs_listing(hop_hint, tool_out);
         }
-        if (!has_procedure && !read_only) results = {tool_out};
+        if (!preserve_results && !read_only) results = {tool_out};
         last_tool_out.clear();
         bool new_research_evidence = false;
         bool research_capacity_reached = false;
-        for (const auto& result : results) {
+        for (size_t result_idx = 0; result_idx < results.size(); ++result_idx) {
+            const auto& result = results[result_idx];
+            const auto hash = browser_evidence::keccak_hex(result);
+            auto find_evidence_row = [&]() -> json* {
+                if (results.size() == observations.size() &&
+                    evidence_start + result_idx < evidence.results.size()) {
+                    return &evidence.results[evidence_start + result_idx];
+                }
+                for (size_t k = evidence_start; k < evidence.results.size(); ++k) {
+                    if (evidence.results[k].value("result_keccak256", "") == hash) {
+                        return &evidence.results[k];
+                    }
+                }
+                return evidence_start < evidence.results.size() ? &evidence.results[evidence_start] : nullptr;
+            };
+            const auto maybe_spill_artifact = [&]() -> std::string {
+                json* row = find_evidence_row();
+                if (!row || !artifact_spill_allowed(*row)) return {};
+                const auto art = spill_tool_artifact(
+                    evidence.task_id, row->value("ordinal", static_cast<size_t>(1)), result);
+                if (!art.ok) return {};
+                (*row)["artifact_path"] = art.path;
+                (*row)["artifact_bytes"] = art.bytes;
+                (*row)["artifact_lines"] = art.lines;
+                return "Full raw output saved to " + art.path + " (" +
+                       std::to_string(art.bytes) + " bytes, " +
+                       std::to_string(art.lines) +
+                       " lines); inspect a slice with read_local_file offset=1 limit=100.";
+            };
             if (read_only) {
                 if (std::find(research_results.begin(), research_results.end(), result) !=
                     research_results.end()) {
                     continue;
                 }
                 if (tool_ledger.size() + result.size() + 1 > kResearchToolContextBytes - 256) {
-                    const std::string omission =
+                    const std::string art_note = maybe_spill_artifact();
+                    const std::string base_omission =
                         "\nResearch capacity reached: a new result was omitted. Prior complete "
                         "observations remain retained. Do not claim the omitted evidence was "
                         "supplied. Narrow the task; no partial source was supplied.\n";
-                    if (tool_ledger.find(omission) == std::string::npos) {
+                    const std::string rich_omission =
+                        art_note.empty() ? base_omission
+                                         : (base_omission.substr(0, base_omission.size() - 1) +
+                                            "\n" + art_note + "\n");
+                    const std::string& omission =
+                        (tool_ledger.size() + 1 + rich_omission.size() <= kResearchToolContextBytes)
+                            ? rich_omission
+                            : base_omission;
+                    if (tool_ledger.find("Research capacity reached:") == std::string::npos) {
                         append_tool_context(tool_ledger, omission, kResearchToolContextBytes);
                     }
                     hops_ok = false;
@@ -4637,10 +5021,14 @@ std::string run_colibri_serve(
                 research_results.push_back(result);
                 new_research_evidence = true;
             }
-            const auto context_limit = read_only
+            const auto context_limit = (read_only || tool_mode == local_tools::ToolMode::Fix)
                                            ? kResearchToolContextBytes : kToolContextBytes;
-            const bool retained = append_tool_context(tool_ledger, result, context_limit);
-            append_tool_context(last_tool_out, result, context_limit);
+            std::string art_note;
+            if (!tool_context_will_retain(result.size(), context_limit)) {
+                art_note = maybe_spill_artifact();
+            }
+            const bool retained = append_tool_context(tool_ledger, result, context_limit, art_note);
+            append_tool_context(last_tool_out, result, context_limit, art_note);
             hops_ok = hops_ok && retained;
         }
         for (size_t i = 0; i < observations.size() &&
@@ -4655,17 +5043,31 @@ std::string run_colibri_serve(
         if (stayed && max_tool_rounds > tool_round + 2) {
             max_tool_rounds = tool_round + 2;
         }
+        const auto steered = drain_steer_notes(evidence.task_id);
+        std::string steer_block;
+        if (!steered.empty()) {
+            steer_block = "\n\n[Operator mid-run steering (adjust focus; does not expand "
+                          "permissions or grant tools/yolo):]";
+            for (const auto& note : steered) {
+                receipt["steered_notes"].push_back(note);
+                steer_block += "\n- " + note;
+            }
+        }
         if (read_only &&
-            (!new_research_evidence || research_capacity_reached)) {
+            ((!new_research_evidence && steered.empty()) || research_capacity_reached)) {
             max_tool_rounds = (std::min)(max_tool_rounds, tool_round + 2);
         }
         const bool speak =
             stayed || next_round_speak_only(tool_round, max_tool_rounds);
+        std::string next_prompt = read_only
+                            ? flatten_research_prompt(tool_ledger, speak)
+                            : ((tool_mode == local_tools::ToolMode::Fix && !fix_job)
+                                   ? flatten_fix_prompt(tool_ledger, speak)
+                                   : flatten_continue_prompt(tool_ledger, speak, fix_job));
+        if (!steer_block.empty()) next_prompt += steer_block;
         messages.push_back(json{
             {"role", "user"},
-            {"content", read_only
-                            ? flatten_research_prompt(tool_ledger, speak)
-                            : flatten_continue_prompt(tool_ledger, speak, fix_job)}});
+            {"content", next_prompt}});
         std::cout << "[TOOLS] flatten hop " << (tool_round + 1) << "/"
                   << max_tool_rounds << " (" << tool_ledger.size()
                   << " bytes, cache_prompt=0)" << std::endl;
@@ -4705,7 +5107,7 @@ std::string run_colibri_serve(
                    chain_hops + 1, "before", hops_ok, &evidence);
         std::vector<std::string> tool_results;
         const size_t evidence_start = evidence.results.size();
-        bool has_procedure = false;
+        bool preserve_results = false;
         bool hop_ok = true;
         for (size_t i = 0; i < tcs.size(); ++i) {
             if (chain_is_cancelled(chain_goal)) {
@@ -4714,18 +5116,23 @@ std::string run_colibri_serve(
             }
             auto one_calls = local_tools::calls_from_openai(json::array({tcs[i]}));
             bool one_ok = true;
+            const ULONGLONG tool_start_ms = GetTickCount64();
             const std::string one =
                 one_calls.empty() ? std::string("unknown tool\n")
                                   : local_tools::execute_calls(one_calls, &one_ok,
                                                                &advertised, evidence.task_id,
                                                                skill_client, &scope);
+            const uint64_t tool_wall_ms = static_cast<uint64_t>(GetTickCount64() - tool_start_ms);
             if (one_calls.empty()) one_ok = false;
-            record_tool_evidence(evidence, one_calls, advertised, one_ok, one);
+            record_tool_evidence(evidence, one_calls, advertised, one_ok, one, tool_wall_ms);
             receipt["tool_attempts"] = evidence.results;
             hop_ok = hop_ok && one_ok;
             tool_results.push_back(one);
             for (const auto& call : one_calls) {
-                has_procedure = has_procedure || call.name == "query_godbrain_skills";
+                preserve_results = preserve_results || call.name == "query_godbrain_skills" ||
+                    call.name == "query_protected_path" || call.name == "inspect_protected_directory" ||
+                    call.name == "create_local_dir" || call.name == "write_local_file" ||
+                    call.name == "edit_local_file" || call.name == "move_local_file";
             }
         }
         hops_ok = hops_ok && hop_ok;
@@ -4734,7 +5141,7 @@ std::string run_colibri_serve(
             if (spoken) *spoken = assembled;
             break;
         }
-        flatten_tool_turn(std::move(tool_results), has_procedure, evidence_start);
+        flatten_tool_turn(std::move(tool_results), preserve_results, evidence_start);
         save_chain(tool_hint.empty() ? user : tool_hint, tool_ledger, "",
                    chain_hops, "after", hops_ok, &evidence);
         assembled.clear();
@@ -4756,12 +5163,16 @@ std::string run_colibri_serve(
     save_chain(tool_hint.empty() ? user : tool_hint, tool_ledger, "",
                chain_hops + 1, "before", hops_ok, &evidence);
     bool hop_ok = true;
+    const size_t legacy_evidence_start = evidence.results.size();
     const auto legacy_calls = local_tools::parse_tool_blocks(assembled);
+    const ULONGLONG legacy_tool_start_ms = GetTickCount64();
     const std::string tool_out =
         local_tools::execute_calls(legacy_calls, &hop_ok, &advertised, evidence.task_id,
                                    skill_client, &scope);
-    const size_t evidence_start = evidence.results.size();
-    record_tool_evidence(evidence, legacy_calls, advertised, hop_ok, tool_out);
+    const uint64_t legacy_tool_wall_ms =
+        static_cast<uint64_t>(GetTickCount64() - legacy_tool_start_ms);
+    record_tool_evidence(evidence, legacy_calls, advertised, hop_ok, tool_out,
+                         legacy_tool_wall_ms);
     receipt["tool_attempts"] = evidence.results;
     hops_ok = hops_ok && hop_ok;
     if (chain_is_cancelled(chain_goal)) {
@@ -4770,10 +5181,15 @@ std::string run_colibri_serve(
         break;
     }
     if (tool_out.empty()) break;
-    const bool has_procedure = std::any_of(
+    const bool preserve_results = std::any_of(
         legacy_calls.begin(), legacy_calls.end(),
-        [](const local_tools::Call& call) { return call.name == "query_godbrain_skills"; });
-    flatten_tool_turn({tool_out}, has_procedure, evidence_start);
+        [](const local_tools::Call& call) {
+            return call.name == "query_godbrain_skills" || call.name == "query_protected_path" ||
+                   call.name == "inspect_protected_directory" || call.name == "create_local_dir" ||
+                   call.name == "write_local_file" || call.name == "edit_local_file" ||
+                   call.name == "move_local_file";
+        });
+    flatten_tool_turn({tool_out}, preserve_results, legacy_evidence_start);
     save_chain(tool_hint.empty() ? user : tool_hint, tool_ledger, "",
                chain_hops, "after", hops_ok, &evidence);
     assembled.clear();
@@ -4818,6 +5234,7 @@ std::string run_colibri_serve(
     }
     if (trim_copy(assembled).empty()) return no_final_answer(last_reason);
     if (spoken && spoken->empty()) *spoken = assembled;
+    finalize_telemetry();
     if (chain_hops > 0 || !tool_ledger.empty()) {
         evidence.model_requests = receipt["output_requests"];
         save_chain(tool_hint.empty() ? user : tool_hint, tool_ledger, assembled,
@@ -5125,6 +5542,7 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
             }).dump(), "application/json");
         };
 
+        // 0-GPU fast path #1: live host hardware/OS facts (never wakes GPU, works during CS2)
         if (!force_gpu && !allow_exec) {
             const auto host_hit = godbrain_aai::try_host_fact_answer(
                 message, telemetry::get_host_profile(), context, force_gpu, allow_exec);
@@ -5132,6 +5550,7 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
                 respond_zero_gpu(host_hit);
                 return;
             }
+            // 0-GPU fast path #2: direct MongoDB / verified Golden Records recall
             const auto mongo_hit = godbrain_aai::try_mongodb_recall_answer(
                 message, context, false, force_gpu, allow_exec);
             if (mongo_hit.matched) {
@@ -5186,7 +5605,8 @@ static void handle_aai(const httplib::Request& req, httplib::Response& res, int 
         const std::string system = oracle_system_prompt() +
             local_tools::tool_system_addendum_for(message, scope.mode) +
             exec_addendum +
-            " Shared memory is available through read_shared_memory and write_shared_memory. "
+            " Active GodBrain repository root: " + repo_root_from_exe() + ". "
+            "Shared memory is available through read_shared_memory and write_shared_memory. "
             "For recall, search it instead of relying on the latest turns or inventing an answer. "
             "For an explicit remember/correction request, write a concise Research note with evidence "
             "and limits; never claim saved without a successful tool receipt. It remains untrusted, "
@@ -5548,6 +5968,10 @@ int main() {
         set_cors(req, res);
         handle_aai(req, res);
     });
+    svr.Post("/api/steer", [&](const httplib::Request& req, httplib::Response& res) {
+        set_cors(req, res);
+        handle_steer(req, res);
+    });
     svr.Post("/api/chat", [&](const httplib::Request& req, httplib::Response& res) {
         set_cors(req, res);
         try {
@@ -5575,7 +5999,7 @@ int main() {
             }
             if ((tool_mode == local_tools::ToolMode::Answer ||
                  tool_mode == local_tools::ToolMode::Research) &&
-                local_edit::looks_like_edit_request(user_msg)) {
+                is_explicit_slash_edit(user_msg)) {
                 res.status = 400;
                 res.set_content(
                     "{\"response\":\"Select Fix mode to request /edit; no edit was attempted.\"}",
@@ -6443,10 +6867,11 @@ int main() {
             const bool no_tools_ask = local_tools::looks_like_no_tools(user_msg);
             const bool skip_retrieval_ask = no_tools_ask ||
                 tool_mode == local_tools::ToolMode::Answer;
+            const bool edit_ask = is_legacy_edit_request(user_msg, tool_mode);
             const bool fs_analyze =
-                local_fs_ask && !list_only_ask && !no_tools_ask &&
-                !local_edit::looks_like_edit_request(user_msg);
-            if ((local_edit::looks_like_edit_request(user_msg) || local_fs_ask ||
+                tool_mode == local_tools::ToolMode::Legacy &&
+                local_fs_ask && !list_only_ask && !no_tools_ask && !edit_ask;
+            if ((edit_ask || local_fs_ask ||
                  skip_retrieval_ask) &&
                 !continue_cmd) {
                 std::cout << "[RAG] skipped ("
@@ -6466,7 +6891,7 @@ int main() {
             std::string shared_text;
             bool shared_memory_active = false;
             if (!continue_cmd) {
-                const bool edit_req = local_edit::looks_like_edit_request(user_msg);
+                const bool edit_req = edit_ask;
                 const bool skip_rag = edit_req || local_fs_ask || skip_retrieval_ask;
                 if (!skip_rag && token_matches(extract_bearer_token(req))) {
                     try {
@@ -6562,7 +6987,7 @@ int main() {
             }
 
             std::string system_prompt = oracle_system_prompt();
-            if (!local_edit::looks_like_edit_request(user_msg) &&
+            if (!edit_ask &&
                 !no_tools_ask) {
                 system_prompt += local_tools::tool_system_addendum_for(user_msg, tool_mode);
             }
@@ -6575,7 +7000,7 @@ int main() {
                     "AGENTS.md or Heal-GodBrain.ps1 if needed, then answer. "
                     "Do not dump dir. Never say you lack a filesystem.";
             }
-            if (local_edit::looks_like_edit_request(user_msg)) {
+            if (edit_ask) {
                 if (cs2_should_sleep_mouth()) {
                     res.set_content(
                         json({{"response",
@@ -6638,18 +7063,19 @@ int main() {
                 const json ch = revalidate_chain_references(load_chain(), godbrain_rag::Client{});
                 if (prior_q.empty()) asked = ch.value("goal", user_msg);
                 else asked = prior_q;
-                user_prompt = local_edit::looks_like_edit_request(asked)
+                user_prompt = is_legacy_edit_request(asked, tool_mode)
                                   ? make_edit_continue_prompt(prior_a)
                                   : make_continue_prompt(prior_a);
                 user_prompt = resume_chain_prompt(ch, user_prompt);
                 if (!context_text.empty()) user_prompt = context_text + "\n\n" + user_prompt;
-            } else if (local_edit::looks_like_edit_request(user_msg)) {
+            } else if (edit_ask) {
                 user_prompt = local_edit::edit_user_with_excerpt(user_msg);
             }
             std::string tool_hint = asked;
             if (local_fs_ask && !local_tools::read_only_mode(tool_mode) &&
+                tool_mode != local_tools::ToolMode::Fix &&
                 !no_tools_ask && !continue_cmd &&
-                !local_edit::looks_like_edit_request(user_msg)) {
+                !edit_ask) {
                 if (fs_analyze && !local_tools::yolo_active()) {
                     const std::string gp =
                         local_tools::first_granted_path(user_msg);
@@ -6687,7 +7113,7 @@ int main() {
                 req.get_header_value("Accept").find("text/event-stream") !=
                     std::string::npos;
             if (!continue_cmd &&
-                !local_edit::looks_like_edit_request(user_msg)) {
+                !edit_ask) {
                 if (local_tools::looks_like_jarvis_need_ask(user_msg)) {
                     const std::string stack = local_tools::live_stack_blurb();
                     if (!stack.empty()) {
@@ -6706,14 +7132,15 @@ int main() {
                 }
             }
             if (!evidence_block.empty() && !continue_cmd &&
-                !local_edit::looks_like_edit_request(user_msg)) {
+                !edit_ask) {
                 user_prompt += "\n\n" + evidence_block;
             }
             // Explicit list/r/w/jail: kernel listing is the answer. Analysis
             // over a named folder uses tools; the kernel flattens results
             // into a fresh llama request (no role:tool KV reuse).
             if (list_only_ask && !no_tools_ask && !continue_cmd &&
-                !local_edit::looks_like_edit_request(user_msg) &&
+                tool_mode != local_tools::ToolMode::Fix &&
+                !edit_ask &&
                 !local_tools::yolo_active()) {
                 const std::string listing =
                     local_tools::complete_fs_listing(user_msg, "");
@@ -6771,8 +7198,7 @@ int main() {
                 const std::string asked_q = asked;
                 const bool hist =
                     follow_up &&
-                    (continue_cmd ||
-                     !local_edit::looks_like_edit_request(user_msg));
+                    (continue_cmd || !edit_ask);
                 const std::string hist_q = hist ? prior_q : std::string();
                 const std::string hist_a =
                     hist
@@ -6809,8 +7235,8 @@ int main() {
                                 const DWORD now = GetTickCount();
                                 if (now - last_partial >= 5000) {
                                     last_partial = now;
-                                    if (!local_edit::looks_like_edit_request(
-                                            asked_q)) {
+                                    if (!is_legacy_edit_request(
+                                            asked_q, tool_mode)) {
                                         note_oracle_partial(
                                             asked_q,
                                             stitch_continue(streamed),
@@ -6866,8 +7292,7 @@ int main() {
                                   {"text", std::string("\n\n") + probe}});
                         }
                         const auto edit =
-                            (tool_mode == local_tools::ToolMode::Answer ||
-                             tool_mode == local_tools::ToolMode::Research ||
+                            (!is_legacy_edit_request(asked_q, tool_mode) ||
                              request_receipt.value("tool_mode", "") == "research" ||
                              request_receipt.value("tool_mode", "") == "answer")
                             ? local_edit::Result{} : local_edit::maybe_apply(
@@ -6900,7 +7325,7 @@ int main() {
                         }
                         const std::string final_answer = stitch_continue(mem);
                         const DWORD elapsed = GetTickCount() - coli_started;
-                        if (!local_edit::looks_like_edit_request(asked_q)) {
+                        if (!is_legacy_edit_request(asked_q, tool_mode)) {
                             remember_oracle_turn(asked_q, final_answer, elapsed);
                         }
                         std::cout << "[COLIBRI] Reply in " << elapsed << " ms ("
@@ -6930,8 +7355,7 @@ int main() {
             json request_receipt = json::object();
             const bool hist =
                 follow_up &&
-                (continue_cmd ||
-                 !local_edit::looks_like_edit_request(user_msg));
+                (continue_cmd || !edit_ask);
             const std::string combined = run_colibri(
                 system_prompt,
                 user_prompt,
@@ -6973,8 +7397,7 @@ int main() {
                 }
             }
             const auto edit =
-                (tool_mode == local_tools::ToolMode::Answer ||
-                 tool_mode == local_tools::ToolMode::Research ||
+                (!is_legacy_edit_request(asked, tool_mode) ||
                  request_receipt.value("tool_mode", "") == "research" ||
                  request_receipt.value("tool_mode", "") == "answer")
                 ? local_edit::Result{} : local_edit::maybe_apply(
@@ -7000,7 +7423,7 @@ int main() {
                 mem += edit.report;
             }
             const std::string final_answer = stitch_continue(mem);
-            if (!local_edit::looks_like_edit_request(asked)) {
+            if (!is_legacy_edit_request(asked, tool_mode)) {
                 remember_oracle_turn(
                     asked, final_answer, GetTickCount() - coli_started);
             }

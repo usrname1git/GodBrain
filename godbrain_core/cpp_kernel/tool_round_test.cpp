@@ -19,10 +19,12 @@ int main() {
                     context.find("Earlier tool results omitted") != std::string::npos &&
                     context.find(std::string(6000, 'p')) == std::string::npos,
                 "budgeting clipped a complete result instead of omitting earlier results") ||
-        !expect(!append_tool_context(context, std::string(kToolContextBytes + 1, 'x')) &&
+        !expect(!append_tool_context(context, std::string(kToolContextBytes + 1, 'x'),
+                                     kToolContextBytes, "Full raw output saved to logs\\artifacts\\t-1.txt.") &&
                     context.size() <= kToolContextBytes &&
-                    context.find("No partial output or procedure returned") != std::string::npos,
-                "oversized current result was silently clipped or accepted")) {
+                    context.find("No partial output or procedure returned") != std::string::npos &&
+                    context.find("logs\\artifacts\\t-1.txt") != std::string::npos,
+                "oversized current result was silently clipped or lost artifact pointer")) {
         return 1;
     }
 

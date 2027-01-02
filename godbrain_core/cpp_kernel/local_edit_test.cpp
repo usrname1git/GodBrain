@@ -59,26 +59,35 @@ int main() {
 
     {
         const std::string primed = local_edit::edit_user_with_excerpt(
-            "/edit godbrain_core/frontend/workspace.html around search-form "
-            "adjust the search label");
-        if (!expect(primed.find("id=\"search-form\"") != std::string::npos,
-                    "excerpt includes Workspace search") ||
+            "/edit godbrain_core/frontend/workspace.html after EXPLORE YOUR KNOWLEDGE "
+            "add a status pill");
+        if (!expect(primed.find("EXPLORE YOUR KNOWLEDGE") != std::string::npos,
+                    "excerpt includes workspace heading") ||
             !expect(primed.find("GODBRAIN_RAG_UNTRUSTED") == std::string::npos,
-                    "edit prompt has no RAG jail notice")) {
+                    "edit prompt has no RAG jail notice") ||
+            !expect(primed.find("Shelf explorer") != std::string::npos,
+                    "excerpt window includes nearby Shelf explorer")) {
             return 1;
         }
-        const std::string assistant_hint = local_edit::edit_user_with_excerpt(
-            "/edit godbrain_core/frontend/workspace.html around assistant-mode "
-            "adjust the mode label");
-        const size_t assistant_ex = assistant_hint.find("excerpt:");
-        const size_t in_ex = primed.find("excerpt:");
-        if (!expect(assistant_ex != std::string::npos && in_ex != std::string::npos,
+        const std::string footer_hint = local_edit::edit_user_with_excerpt(
+            "/edit godbrain_core/frontend/workspace.html after status-strip "
+            "add a Judge button");
+        const size_t footer_ex = footer_hint.find("excerpt:");
+        const size_t head_ex = primed.find("excerpt:");
+        const size_t strip_at_footer = footer_hint.find("status-strip", footer_ex);
+        const size_t strip_at_head = primed.find("status-strip", head_ex);
+        if (!expect(footer_ex != std::string::npos && head_ex != std::string::npos,
                     "both excerpts marked") ||
-            !expect(assistant_hint.find("id=\"assistant-mode\"", assistant_ex) != std::string::npos,
-                    "assistant hint excerpt contains mode control") ||
-            !expect(primed.find("id=\"assistant-mode\"", in_ex) == std::string::npos &&
-                        assistant_hint.find("id=\"search-form\"", assistant_ex) == std::string::npos,
-                    "Workspace hints select separate bounded source windows")) {
+            !expect(strip_at_footer != std::string::npos,
+                    "status-strip hint excerpt contains status-strip") ||
+            !expect(footer_hint.find("footer-state", footer_ex) != std::string::npos,
+                    "status-strip hint excerpt reaches footer-state") ||
+            !expect(strip_at_head == std::string::npos ||
+                        (strip_at_footer - footer_ex) < (strip_at_head - head_ex),
+                    "status-strip hint windows closer to status-strip than heading hint")) {
+            std::cerr << "footer_ex=" << footer_ex << " head_ex=" << head_ex
+                      << " strip_at_footer=" << strip_at_footer
+                      << " strip_at_head=" << strip_at_head << std::endl;
             return 1;
         }
     }
@@ -243,8 +252,8 @@ int main() {
     }
     std::string second_user;
     result = local_edit::maybe_apply(
-        "/edit godbrain_core/frontend/workspace.html adjust search",
-        "I will patch the host card.\n",
+        "/edit godbrain_core/frontend/workspace.html add inbox glance",
+        "I will patch the workspace header.\n",
         [&](const std::string&, const std::string& usr) {
             second_user = usr;
             return "*** APPLY\n"
@@ -266,7 +275,7 @@ int main() {
         out << "EDIT_FIXTURE=old\n";
     }
     if (!expect(second_user.find("workspace.html") != std::string::npos,
-                "second pass names Workspace") ||
+                "second pass names workspace.html") ||
         !expect(result.applied, "second pass wrote") ||
         !expect(body == "EDIT_FIXTURE=from-second\n",
                 "fixture from second pass")) {
@@ -311,30 +320,35 @@ int main() {
         return 1;
     }
 
-    const std::string wrong_window_plan =
+    result = local_edit::maybe_apply(
+        "/edit godbrain_core/frontend/workspace.html after EXPLORE YOUR KNOWLEDGE add GPU",
         "*** APPLY\n"
         "path: godbrain_core/frontend/workspace.html\n"
         "<<<<\n"
-        "    <form id=\"assistant-form\">\n"
+        "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n"
         "====\n"
-        "    <form id=\"assistant-form\">\n"
+        "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n"
         ">>>>\n"
-        "*** END\n";
-    result = local_edit::maybe_apply(
-        "/edit godbrain_core/frontend/workspace.html around search-form adjust label",
-        wrong_window_plan,
+        "*** END\n",
         {});
-    if (!expect(result.attempted, "out-of-window hunk attempted") ||
-        !expect(!result.applied, "assistant hunk not in search excerpt") ||
+    if (!expect(result.attempted, "overlay hunk attempted") ||
+        !expect(!result.applied, "overlay hunk not in heading excerpt") ||
         !expect(result.report.find("not in excerpt") != std::string::npos,
-                "skip says not in excerpt")) {
-        std::cerr << "window report=" << result.report << std::endl;
+                "overlay skip says not in excerpt")) {
+        std::cerr << "overlay report=" << result.report << std::endl;
         return 1;
     }
 
     result = local_edit::maybe_apply(
-        "/edit godbrain_core/frontend/workspace.html around search-form adjust label",
-        wrong_window_plan,
+        "/edit godbrain_core/frontend/workspace.html after EXPLORE YOUR KNOWLEDGE add GPU",
+        "*** APPLY\n"
+        "path: godbrain_core/frontend/workspace.html\n"
+        "<<<<\n"
+        "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n"
+        "====\n"
+        "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n"
+        ">>>>\n"
+        "*** END\n",
         [&](const std::string&, const std::string&) { return std::string(); });
     if (!expect(!result.applied, "empty second after miss") ||
         !expect(result.report.find("not in excerpt") != std::string::npos,
@@ -354,8 +368,15 @@ int main() {
     }
     bool retried = false;
     result = local_edit::maybe_apply(
-        "/edit godbrain_core/frontend/workspace.html around search-form adjust label",
-        wrong_window_plan,
+        "/edit godbrain_core/frontend/workspace.html after EXPLORE YOUR KNOWLEDGE add GPU",
+        "*** APPLY\n"
+        "path: godbrain_core/frontend/workspace.html\n"
+        "<<<<\n"
+        "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n"
+        "====\n"
+        "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n"
+        ">>>>\n"
+        "*** END\n",
         [&](const std::string&, const std::string&) {
             retried = true;
             return "*** APPLY\n"
@@ -388,24 +409,24 @@ int main() {
     {
         std::string second_excerpt_user;
         result = local_edit::maybe_apply(
-            "/edit godbrain_core/frontend/workspace.html around search-form adjust label",
+            "/edit godbrain_core/frontend/workspace.html after EXPLORE YOUR KNOWLEDGE add GPU",
             "*** APPLY\n"
             "path: godbrain_core/frontend/workspace.html\n"
             "<<<<\n"
-            "    <form id=\"assistant-form\">\n",
+            "  <div id=\"toast\" class=\"toast\" role=\"status\" hidden></div>\n",
             [&](const std::string&, const std::string& usr) {
                 second_excerpt_user = usr;
                 return std::string();
             });
         const size_t ex = second_excerpt_user.find("excerpt:");
         if (!expect(ex != std::string::npos, "second pass has excerpt") ||
-            !expect(second_excerpt_user.find("id=\"search-form\"", ex) !=
+            !expect(second_excerpt_user.find("EXPLORE YOUR KNOWLEDGE", ex) !=
                         std::string::npos,
-                    "second pass excerpt stays on search") ||
+                    "second pass excerpt stays on workspace heading") ||
             !expect(second_excerpt_user.find(
-                        "    <form id=\"assistant-form\">") ==
+                        "id=\"toast\"") ==
                         std::string::npos,
-                    "truncated out-of-window plan is not fed to second pass")) {
+                    "truncated wrong-site plan is not fed to second pass")) {
             std::cerr << "second excerpt usr size=" << second_excerpt_user.size()
                       << std::endl;
             return 1;
